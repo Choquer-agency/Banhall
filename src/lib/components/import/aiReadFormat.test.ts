@@ -287,4 +287,23 @@ describe("T661 202/204/206 metadata table formatting", () => {
     expect(nonMetaText).toContain("208");
     expect(nonMetaText).toContain("Project claim history");
   });
+
+  it("does not turn honorific or CamelCase Section C contact names into headings", () => {
+    const raw = [
+      "Section C - Additional project information",
+      "",
+      "Sean MacKenzie",
+      "",
+      "Lead developer with 10 years of GPU pipeline experience.",
+      "",
+      "Dr. Sma Zobayed",
+      "",
+      "Chief scientist leading tissue culture trials.",
+    ].join("\n");
+    const headings = formatAiReadDocument(raw, { category: "final_pd" })
+      .blocks.filter((b) => b.kind === "heading")
+      .map((b) => b.text);
+    expect(headings).not.toContain("Sean MacKenzie");
+    expect(headings).not.toContain("Dr. Sma Zobayed");
+  });
 });

@@ -147,7 +147,8 @@ const MARKDOWN_HEADING = /^#{1,6}\s+(.+?)\s*#*$/;
 const NUMBERED_HEADING = /^(\d+(?:\.\d+)?)[.)]\s+(.+)$/;
 const SECTION_LETTER_HEADING = /^Section\s+[A-D](?:\s*[-:\u2013\u2014]\s+.+)?$/i;
 const BOGUS_SHORT_HEADING = /^(?:yes|no|bn|n\/a|none|tbd|tba|and|or|\d+)$/i;
-const PERSON_NAME_ONLY = /^[A-Z][a-z]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]+$/;
+const PERSON_NAME_ONLY =
+  /^(?:(?:Dr|Mr|Mrs|Ms|Mx|Prof)\.?\s+)?[A-Z][a-z]+(?:\s+[A-Z]\.?)?\s+(?:(?:Mc|Mac|O'|De|Van|Von)[A-Z][a-z]+|[A-Z][a-z]+(?:-[A-Z][a-z]+)?)$/;
 const TIMESTAMP_PREFIX = /^\d{1,2}:\d{2}(?::\d{2})?\b/;
 const KNOWN_FILE_EXT =
   /\.(?:docx?|pdf|xlsx?|csv|msg|eml|txt|md|rtf|pptx?|png|jpe?g|gif|webp|zip|json|xml|html?)$/i;

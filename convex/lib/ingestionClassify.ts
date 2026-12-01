@@ -558,7 +558,7 @@ export function isJunkPath(path: string): boolean {
   const name = segments[segments.length - 1] ?? "";
   if (JUNK_FILE_NAMES.has(name.toLowerCase())) return true;
   if (name.startsWith("~$")) return true;
-  return segments.some((segment) => segment.startsWith("."));
+  return segments.some((segment) => segment.startsWith(".") || segment.toLowerCase() === "__macosx");
 }
 
 /** The fields an uploaded file is staged with (upsertDiscoveredItem's arguments). */

@@ -369,7 +369,7 @@ collect_candidates() {
     if [ -L "$f" ]; then is_link=1; else is_link=0; fi
     reason="$(skip_reason "$name" "$is_link")"
     if [ -z "$reason" ]; then
-      case "/$rel_local" in */.*) reason="dotfile" ;; esac
+      case "/$rel_local" in */.*|*/__MACOSX/*) reason="dotfile" ;; esac
     fi
     case "$reason" in
       link) SCAN_LINK=$((SCAN_LINK + 1)) ;;

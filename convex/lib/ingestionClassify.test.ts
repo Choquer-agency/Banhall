@@ -3,6 +3,7 @@ import { dashboardCompanyKey } from "../../shared/dashboardProjection";
 import {
   classify,
   fiscalYearEndFromLabel,
+  isJunkPath,
   labelsForItemPath,
   readLabelFiscalYearEnd,
   type Classified,
@@ -629,5 +630,11 @@ describe("labelsForItemPath", () => {
     expect(labels).toMatchObject({ category: "company_file", companyKey: "halden foods" });
     expect(labels.pdNumber).toBeUndefined();
     expect(labels.fiscalYearEnd).toBeUndefined();
+  });
+
+  it("treats __MACOSX folders as junk even when child filenames lack a leading dot", () => {
+    expect(isJunkPath("__MACOSX/01 3GAMarine 2025-12-31 T0.LR.ES.IM Ferry.docx")).toBe(true);
+    expect(isJunkPath("Sample PDs/__MACOSX/._file.docx")).toBe(true);
+    expect(isJunkPath("Sample PDs/01 3GAMarine 2025-12-31 T0.LR.ES.IM Ferry.docx")).toBe(false);
   });
 });

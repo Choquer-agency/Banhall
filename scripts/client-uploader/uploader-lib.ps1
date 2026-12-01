@@ -149,7 +149,7 @@ function Get-LabelSummary($rels, [int]$top = (Get-LabelRowCap)) {
     $tally = @{}
     foreach ($rel in @($rels)) {
         if ($null -eq $rel) { continue }
-        $segs = Get-RelSegments $rel
+        $segs = @(Get-RelSegments $rel)
         $label = "(missing Client/Fiscal year folders)"
         if ($segs.Count -ge 3) { $label = "$($segs[0]) / $($segs[1])" }
         if ($tally.ContainsKey($label)) { $tally[$label] = $tally[$label] + 1 } else { $tally[$label] = 1 }
@@ -212,7 +212,7 @@ function Get-UploadRefusal($rels, [string]$root) {
     foreach ($rel in @($rels)) {
         if ($null -eq $rel) { continue }
         $total++
-        $segs = Get-RelSegments $rel
+        $segs = @(Get-RelSegments $rel)
         if ($segs.Count -lt 3) {
             $fname = ""
             if ($segs.Count -gt 0) { $fname = $segs[$segs.Count - 1] }
@@ -328,7 +328,7 @@ function Get-UploadCandidates([string]$root, [string[]]$allowedExt) {
         $reason = Get-UploadSkipReason $file $allowedExt
         if (-not $reason -and $file.FullName.Length -gt $rootNorm.Length) {
             $relLocal = ($file.FullName.Substring($rootNorm.Length).TrimStart("\", "/") -replace "\\", "/")
-            if (("/" + $relLocal) -match '/\.') { $reason = "dotfile" }
+            if (("/" + $relLocal) -match '/(?:\.|__MACOSX/)' ) { $reason = "dotfile" }
         }
         if ($reason) { $skipped[$reason] = $skipped[$reason] + 1 }
         else { $candidates.Add($file) }

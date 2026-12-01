@@ -443,7 +443,6 @@ export async function importSource(
     // copy to a true final PD; every file is remembered below).
     const patch: Partial<Doc<"brainSources">> = {};
     let rehomedFromDraft = false;
-    if (scienceCode && existing.scienceCode !== scienceCode) patch.scienceCode = scienceCode;
     if (args.importItem && !existing.importContentHash) {
       patch.importContentHash = args.importItem.contentHash;
       if (!existing.importItemId) patch.importItemId = args.importItem.itemId;
@@ -458,6 +457,12 @@ export async function importSource(
       rehomedFromDraft = true;
     }
     const approveNow = args.approve === true && existing.status === "pending";
+    const willRelabelRehomedDraft = rehomedFromDraft && !approveNow && existing.status === "approved";
+    // When re-homing an approved draft source, defer scienceCode to relabelImportedSource
+    // below so the relabel audit log records the scienceCode diff alongside writer/tier.
+    if (!willRelabelRehomedDraft && scienceCode && existing.scienceCode !== scienceCode) {
+      patch.scienceCode = scienceCode;
+    }
     if (approveNow) {
       // The approver's metadata wins over the nomination's defaults, in the
       // same patch, so the counts and the embed's filters follow it.
@@ -476,7 +481,7 @@ export async function importSource(
     // When a true final PD takes ownership of an already-approved draft source,
     // refresh writerName/writerTier (and scienceCode) through relabelImportedSource
     // so the Brain credits and ranks the final PD's writer and re-embeds if weight changed.
-    if (rehomedFromDraft && !approveNow && existing.status === "approved") {
+    if (willRelabelRehomedDraft) {
       const updated = (await ctx.db.get(existing._id)) ?? existing;
       await relabelImportedSource(
         ctx,
