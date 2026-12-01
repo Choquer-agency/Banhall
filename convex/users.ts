@@ -479,6 +479,7 @@ const pastWriterValidator = v.object({
   // by a person: Team says "From a PD" beside it.
   nameFromDocument: v.boolean(),
   fileCount: v.number(),
+  pdCount: v.optional(v.number()),
   reviewCount: v.number(),
   // No file points at it as writer or reviewer, and none remembers it from before a pick: Delete is offered.
   canDelete: v.boolean(),
@@ -543,6 +544,7 @@ export const listPastWriters = query({
         label: writerLabelFor(writer, null),
         nameFromDocument: Boolean(writer.name) && writer.nameSource === "document",
         fileCount: writer.fileCount,
+        pdCount: writer.finalPdCount ?? writer.fileCount,
         reviewCount: writer.reviewCount ?? 0,
         // Since 2026-11-17 a file that names it as its reviewer counts too.
         canDelete: !writerInUse(writer),
@@ -606,6 +608,42 @@ export const createPastWriter = mutation({
       domainError("INVALID_INPUT", "A person with that name is already listed.");
     }
     const now = Date.now();
+    // If Import already created a single bare unnamed writer row for these
+    // initials, upgrade it in place so existing files and future uploads share
+    // one curated writer record instead of splitting across two rows.
+    const bareImportMatches =
+      initials !== undefined
+        ? existingPast.filter(
+            (row) => row.createdVia === "import" && !row.name && row.initials === initials
+          )
+        : [];
+    if (bareImportMatches.length === 1) {
+      const target = bareImportMatches[0]!;
+      await ctx.db.patch(target._id, {
+        name,
+        nameSource: "person",
+        ...(args.staffRole ? { staffRole: args.staffRole } : {}),
+        isActive: args.isActive === true,
+        ...(args.weight !== undefined && args.weight !== null ? { tier: args.weight } : {}),
+        updatedBy: admin._id,
+        updatedAt: now,
+      });
+      forgetWriterMatches(ctx);
+      await ctx.scheduler.runAfter(0, internal.ingestion.refreshWriterFiles, {
+        writerId: target._id,
+        tab: "review",
+        cursor: null,
+      });
+      if (args.weight !== undefined && args.weight !== null) {
+        await ctx.scheduler.runAfter(0, internal.ingestion.retierWriterBrainCopies, {
+          writerId: target._id,
+          cursor: null,
+          actorId: admin._id,
+        });
+      }
+      const upgraded = (await ctx.db.get(target._id))!;
+      return { writerId: target._id, label: writerLabelFor(upgraded, null) };
+    }
     const writerId = await ctx.db.insert("pdWriters", {
       name,
       nameSource: "person",
@@ -619,6 +657,7 @@ export const createPastWriter = mutation({
       updatedBy: admin._id,
       updatedAt: now,
       fileCount: 0,
+      finalPdCount: 0,
     });
     forgetWriterMatches(ctx);
     if (initials !== undefined) await recheckInitials(ctx, initials);

@@ -66,9 +66,24 @@
   let busy = $state(false);
   let confirming = $state(false);
   let title = $state("");
-  // The title box starts from the stored title, and again whenever it changes on the server.
+  let lastFileId: string | null = null;
+  let lastSavedTitle = "";
+  // Re-seed when switching files, or when the stored title updates on the
+  // server while the box has no unsaved edits.
   $effect.pre(() => {
-    title = file.pdTitle ?? "";
+    const incomingId = file._id;
+    const incomingTitle = file.pdTitle ?? "";
+    if (incomingId !== lastFileId) {
+      lastFileId = incomingId;
+      lastSavedTitle = incomingTitle;
+      title = incomingTitle;
+      return;
+    }
+    if (incomingTitle !== lastSavedTitle) {
+      const clean = title.trim().replace(/\s+/g, " ") === lastSavedTitle;
+      lastSavedTitle = incomingTitle;
+      if (clean) title = incomingTitle;
+    }
   });
   const titleChanged = $derived(title.trim().replace(/\s+/g, " ") !== (file.pdTitle ?? ""));
 

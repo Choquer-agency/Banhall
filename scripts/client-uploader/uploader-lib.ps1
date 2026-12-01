@@ -213,7 +213,11 @@ function Get-UploadRefusal($rels, [string]$root) {
         if ($null -eq $rel) { continue }
         $total++
         $segs = Get-RelSegments $rel
-        if ($segs.Count -lt 3) { $short++ }
+        if ($segs.Count -lt 3) {
+            $fname = ""
+            if ($segs.Count -gt 0) { $fname = $segs[$segs.Count - 1] }
+            if ($fname -notmatch '^\d{2}[A-Za-z]?\s+.+\s+(?:19|20)\d{2}-\d{2}-\d{2}\s+[WRTSwrts]\d+') { $short++ }
+        }
         # Folder segments only: the last segment is the file name.
         for ($i = 0; $i -lt ($segs.Count - 1); $i++) {
             if ($segs[$i] -like "*applications*") {
@@ -319,8 +323,13 @@ function Get-UploadCandidates([string]$root, [string[]]$allowedExt) {
 
     $candidates = New-Object System.Collections.Generic.List[object]
     $skipped = [ordered]@{ link = 0; temp = 0; dotfile = 0; extension = 0 }
+    $rootNorm = "$root".TrimEnd("\", "/")
     foreach ($file in $files) {
         $reason = Get-UploadSkipReason $file $allowedExt
+        if (-not $reason -and $file.FullName.Length -gt $rootNorm.Length) {
+            $relLocal = ($file.FullName.Substring($rootNorm.Length).TrimStart("\", "/") -replace "\\", "/")
+            if (("/" + $relLocal) -match '/\.') { $reason = "dotfile" }
+        }
         if ($reason) { $skipped[$reason] = $skipped[$reason] + 1 }
         else { $candidates.Add($file) }
     }

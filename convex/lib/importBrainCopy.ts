@@ -30,7 +30,13 @@ import type { Doc, Id } from "../_generated/dataModel";
 import { deidentifyNames, isOrdinaryCompanyWord, NAME_EDGE_BEFORE, surfacePattern } from "./deidentify";
 import { parsePdFilename } from "../../shared/pdFilename";
 import { cleanDocumentWriterNames, writerNamesFromText } from "../../shared/writerNameFromText";
-import { clientNamesForRedaction, clientNamesFromSectionC } from "../../shared/pdSectionC";
+import { extractSectionA } from "../../shared/pdSectionA";
+import {
+  clientNamesForRedaction,
+  clientNamesFromSectionC,
+  contractorOrgNamesFromSectionC,
+} from "../../shared/pdSectionC";
+import { extractSectionBForBrain } from "../../shared/pdSectionDetect";
 import { normalizeCraScienceCode } from "../../shared/craScienceCodes";
 import { DEFAULT_WRITER_WEIGHT, writerWeight } from "../../shared/writerWeight";
 
@@ -49,6 +55,8 @@ export const IMPORT_BRAIN_ADDRESS_REDACTION = "[redacted address]";
 /** The refusals, in the words the Approve screen shows. */
 export const IMPORT_BRAIN_REFUSALS = {
   not_final_pd: "Only a final PD gets a Brain copy.",
+  draft_not_promoted:
+    "This file is still a draft or review copy. Confirm it as a Final PD or replace it with a T or S final before adding it to the Brain.",
   no_company: "Pick a company for this file first.",
   no_text: "This file has no text to copy into the Brain.",
   no_industry: "Pick an industry for this company.",
@@ -105,7 +113,11 @@ export type ImportBrainCopyInput = {
     | "writerName"
     | "documentWriterNames"
     | "documentClientNames"
-  >;
+  > & {
+    versionCode?: "W" | "R" | "T" | "S";
+    promotedFromDraft?: boolean;
+    documentClaimantName?: string;
+  };
   /** The company's row, or null for a company the app does not have yet. */
   company: Pick<Doc<"clients">, "name" | "industry" | "website"> | null;
   /** `companyIdentityNames` of the company ([] for a new one). */
@@ -114,6 +126,10 @@ export type ImportBrainCopyInput = {
   newCompanyIndustry?: string;
   /** The file's writer (`pdWriters`), if it has one. */
   writer: Pick<Doc<"pdWriters">, "name" | "tier" | "staffRole"> | null;
+  /** Resolved display label for the writer (prefers linked user display name over stale writer.name). */
+  writerLabel?: string | null;
+  /** Consulting firm names (from `privacy.firmNames`) scrubbed out of shared Brain copies. */
+  firmNames?: readonly string[];
   /** Words or names the person approving asked to remove too (product names, nicknames). */
   alsoRemove?: readonly string[];
 };
@@ -154,8 +170,22 @@ const GENERIC_NAME_WORDS = new Set([
   "products", "produits", "materials", "materiaux", "electric", "electrique", "electronics",
   "electronique", "machines", "machinerie", "tools", "outils", "design", "digital", "numerique",
   "network", "networks", "reseaux", "data", "donnees", "cloud", "medical", "medicale", "marine",
-  "water", "eau", "power", "controls", "instruments", "precision", "advanced", "applied", "national",
+  "water", "eau", "power", "controls", "instruments", "precision", "advanced", "applied", "national", "zone",
 ]);
+
+/** Common alphanumeric technical tokens that are never company brand codes. */
+const COMMON_ALPHANUMERIC_TECH = new Set([
+  "3D", "2D", "4D", "3G", "4G", "5G", "6G", "CO2", "H2O", "O2", "N2", "NH3", "CH4", "NO2", "SO2",
+  "B2B", "B2C", "MP3", "MP4", "M4A", "3GP", "2FA", "3PL", "W3C", "V1", "V2", "V3",
+]);
+
+/** True for short alphanumeric brand codes mixing digits and uppercase letters (e.g. "3GA"). */
+function isAlphanumericBrandToken(word: string): boolean {
+  const plain = fold(word);
+  if (plain.length < 3 || plain.length > 8) return false;
+  if (!/^(?=.*\p{N})(?=.*\p{Lu})[\p{Lu}\p{N}]+$/u.test(plain)) return false;
+  return !COMMON_ALPHANUMERIC_TECH.has(plain.toUpperCase());
+}
 
 /**
  * Acronyms common in SR&ED prose and in company names that must never be
@@ -278,6 +308,7 @@ export type CompanyNameVariants = {
 function distinctiveNameWord(word: string): boolean {
   const plain = fold(word);
   if (/^\p{N}+$/u.test(plain)) return plain.length >= 5;
+  if (isAlphanumericBrandToken(plain)) return true;
   if (isOrdinaryNameWord(plain) || isCommonAcronym(plain)) return false;
   if (plain.length >= 4) return true;
   // "Zyx", never "JRT" (an all-capitals word is an initialism, matched as written).
@@ -923,7 +954,11 @@ function leakForms(names: readonly string[], domainStems: readonly string[]): Le
     for (const [k, part] of parts.entries()) {
       const capitalized = /^\p{Lu}\p{Ll}+$/u.test(asWritten[k]);
       const digits = /^\p{N}+$/u.test(part);
-      if (digits ? part.length >= 5 : (part.length >= 4 || (part.length === 3 && capitalized)) && !isOrdinaryNameWord(part) && !isCommonAcronym(part)) {
+      const alphaBrand = isAlphanumericBrandToken(asWritten[k]);
+      if (
+        alphaBrand ||
+        (digits ? part.length >= 5 : (part.length >= 4 || (part.length === 3 && capitalized)) && !isOrdinaryNameWord(part) && !isCommonAcronym(part))
+      ) {
         words.add(part);
       }
     }
@@ -1064,8 +1099,12 @@ function itemFiscalYear(item: ImportBrainCopyInput["item"]): number | undefined 
   return item.fiscalYearEnd === undefined ? undefined : new Date(item.fiscalYearEnd).getUTCFullYear();
 }
 
-/** The company's names the copy hides, as written. */
-function organizationNames(input: ImportBrainCopyInput): string[] {
+/** The company's names (and legal T661 claimant / contractor / firm names) the copy hides, as written. */
+function organizationNames(
+  input: ImportBrainCopyInput,
+  claimantName?: string,
+  contractorOrgs: readonly string[] = []
+): string[] {
   const names = new Set<string>();
   const add = (name: string | undefined) => {
     const trimmed = name?.trim().replace(/\s+/g, " ");
@@ -1074,6 +1113,10 @@ function organizationNames(input: ImportBrainCopyInput): string[] {
   add(input.company?.name);
   for (const name of input.identity.organizations) add(name);
   add(input.item.clientName);
+  add(input.item.documentClaimantName);
+  add(claimantName);
+  for (const org of contractorOrgs) add(org);
+  for (const firm of input.firmNames ?? []) add(firm);
   // The client part of a scheme file name ("04 AcmeFarms 2025-03-31 T2.DW ..."):
   // as written, and as its CamelCase words.
   const parsed = parsePdFilename(input.item.name);
@@ -1086,10 +1129,10 @@ function organizationNames(input: ImportBrainCopyInput): string[] {
 
 /**
  * Builds the Brain copy of one import file from its full text, or says why
- * it cannot: not a final PD, no company, no text, no industry, or the
- * company's name still in the copy after the scrub. Approve shows the
- * scrubbed text to a person, who can add words to `alsoRemove`, before the
- * copy is made.
+ * it cannot: not a final PD, draft/review version without explicit promotion,
+ * no company, no text, no industry, or the company's name still in the copy
+ * after the scrub. Approve shows the scrubbed text to a person, who can add
+ * words to `alsoRemove`, before the copy is made.
  */
 export function buildImportBrainCopy(input: ImportBrainCopyInput, fullText: string): ImportBrainCopyResult {
   const refuse = (code: ImportBrainCopyRefusalCode, reason: string, logReason = reason): ImportBrainCopyResult => ({
@@ -1101,6 +1144,9 @@ export function buildImportBrainCopy(input: ImportBrainCopyInput, fullText: stri
   });
   const { item } = input;
   if (item.category !== "final_pd") return refuse("not_final_pd", IMPORT_BRAIN_REFUSALS.not_final_pd);
+  if ((item.versionCode === "R" || item.versionCode === "W") && !item.promotedFromDraft) {
+    return refuse("draft_not_promoted", IMPORT_BRAIN_REFUSALS.draft_not_promoted);
+  }
   if (!item.companyKey || !item.clientName?.trim()) return refuse("no_company", IMPORT_BRAIN_REFUSALS.no_company);
   if (!fullText.trim()) return refuse("no_text", IMPORT_BRAIN_REFUSALS.no_text);
   const industry = (input.company ? input.company.industry : input.newCompanyIndustry)?.trim();
@@ -1112,7 +1158,10 @@ export function buildImportBrainCopy(input: ImportBrainCopyInput, fullText: stri
   // sees them, and every pass then works on the text as it reads, so one can
   // never split a name, its initials or a joined word ("QM\u200BCloud").
   const text = fullText.normalize("NFC").replace(INVISIBLE_CHARACTERS, "");
-  const organizations = organizationNames(input);
+  const plainFull = visibleText(text);
+  const sectionA = extractSectionA(plainFull);
+  const contractorOrgs = contractorOrgNamesFromSectionC(plainFull);
+  const organizations = organizationNames(input, sectionA.claimantName, contractorOrgs);
   // An entry with no letter or digit could hide nothing, so it is refused
   // rather than ignored. A blank entry ("") is no entry.
   if ((input.alsoRemove ?? []).some((word) => word !== "" && alsoRemoveWords(word).length === 0)) {
@@ -1133,8 +1182,18 @@ export function buildImportBrainCopy(input: ImportBrainCopyInput, fullText: stri
       ...peopleNamedByCues(text),
     ]),
   ];
+  const scienceCode = normalizeCraScienceCode(item.scienceCode);
+  // Store scrubbed Section B narrative prose (Lines 242, 244, 246 + project title
+  // and science code) when CRA Section B is present, keeping full files on
+  // companyFiles and dropping Section A boilerplate, digit rulers, and Section C
+  // personnel/contractor tables from the shared Brain (2026-12-01 amendment).
+  const sectionB = extractSectionBForBrain(text, {
+    projectTitle: sectionA.projectTitle,
+    scienceCode,
+  });
+  const textToScrub = sectionB ?? text;
   const variants = companyNameVariants([...organizations, ...alsoRemoveNames], stem ? [stem] : []);
-  const content = scrubImportText(text, { organizations, people, hosts: host ? [host] : [], alsoRemove }, variants);
+  const content = scrubImportText(textToScrub, { organizations, people, hosts: host ? [host] : [], alsoRemove }, variants);
   const fiscalYear = itemFiscalYear(item);
 
   // The title is fixed words and a year, so only the text is checked.
@@ -1171,12 +1230,21 @@ export function buildImportBrainCopy(input: ImportBrainCopyInput, fullText: stri
     );
   }
 
+  const warnings = identityWarnings(content, [...organizations, ...alsoRemoveNames]);
+  if (
+    sectionB === null &&
+    (plainFull.length >= 800 ||
+      /\b(?:section\s+[ac]|part\s+[23]|name\s+of\s+claimant|line\s+2[0456]\d|t661|schedule\s+60)\b/i.test(plainFull))
+  ) {
+    warnings.unshift(
+      "Section B (Lines 242, 244, 246) could not be isolated automatically. Check this copy carefully so no Section A, Section C, or cost figures reach the Brain."
+    );
+  }
   const tier = input.writer?.tier;
-  const writerName = input.writer?.name?.trim() || item.writerName?.trim() || undefined;
-  const scienceCode = normalizeCraScienceCode(item.scienceCode);
+  const writerName = input.writerLabel?.trim() || input.writer?.name?.trim() || item.writerName?.trim() || undefined;
   return {
     ok: true,
-    warnings: identityWarnings(content, [...organizations, ...alsoRemoveNames]),
+    warnings,
     notCovered: IMPORT_BRAIN_NOT_COVERED,
     fields: {
       kind: "pd_pair",

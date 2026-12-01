@@ -34,28 +34,29 @@ describe("writer weights", () => {
     }
   });
 
-  it("resolves effective weight from custom override first, then staff role default, then global default", () => {
-    expect(defaultWeightForStaffRole("technical_manager")).toBe(0.8);
-    expect(defaultWeightForStaffRole("technical_writer")).toBe(0.5);
-    expect(defaultWeightForStaffRole("junior_technical_writer")).toBe(0.2);
+  it("resolves effective weight from custom override first, then uniform global default (no staff-role defaults)", () => {
+    expect(defaultWeightForStaffRole("technical_manager")).toBe(DEFAULT_WRITER_WEIGHT);
+    expect(defaultWeightForStaffRole("technical_writer")).toBe(DEFAULT_WRITER_WEIGHT);
+    expect(defaultWeightForStaffRole("junior_technical_writer")).toBe(DEFAULT_WRITER_WEIGHT);
     expect(defaultWeightForStaffRole("financial")).toBe(DEFAULT_WRITER_WEIGHT);
     expect(defaultWeightForStaffRole(undefined)).toBe(DEFAULT_WRITER_WEIGHT);
 
-    // Custom override always takes priority over staff role default.
+    // Custom override always applies when explicitly set on the writer.
     expect(writerWeight(0.01, "junior_technical_writer")).toBe(0.01);
     expect(writerWeight(1, "technical_writer")).toBe(1);
     expect(writerWeight(0, "technical_manager")).toBe(0);
 
-    // Without a custom override, staff role default applies.
-    expect(writerWeight(null, "technical_manager")).toBe(0.8);
-    expect(writerWeight(undefined, "technical_writer")).toBe(0.5);
-    expect(writerWeight(undefined, "junior_technical_writer")).toBe(0.2);
+    // Without a custom override, every staff role stays unassigned and uses DEFAULT_WRITER_WEIGHT (0.7).
+    expect(writerWeight(null, "technical_manager")).toBe(0.7);
+    expect(writerWeight(undefined, "technical_writer")).toBe(0.7);
+    expect(writerWeight(undefined, "junior_technical_writer")).toBe(0.7);
     expect(writerWeight(undefined, "financial")).toBe(0.7);
     expect(writerWeight(undefined, undefined)).toBe(0.7);
 
     // Brain check rank reflects the effective weight.
-    expect(brainCheckWriterRank(undefined, "technical_manager")).toBe(-800);
-    expect(brainCheckWriterRank(undefined, "junior_technical_writer")).toBe(-200);
+    expect(brainCheckWriterRank(undefined, "technical_manager")).toBe(-700);
+    expect(brainCheckWriterRank(undefined, "junior_technical_writer")).toBe(-700);
+    expect(brainCheckWriterRank(1, "technical_writer")).toBe(-1000);
     expect(brainCheckWriterRank(0.01, "junior_technical_writer")).toBe(-10);
   });
 });

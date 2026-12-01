@@ -137,8 +137,7 @@
       <div class="flex flex-col gap-1 text-xs leading-[calc(4/3)] text-ink-muted">
         {#if breakdown.unsorted}
           <p data-import-progress-unsorted-note>
-            Not sorted yet: file names with three or four sets of initials. They get a writer once the client confirms what the
-            extra initials mean.
+            Not sorted yet: final PDs without a confirmed writer slot yet. Open a file to review or assign its writer initials.
           </p>
         {/if}
         <p>Deleted files are not counted.</p>

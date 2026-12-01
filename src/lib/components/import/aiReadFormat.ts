@@ -67,11 +67,15 @@ const KNOWN_HEADINGS = new Set([
 ]);
 
 const KNOWN_METADATA_KEYS = [
+  /^name\s+of\s+claimant$/i,
+  /^project$/i,
+  /^taxation\s+year\s+ending$/i,
+  /^business\s+number$/i,
   /^project\s+start(?:\s+date)?$/i,
   /^project\s+end(?:\s+date)?$/i,
   /^start\s+date$/i,
   /^end\s+date$/i,
-  /^completion\s+date$/i,
+  /^completion(?:\s+or\s+expected\s+completion)?\s+date$/i,
   /^sites?$/i,
   /^locations?$/i,
   /^field\s+of\s+science(?:\s+or\s+technology)?(?:\s+code)?$/i,
@@ -133,6 +137,7 @@ const PRESERVED_ACRONYMS = new Set([
 const SCIENCE_CODE_LABEL = /^(?:field\s+of\s+science(?:\s+or\s+technology)?(?:\s+code)?|science\s+code|line\s+206)$/i;
 const MISSING_VALUE = /^(?:to\s+be\s+added|tbd|tba|missing|pending|unknown|none|n\/a|-+|_+|\?+)$/i;
 const PAGE_WORD_MARKER = /^(?:(?:page|p\.)\s+\d+(?:\s*(?:of|\/)\s*\d+)?|[-*\u2013\u2014]\s*\d{1,3}\s*[-*\u2013\u2014])$/i;
+const DIGIT_RULER_LINE = /^(?:1234567890){2,}\d*$|^01020304050607080910\d*$/;
 const MARKDOWN_TABLE_DIVIDER = /^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/;
 const INLINE_SECTION_LEAD =
   /^(Line\s+24[2468]|Uncertainty|Technological uncertainty|Work done|Work performed|Advancement|Technological advancement|Records kept|Supporting documentation)\s*(?::|-|\u2013|\u2014)\s+(.+)$/i;
@@ -140,6 +145,9 @@ const UNORDERED_BULLET_LINE = /^[-*\u2022\u25AA\u25E6\u2023]\s+(.+)$/;
 const ORDERED_ITEM_LINE = /^(\d+)[.)]\s+(.+)$/;
 const MARKDOWN_HEADING = /^#{1,6}\s+(.+?)\s*#*$/;
 const NUMBERED_HEADING = /^(\d+(?:\.\d+)?)[.)]\s+(.+)$/;
+const SECTION_LETTER_HEADING = /^Section\s+[A-D](?:\s*[-:\u2013\u2014]\s+.+)?$/i;
+const BOGUS_SHORT_HEADING = /^(?:yes|no|bn|n\/a|none|tbd|tba|and|or|\d+)$/i;
+const PERSON_NAME_ONLY = /^[A-Z][a-z]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]+$/;
 const TIMESTAMP_PREFIX = /^\d{1,2}:\d{2}(?::\d{2})?\b/;
 const KNOWN_FILE_EXT =
   /\.(?:docx?|pdf|xlsx?|csv|msg|eml|txt|md|rtf|pptx?|png|jpe?g|gif|webp|zip|json|xml|html?)$/i;
@@ -278,13 +286,17 @@ function parseHeadingLine(
 
   const withoutTrailingColon = clean.replace(/:$/, "").trim();
 
-  // CRA narrative line header: allow full CRA prompts (Line 244 is ~190 chars) before the 90-char cap,
-  // while keeping ordinary prose sentences ("Line 242 was revised in May.") as paragraphs.
+  // CRA narrative line header: allow full CRA prompts (Line 244 is ~190 chars),
+  // with or without the "Line " prefix and with or without "(Maximum N lines)".
   if (
-    /^Line\s+24[2468](?:$|[:\-\u2013\u2014]|\s+[:\-\u2013\u2014]|\s+What\b)/i.test(clean) &&
-    (clean.length <= 90 || clean.endsWith("?")) &&
+    /^(?:Line\s+)?24[2468](?:$|[:\-\u2013\u2014]|\s+[:\-\u2013\u2014]|\s+What\b)/i.test(clean) &&
+    (clean.length <= 90 || clean.endsWith("?") || /\(Maximum\s+\d+\s+lines?\)\s*$/i.test(clean)) &&
     clean.length <= 260
   ) {
+    return withoutTrailingColon;
+  }
+
+  if (SECTION_LETTER_HEADING.test(withoutTrailingColon) && clean.length <= 90) {
     return withoutTrailingColon;
   }
 
@@ -312,12 +324,15 @@ function parseHeadingLine(
     return null;
   }
 
-  // Short standalone title line followed by a body paragraph (not a sentence, not a metadata pair)
+  // Short standalone title line followed by a body paragraph (not a sentence,
+  // not a metadata pair, not a Yes/No/BN form cell, and not a Section C person name).
   if (
+    clean.length >= 4 &&
     clean.length <= 56 &&
     clean.split(" ").length <= 7 &&
     !/[.!?;,]$/.test(clean) &&
     /^[A-Z]/.test(clean) &&
+    !BOGUS_SHORT_HEADING.test(withoutTrailingColon) &&
     nextLine !== null &&
     nextLine.length > 0 &&
     !parseMetadataLine(rawLine, false) &&
@@ -326,7 +341,9 @@ function parseHeadingLine(
   ) {
     const isAllCaps = clean === clean.toUpperCase() && /[A-Z]{3}/.test(clean);
     if (isAllCaps) return formatAllCapsHeading(clean);
-    if (nextLine.length >= 45) return withoutTrailingColon;
+    if (nextLine.length >= 45 && !PERSON_NAME_ONLY.test(withoutTrailingColon)) {
+      return withoutTrailingColon;
+    }
   }
 
   return null;
@@ -416,10 +433,81 @@ export function formatAiReadDocument(
       continue;
     }
 
-    if (MARKDOWN_TABLE_DIVIDER.test(trimmed) || isPageMarker(trimmed)) {
+    if (MARKDOWN_TABLE_DIVIDER.test(trimmed) || isPageMarker(trimmed) || DIGIT_RULER_LINE.test(trimmed)) {
       flushParagraph();
       if (!nextContinuesOrderedList(i)) flushList();
       continue;
+    }
+
+    // Helper: collect the next N non-empty non-ruler line indexes starting at `from`.
+    const nextNonEmptyIndexes = (from: number, count: number): number[] => {
+      const found: number[] = [];
+      for (let j = from; j < rawLines.length && found.length < count; j++) {
+        const candidate = rawLines[j].trim();
+        if (!candidate || isPageMarker(candidate) || DIGIT_RULER_LINE.test(candidate)) continue;
+        found.push(j);
+      }
+      return found;
+    };
+
+    // CRA T661 multi-line table cells from mammoth.extractRawText:
+    // - Line 200 ("200" -> "Project title ..." -> "<value>")
+    // - Lines 202 / 204 / 206 table header block followed by 3 value cells
+    if (isPd && paragraphLines.length === 0 && listItems.length === 0) {
+      if (trimmed === "200") {
+        const nextTwo = nextNonEmptyIndexes(i + 1, 2);
+        if (
+          nextTwo.length === 2 &&
+          /^Project\s+title\b/i.test(rawLines[nextTwo[0]].trim()) &&
+          rawLines[nextTwo[1]].trim().length <= 160 &&
+          !/^(?:202|204|206)\b/.test(rawLines[nextTwo[1]].trim())
+        ) {
+          pushMetadata({
+            label: "Project title",
+            value: normalizeSpaces(stripInlineMarkdown(rawLines[nextTwo[1]].trim())),
+          });
+          i = nextTwo[1];
+          continue;
+        }
+      }
+      if (trimmed === "202") {
+        const nextEight = nextNonEmptyIndexes(i + 1, 8);
+        if (
+          nextEight.length >= 6 &&
+          /^Project\s+start\s+date\b/i.test(rawLines[nextEight[0]].trim()) &&
+          rawLines[nextEight[1]].trim() === "204" &&
+          /^Completion/i.test(rawLines[nextEight[2]].trim()) &&
+          rawLines[nextEight[3]].trim() === "206" &&
+          /^Field\s+of\s+science/i.test(rawLines[nextEight[4]].trim())
+        ) {
+          const isT661DateCell = (val: string) =>
+            /^(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|ongoing|in\s+progress|n\/?a|tbd)$/i.test(
+              val
+            );
+          const isT661ScienceCodeCell = (val: string) => /^\d\.\d{2}\.\d{2}(?:\b|\s|$)/.test(val);
+          const valIndices = nextEight.slice(5);
+          const vals = valIndices.map((idx) => normalizeSpaces(stripInlineMarkdown(rawLines[idx].trim())));
+          if (
+            vals.length >= 3 &&
+            isT661DateCell(vals[0]) &&
+            isT661DateCell(vals[1]) &&
+            isT661ScienceCodeCell(vals[2])
+          ) {
+            pushMetadata({ label: "Project start date", value: vals[0] });
+            pushMetadata({ label: "Completion date", value: vals[1] });
+            pushMetadata({ label: "Field of science or technology code", value: vals[2] });
+            i = valIndices[2];
+            continue;
+          }
+          if (vals.length >= 2 && isT661DateCell(vals[0]) && isT661ScienceCodeCell(vals[1])) {
+            // Blank Completion date cell: keep Start date and Science code without shifting values.
+            pushMetadata({ label: "Project start date", value: vals[0] });
+            pushMetadata({ label: "Field of science or technology code", value: vals[1] });
+            i = valIndices[1];
+            continue;
+          }
+        }
+      }
     }
 
     if (!skippedLeadingTitle && blocks.length === 0 && paragraphLines.length === 0 && titleKey) {

@@ -3,6 +3,7 @@ import {
   cleanDocumentClientNames,
   clientNamesForRedaction,
   clientNamesFromSectionC,
+  contractorOrgNamesFromSectionC,
   initialsOfClientName,
   matchClientInitials,
   parseSectionCPersonName,
@@ -172,6 +173,36 @@ describe("initialsOfClientName and matchClientInitials", () => {
       "William (Bill) Mercer",
       "Bill Mercer",
       "Samira Haddad",
+    ]);
+  });
+
+  it("extracts Line 268/269 external contractor individuals and contractor company names separately", () => {
+    const sample = [
+      "Section B - Project descriptions",
+      "244 Work performed: tested a 254 mm manifold at 260 C.",
+      "",
+      "Section C - Additional project information",
+      "254 Name",
+      "Jason Atakhanov",
+      "260 List the key individuals directly involved",
+      "Name\tQualifications/experience",
+      "Jason Atakhanov\tLead engineer",
+      "268 Names of individuals or companies",
+      "269 BN",
+      "Bailey Fisher",
+      "Acme Machining Ltd.\t123456789RC0001",
+      "Pacific Precision Fabrication Inc. - CNC sub-assemblies",
+      "270 Evidence to support your claim",
+      "Lab notebooks",
+    ].join("\n");
+
+    expect(clientNamesFromSectionC(sample)).toEqual([
+      { name: "Jason Atakhanov", source: "section_c" },
+      { name: "Bailey Fisher", source: "section_c" },
+    ]);
+    expect(contractorOrgNamesFromSectionC(sample)).toEqual([
+      "Acme Machining Ltd.",
+      "Pacific Precision Fabrication Inc.",
     ]);
   });
 });

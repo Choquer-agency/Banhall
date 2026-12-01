@@ -15,6 +15,7 @@
 
 import mammoth from "mammoth";
 import { safeErrorDetails } from "../lib/safeErrorDetails";
+import { unwrapTrackedMovesDocx } from "../lib/docxMetadata";
 import {
   getFileExtension,
   isImageFile,
@@ -209,12 +210,13 @@ export async function readFileOnServer(
       case "markdown":
         return reading("md", cap(utf8(bytes)));
       case "docx": {
+        const prepared = await unwrapTrackedMovesDocx(bytes);
         if (options.word === "plain") {
-          const result = await mammoth.extractRawText({ buffer: Buffer.from(bytes) });
+          const result = await mammoth.extractRawText({ buffer: Buffer.from(prepared) });
           return reading("docx", cap(result.value.trim()));
         }
         // Owner, 2026-10-26: Word files as Markdown, the same as the browser.
-        const markdown = await wordToMarkdown(mammoth, { buffer: Buffer.from(bytes) });
+        const markdown = await wordToMarkdown(mammoth, { buffer: Buffer.from(prepared) });
         return { ...reading("docx", cap(markdown.trim())), textFormat: "markdown" };
       }
       case "pdf":

@@ -1,13 +1,14 @@
 <!--
-  The version menu under a file's Version cell (board ao5): the three stages
-  in words ("T - to be submitted", "S - submitted", "R - in review"), then
-  the numbers 1 to 9. It starts on the file's own stage. Picking a stage
-  saves it at once with the file's number (1 when it has none) and keeps the
-  menu open, so someone changing S1 to T1 sees it saved with one click and
-  can still pick a number (live QA fixes, 2026-11-11). The tick follows the
-  clicks while the menu is open, not saves reading back. Picking a number saves
-  the stage shown with that number and closes the menu. A stage the server
-  refuses goes back to the file's own. Final PDs, drafts and review copies only.
+  The version menu under a file's Version cell (board ao5): the four stages
+  in words ("W - work in progress", "R - in review", "T - final (to be submitted)",
+  "S - final (submitted)"), then the numbers 0 to 9. It starts on the file's
+  own stage. Picking a stage saves it at once with the file's number (0 when
+  it has none) and keeps the menu open, so someone changing S0 to T0 sees it
+  saved with one click and can still pick a number (live QA fixes, 2026-11-11).
+  The tick follows the clicks while the menu is open, not saves reading back.
+  Picking a number saves the stage shown with that number and closes the menu.
+  A stage the server refuses goes back to the file's own. Final PDs, drafts
+  and review copies only.
 -->
 <script lang="ts">
   import type { Snippet } from "svelte";
@@ -48,7 +49,7 @@
     stage = value;
     if (value === (sent ?? code)) return;
     sent = value;
-    const saved = await onPick({ code: value, number: number ?? 1 });
+    const saved = await onPick({ code: value, number: number ?? 0 });
     if (saved !== false) return;
     // Refused: forget it, and show the file's own stage again unless another was picked since.
     if (sent === value) sent = undefined;

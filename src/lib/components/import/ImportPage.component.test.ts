@@ -88,7 +88,7 @@ describe("ImportPage", () => {
     // One slim toolbar row, then the sheet: no summary, tiles or progress.
     expect(one("[data-import-toolbar]")).not.toBeNull();
     expect(all('[role="progressbar"]')).toHaveLength(0);
-    expect(text(one("[data-import-legend]"))).toBe("Filled in by AI No mark: from the file name or a person");
+    expect(text(one("[data-import-legend]"))).toBe("Read from file No mark: from the file name or a person");
     expect(one('[data-import-legend] [data-ai-mark="aurora"]')).not.toBeNull();
     await expect.element(page.getByRole("button", { name: "Cedarline Systems" })).toBeVisible();
 

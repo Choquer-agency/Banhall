@@ -23,6 +23,7 @@ import {
   classifyItemPath,
   labelsOf,
   pairGroupKeyFor,
+  versionChainKeyFor,
   type IngestionCategory,
   type IngestionLabels,
 } from "./ingestionClassify";
@@ -108,6 +109,8 @@ type CheckInput = Pick<
   | "scienceCode"
   | "writerName"
   | "writerInitials"
+  | "versionCode"
+  | "promotedFromDraft"
   | "text"
   | "textStorageId"
 >;
@@ -136,6 +139,9 @@ export function checkReasonsFor(row: CheckInput): CheckReason[] {
     reasons.push("no_fiscal_year");
   }
   if (row.category === "final_pd") {
+    if ((row.versionCode === "R" || row.versionCode === "W") && !row.promotedFromDraft) {
+      reasons.push("draft_in_final");
+    }
     if (!row.scienceCode) reasons.push("no_science_code");
     // Since 2026-11-16 a file's initials give its writer (convex/lib/teamRoster.ts
     // writerForInitials), unless they could be more than one person: then
@@ -547,6 +553,7 @@ export type DerivedFields = {
   companyKey: string | undefined;
   fiscalYear: number | undefined;
   pairGroupKey: string;
+  versionChainKey: string | undefined;
   scienceCodeSource: IngestionItemFields["scienceCodeSource"];
   writerNameSource: IngestionItemFields["writerNameSource"];
   writerId: IngestionItemFields["writerId"];
@@ -577,6 +584,7 @@ export function derivedFields(row: IngestionItemFields & { category: IngestionCa
     companyKey,
     fiscalYear,
     pairGroupKey: pairGroupKeyFor(companyKey, fiscalYear),
+    versionChainKey: versionChainKeyFor(companyKey, fiscalYear, row.pdNumber),
     scienceCodeSource: row.scienceCode === undefined ? undefined : row.scienceCodeSource,
     writerNameSource: row.writerName === undefined ? undefined : row.writerNameSource,
     // An approved file may point at a writer with no stored name (one
@@ -737,6 +745,10 @@ export function labelPatchFields(patch: SheetLabelPatch): {
     fields.category = patch.category;
     labels.push("category");
   }
+  if (patch.promotedFromDraft !== undefined) {
+    fields.promotedFromDraft = patch.promotedFromDraft ? true : undefined;
+    if (!labels.includes("category")) labels.push("category");
+  }
 
   if (patch.fiscalYearEnd !== undefined) {
     const end = patch.fiscalYearEnd;
@@ -791,7 +803,7 @@ export function labelPatchFields(patch: SheetLabelPatch): {
 /** The row fields each label sets (labelPatchFields). */
 const LABEL_FIELDS: Record<EditableLabel, ReadonlyArray<keyof IngestionItemFields>> = {
   company: ["clientName"],
-  category: ["category"],
+  category: ["category", "promotedFromDraft"],
   fiscalYearEnd: ["fiscalYearEnd", "fiscalYearEndAssumed"],
   pdNumber: ["pdNumber"],
   version: ["versionCode", "versionNumber"],

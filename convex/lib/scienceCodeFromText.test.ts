@@ -94,6 +94,40 @@ describe("scienceCodeFromText", () => {
     expect(scienceCodeFromText("1.02.01 Field of science or technology: 2.02.09")).toBe("2.02.09");
   });
 
+  it("reads the 3-column CRA Section A table layout, long official CRA labels, and Markdown rows", () => {
+    const t661Table = [
+      "202",
+      "",
+      "Project start date",
+      "",
+      "204",
+      "",
+      "Completion or expected completion date",
+      "",
+      "206",
+      "",
+      "Field of science or technology code",
+      "",
+      "2025-01",
+      "",
+      "2026-12",
+      "",
+      "2.07.06 Marine engineering, sea vessels, and ocean engineering",
+    ].join("\n");
+    expect(scienceCodeFromText(t661Table)).toBe("2.07.06");
+
+    const markdownTable = [
+      "| 202 Project start date | 204 Completion date | 206 Field of science or technology code |",
+      "| --- | --- | --- |",
+      "| 2025-01 | 2026-12 | 4.04.01 - Agriculture biotechnology & food biotechnology |",
+    ].join("\n");
+    expect(scienceCodeFromText(markdownTable)).toBe("4.04.01");
+
+    const crossRef =
+      "Field of science or technology code: 4.01.08 Other agricultural sciences (agricultural biotechnology under 4.04.01)";
+    expect(scienceCodeFromText(crossRef)).toBe("4.01.08");
+  });
+
   it("does not read a long paragraph after the field line", () => {
     const paragraph =
       "2.02.01 builds of the controller firmware ran all year, and the team logged every fault the sensors raised.";

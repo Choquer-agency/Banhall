@@ -43,8 +43,11 @@ SCAN_WALKED=0; SCAN_LINK=0; SCAN_TEMP=0; SCAN_DOTFILE=0; SCAN_EXTENSION=0; SCAN_
 pause_exit() { echo ""; read -r -p "Press Enter to close " _; exit "${1:-0}"; }
 
 # Our own controlled config format — simple key extraction is fine here.
+# Unescapes \" and \\ written by save_root so paths round-trip cleanly.
 json_get() {
-  sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG" | head -1
+  sed -nE 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' "$CONFIG" |
+    head -1 |
+    sed 's/\\"/"/g; s/\\\\/\\/g'
 }
 
 # Remember the chosen folder for next time (config is our own format).
@@ -237,7 +240,10 @@ upload_refusal() {
   # root ("D:\Scans\…") loses its separators.
   ROOT="$1" awk "$REL_SEGMENTS_AWK"'
     { total++
-      if (n < 3) short++
+      if (n < 3) {
+        fname = seg[n]
+        if (fname !~ /^[0-9][0-9][A-Za-z]?[[:space:]]+.*[[:space:]](19|20)[0-9][0-9]-[0-9][0-9]-[0-9][0-9][[:space:]]+[WRTSwrts][0-9]+/) short++
+      }
       for (i = 1; i < n; i++) if (tolower(seg[i]) ~ /applications/) {
         path = seg[1]; for (j = 2; j <= i; j++) path = path SUBSEP seg[j]
         if (!(path in seen)) { seen[path] = 1; order[++k] = path }
@@ -350,23 +356,27 @@ skip_reason() {
 # silently. Walking `-type f -o -type l` and classifying in the loop is what
 # makes every skip countable instead of invisible.
 collect_candidates() {
-  local root="$1" prefix="$2" f name reason errfile is_link
+  local root="$1" prefix="$2" f rel_local name reason errfile is_link
   SCAN_WALKED=0; SCAN_LINK=0; SCAN_TEMP=0; SCAN_DOTFILE=0; SCAN_EXTENSION=0; SCAN_ERRORS=0
   : > "$EXTLIST"
   errfile="$(mktemp)"
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     SCAN_WALKED=$((SCAN_WALKED + 1))
+    rel_local="${f#"$root"/}"
     name="${f##*/}"
     ext_of "$name" >> "$EXTLIST"
     if [ -L "$f" ]; then is_link=1; else is_link=0; fi
     reason="$(skip_reason "$name" "$is_link")"
+    if [ -z "$reason" ]; then
+      case "/$rel_local" in */.*) reason="dotfile" ;; esac
+    fi
     case "$reason" in
       link) SCAN_LINK=$((SCAN_LINK + 1)) ;;
       temp) SCAN_TEMP=$((SCAN_TEMP + 1)) ;;
       dotfile) SCAN_DOTFILE=$((SCAN_DOTFILE + 1)) ;;
       extension) SCAN_EXTENSION=$((SCAN_EXTENSION + 1)) ;;
-      *) printf '%s\t%s\n' "$prefix${f#"$root"/}" "$f" >> "$FILELIST" ;;
+      *) printf '%s\t%s\n' "$prefix$rel_local" "$f" >> "$FILELIST" ;;
     esac
   done < <(find "$root" \( -type f -o -type l \) -print 2>"$errfile")
   SCAN_ERRORS="$(wc -l < "$errfile" | tr -d ' ')"
@@ -433,6 +443,12 @@ urlencode() {
 upload_one() {
   local REL="$1" FILE="$2" SIZE HASH MTIME URI OK ATTEMPT BODY STATUS REASON KIND WHY
   SIZE="$(file_size "$FILE")"
+  if [ "$SIZE" -eq 0 ]; then
+    SKIPPED=$((SKIPPED + 1))
+    echo "  - empty       $REL"
+    log_line "SKIPPED	$REL	empty"
+    return 0
+  fi
   if [ "$SIZE" -gt "$MAX_BYTES" ]; then
     TOO_LARGE=$((TOO_LARGE + 1))
     echo "  - too large   $REL"
@@ -490,7 +506,7 @@ upload_one() {
         log_line "STAGED	$REL	$KIND"
       fi
       OK=1; rm -f "$BODY"; break
-    elif [ "$STATUS" -ge 400 ] && [ "$STATUS" -lt 500 ]; then
+    elif [ "$STATUS" -ge 400 ] && [ "$STATUS" -lt 500 ] && [ "$STATUS" != "408" ] && [ "$STATUS" != "429" ]; then
       # Surface the server's explanation ("expected Client/Fiscal year/…",
       # "upload corrupted?", …) instead of a bare status number.
       WHY="$(sed -n 's/.*"error":"\([^"]*\)".*/\1/p' "$BODY")"

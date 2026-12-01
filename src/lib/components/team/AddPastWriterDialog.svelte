@@ -13,10 +13,9 @@
     savedInitials,
   } from "../../../../shared/importSheetRules";
   import {
-    defaultWeightForStaffRole,
+    DEFAULT_WRITER_WEIGHT,
     parseWriterWeight,
     WRITER_STAFF_ROLES,
-    WRITER_STAFF_ROLE_DEFAULT_WEIGHTS,
     WRITER_STAFF_ROLE_LABELS,
     WRITER_WEIGHT_RULE,
     writerWeightText,
@@ -78,19 +77,14 @@
   const staffRoleItems = $derived([
     {
       value: "",
-      label: canSetWeight ? "Not set (default weight 0.7)" : "Not set",
+      label: "Not set",
     },
-    ...WRITER_STAFF_ROLES.map((role) => {
-      const w = WRITER_STAFF_ROLE_DEFAULT_WEIGHTS[role];
-      return {
-        value: role,
-        label: canSetWeight
-          ? `${WRITER_STAFF_ROLE_LABELS[role]} (${w !== null ? `default weight ${writerWeightText(w)}` : "unweighted"})`
-          : WRITER_STAFF_ROLE_LABELS[role],
-      };
-    }),
+    ...WRITER_STAFF_ROLES.map((role) => ({
+      value: role,
+      label: WRITER_STAFF_ROLE_LABELS[role],
+    })),
   ]);
-  const roleDefaultText = $derived(writerWeightText(defaultWeightForStaffRole(selectedStaffRole)));
+  const defaultWeightText = writerWeightText(DEFAULT_WRITER_WEIGHT);
   const title = $derived(mode === "create" ? "Add person without login" : "Edit initials and status");
   const description = $derived(
     mode === "create"
@@ -194,7 +188,7 @@
         bind:value={staffRole}
         items={staffRoleItems}
         ariaLabel="PD staff role"
-        placeholder={canSetWeight ? "Not set (default weight 0.7)" : "Not set"}
+        placeholder="Not set"
         size="md"
         disabled={saving}
       />
@@ -235,12 +229,12 @@
           autocomplete="off"
           spellcheck="false"
           maxlength={8}
-          placeholder={roleDefaultText}
+          placeholder={defaultWeightText}
           bind:value={weightText}
           class="w-32"
         />
         <p class="text-xs leading-[calc(4/3)] text-ink-muted">
-          Leave empty to use {roleDefaultText} from their PD role. Only workspace owners and developers see weights.
+          Leave empty to use {defaultWeightText}, the default weight for writers with none. Only workspace owners and developers see weights.
         </p>
       </div>
     {/if}

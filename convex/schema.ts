@@ -4755,7 +4755,13 @@ export default defineSchema({
     itemId: v.id("ingestionItems"),
     // 2026-11-18 (second) widen: "reopen_brain_check", a final PD kept out
     // of the Brain that an Admin put back in Brain check.
-    action: v.union(v.literal("edit"), v.literal("send_back"), v.literal("reopen_brain_check")),
+    // 2026-12-01 widen: "promote_draft", an Admin confirmed an orphan W/R draft as Final PD.
+    action: v.union(
+      v.literal("edit"),
+      v.literal("send_back"),
+      v.literal("reopen_brain_check"),
+      v.literal("promote_draft")
+    ),
     userId: v.id("users"),
     at: v.number(),
     changes: v.optional(
@@ -4932,6 +4938,17 @@ export default defineSchema({
     coWriterInitials: v.optional(v.array(v.string())),
     extraClientInitials: v.optional(v.array(v.string())),
     pdTitle: v.optional(v.string()),
+    // 2026-12-01 widen: cross-category PD workflow chain key
+    // (`${companyKey}::${fiscalYear}::${pdNumber}`), normalized extracted-text
+    // hash (detects identical-text R3/T0 copies whose zip bytes differ only by
+    // SharePoint customXml GUIDs), explicit orphan-draft promotion override,
+    // OOXML review/comment counts, and legal claimant from CRA Section A.
+    versionChainKey: v.optional(v.string()),
+    extractedTextHash: v.optional(v.string()),
+    promotedFromDraft: v.optional(v.boolean()),
+    trackChangeCount: v.optional(v.number()),
+    commentCount: v.optional(v.number()),
+    documentClaimantName: v.optional(v.string()),
     // 2026-11-11 widen (Import sheet, phase 2). Worked out on every write by
     // convex/lib/ingestionSheet.ts settleItem; absent on rows not written
     // since, until ingestion.backfillIngestionLabels runs. A row with no
@@ -5094,6 +5111,7 @@ export default defineSchema({
     .index("by_driveItemId", ["driveItemId"])
     .index("by_status", ["status"])
     .index("by_pairGroupKey", ["pairGroupKey"])
+    .index("by_versionChainKey", ["versionChainKey"])
     .index("by_pairStatus", ["pairStatus"])
     .index("by_portedProjectId", ["portedProjectId"])
     // Import sheet (phase 2). Rows with no company have no companyKey. The
@@ -5212,6 +5230,10 @@ export default defineSchema({
     // step by ingestion.ts insertItem and patchItem, so Team never counts
     // by reading files.
     fileCount: v.number(),
+    // 2026-12-01 widen: live category === "final_pd" rows on review or approved
+    // pointing at this writer (excludes drafts, review copies, and deleted/rejected
+    // rows), used for Team's "PDs" column. Absent on legacy rows until rewritten.
+    finalPdCount: v.optional(v.number()),
     // How many files following a pick remember this writer as the one they
     // had before it (ingestionItems.writerBeforePick), so the pick's Undo
     // can give them back: a writer held this way is never removed. Absent: 0.

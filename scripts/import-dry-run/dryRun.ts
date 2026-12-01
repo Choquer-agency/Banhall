@@ -27,8 +27,10 @@ import {
   type IngestionCategory,
 } from "../../convex/lib/ingestionClassify";
 import { pathFieldsFor, takesInitialsWriter } from "../../convex/lib/ingestionSheet";
+import { scienceCodeFromText } from "../../convex/lib/scienceCodeFromText";
 import { extractText } from "../../convex/ingestionSync";
 import { parsePdFilename } from "../../shared/pdFilename";
+import { clientNamesFromSectionC } from "../../shared/pdSectionC";
 import { writerInitialsKey } from "../../shared/importSheetRules";
 import { writerNameForInitials, writerNamesFromText } from "../../shared/writerNameFromText";
 import { companyFolderPaths } from "../../src/lib/components/import/importIntake";
@@ -216,11 +218,17 @@ export function extensionLabel(fileName: string): string {
   return KNOWN_EXTENSIONS.has(ext) ? `.${ext}` : "other";
 }
 
-/** The version token's initials groups in a name ("T0.DW.PN.SO" has 3), or 0 when it has no version token. */
+/** The version token's initials groups in a name ("T0.DW.PN.SO" has 3), or null when it has no version token. */
 export function versionInitialsGroups(fileName: string): string[] | null {
+  const parsed = parsePdFilename(fileName);
+  if (parsed?.initialsGroups && parsed.initialsGroups.length > 0) return parsed.initialsGroups;
+  if (parsed) {
+    const basic = [parsed.writerInitials, parsed.reviewerInitials].filter((v): v is string => Boolean(v));
+    if (basic.length > 0) return basic;
+  }
   const stem = fileName.replace(/\.(docx|doc|pdf|txt|vtt)$/i, "");
   for (const token of stem.split(/\s+/)) {
-    const match = /^[RrSsTt]\d+((?:\.[A-Za-z]{2,3})+)$/.exec(token);
+    const match = /^[WwRrSsTt]\d+((?:\.[A-Za-z]{2,3})+)\.?$/.exec(token);
     if (match) return match[1].slice(1).split(".").map((part) => part.toUpperCase());
   }
   return null;
@@ -397,7 +405,7 @@ export type DryRunReport = {
   draftAndReviewNames: { total: number; withVersion: number };
   writerInitials: Counter;
   reviewerInitials: Counter;
-  /** From final PD version tokens with 3 or more initials groups, which the scheme does not read yet. */
+  /** From final PD version tokens with 3 or more initials groups (writer, reviewer, client, financial). */
   longVersionInitials: { firstGroup: Counter; laterGroups: Counter };
   writerNames: { finalPd: WriterNameCounts; draftOrReview: WriterNameCounts } | null;
   text: {
@@ -405,6 +413,9 @@ export type DryRunReport = {
     noText: Counter;
     couldNotRead: Counter;
     finalPdTextChars: SizeStats;
+    finalPdsWithScienceCode: number;
+    finalPdsWithoutScienceCode: number;
+    finalPdsWithSectionCContacts: number;
     sameTextGroups: number;
     filesInSameTextGroups: number;
     sameBytesGroups: number;
@@ -537,8 +548,9 @@ export async function runDryRun(root: string, options: DryRunOptions): Promise<D
         files.systemOrHidden += 1;
         return;
       }
-      // The upload route (convex/http.ts) refuses a file that is not in a client folder.
-      if (relPath.split("/").length < 2) {
+      // The upload route (convex/http.ts) refuses a loose top-level file unless
+      // its filename carries the full Banhall PD scheme (Client + FYE + version).
+      if (relPath.split("/").length < 2 && parsePdFilename(relPath) === null) {
         files.looseTopLevel += 1;
         return;
       }
@@ -606,6 +618,9 @@ export async function runDryRun(root: string, options: DryRunOptions): Promise<D
     noText: {} as Counter,
     couldNotRead: {} as Counter,
     finalPdTextChars: null as SizeStats,
+    finalPdsWithScienceCode: 0,
+    finalPdsWithoutScienceCode: 0,
+    finalPdsWithSectionCContacts: 0,
     sameTextGroups: 0,
     filesInSameTextGroups: 0,
     sameBytesGroups: 0,
@@ -694,7 +709,12 @@ export async function runDryRun(root: string, options: DryRunOptions): Promise<D
     if (fileText !== undefined) {
       const key = sha256(fileText.replace(/\s+/g, " "));
       textKeys.set(key, (textKeys.get(key) ?? 0) + 1);
-      if (category === "final_pd") finalPdChars.push(fileText.length);
+      if (category === "final_pd") {
+        finalPdChars.push(fileText.length);
+        if (scienceCodeFromText(fileText)) text.finalPdsWithScienceCode += 1;
+        else text.finalPdsWithoutScienceCode += 1;
+        if (clientNamesFromSectionC(fileText).length > 0) text.finalPdsWithSectionCContacts += 1;
+      }
     }
     if (takesWriter) {
       if (fileText === undefined) nameCounts.notRead += 1;
@@ -835,7 +855,7 @@ export function formatReport(report: DryRunReport): string {
     "Initials in file names (initials only)",
     `  writer: ${counterLine(report.writerInitials)}`,
     `  reviewer: ${counterLine(report.reviewerInitials)}`,
-    "  in final PD version tokens with 3 or more groups, which the scheme does not read yet:",
+    "  in final PD version tokens with 3 or more groups (writer, reviewer, client, financial):",
     `    first group: ${counterLine(report.longVersionInitials.firstGroup)}`,
     `    later groups: ${counterLine(report.longVersionInitials.laterGroups)}`,
     `  ${INITIALS_NOTE.replace("\n", " ")}`
@@ -860,6 +880,8 @@ export function formatReport(report: DryRunReport): string {
       s
         ? `  final PD text size in characters (${s.count} PDs): shortest ${s.min}, middle ${s.median}, 95 in 100 are at most ${s.p95}, longest ${s.max}`
         : "  final PD text size: no final PD text read",
+      `  final PDs with science code read from text: ${t.finalPdsWithScienceCode}, missing: ${t.finalPdsWithoutScienceCode}`,
+      `  final PDs with Section C contacts read from text: ${t.finalPdsWithSectionCContacts}`,
       `  groups of files with the same text: ${t.sameTextGroups} (${t.filesInSameTextGroups} files)`,
       `  groups of files with the same bytes: ${t.sameBytesGroups} (${t.filesInSameBytesGroups} files)`
     );

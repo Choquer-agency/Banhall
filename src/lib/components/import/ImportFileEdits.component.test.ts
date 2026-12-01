@@ -177,8 +177,8 @@ describe("changing one file on the Import sheet", () => {
     expect(all("[data-import-version-code]", menu).map((node) => text(node))).toEqual([
       "W - work in progress",
       "R - in review",
-      "T - to be submitted",
-      "S - submitted",
+      "T - final (to be submitted)",
+      "S - final (submitted)",
     ]);
     expect(all("[data-import-version-number]", menu).map((node) => text(node))).toEqual(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
     // It starts on the file's own T2.
@@ -214,7 +214,7 @@ describe("changing one file on the Import sheet", () => {
     await expect.poll(() => labelCalls().at(-1)).toEqual({ ids: ["pd2"], patch: { version: { code: "R", number: 4 } } });
     await expect.poll(() => one("[data-import-version-menu]")).toBeNull();
 
-    // A file with no version yet takes number 1 with its stage.
+    // A file with no version yet takes number 0 (Banhall's first version, e.g. T0) with its stage.
     __setPaginatedRowsForArgs("ingestion:sheetFiles", filesArgs("final_pd"), [
       ...FINAL_PDS,
       row("pd7", { pdNumber: "7", pdTitle: "Cold room alarm", fiscalYearEnd: MAR_31_2025, writerName: "Sam Okafor", scienceCode: "2.02.09", scienceCodeSource: "person" }),
@@ -222,7 +222,7 @@ describe("changing one file on the Import sheet", () => {
     await expect.poll(() => one('[data-import-file="pd7"]')).not.toBeNull();
     await userEvent.click(inRow("pd7", "[data-import-version-edit]"));
     await userEvent.click(one('[data-import-version-code="T"]')!);
-    await expect.poll(() => labelCalls().at(-1)).toEqual({ ids: ["pd7"], patch: { version: { code: "T", number: 1 } } });
+    await expect.poll(() => labelCalls().at(-1)).toEqual({ ids: ["pd7"], patch: { version: { code: "T", number: 0 } } });
     await userEvent.keyboard("{Escape}");
 
     // A stage the server refuses goes back to the file's own.
@@ -466,7 +466,12 @@ describe("changing one file on the Import sheet", () => {
     const HALDEN = { companyKey: "halden foods", displayName: "Halden Foods", total: 98, needsCheck: 98 };
     __setQueryDataForArgs("ingestion:sheetSearch", { tab: "review", text: "hal" }, { files: [], companies: [HALDEN] });
     __setQueryDataForArgs("ingestion:sheetSearch", { tab: "review", text: "halden foods" }, { files: [], companies: [HALDEN] });
+    __setQueryDataForArgs("ingestion:sheetSearch", { tab: "review", text: "PendingClient" }, { files: [], companies: [] });
     __setQueryDataForArgs("ingestion:sheetSearch", { tab: "review", text: "Northgate Labs" }, { files: [], companies: [] });
+    __setQueryDataForArgs("ingestion:searchCanonicalClients", { text: "" }, []);
+    __setQueryDataForArgs("ingestion:searchCanonicalClients", { text: "hal" }, []);
+    __setQueryDataForArgs("ingestion:searchCanonicalClients", { text: "halden foods" }, []);
+    __setQueryDataForArgs("ingestion:searchCanonicalClients", { text: "Northgate Labs" }, []);
     await mount();
 
     await userEvent.hover(fileRow("pd2"));
@@ -525,7 +530,12 @@ describe("changing one file on the Import sheet", () => {
     await userEvent.keyboard("{Enter}");
     expect(labelCalls()).toHaveLength(before);
 
-    // Or a new company, typed, once the search has found none.
+    // Even once sheetSearch answers empty, "New company" waits until canonical client search answers too.
+    await userEvent.fill(page.getByRole("combobox", { name: "Company" }), "PendingClient");
+    await expect.element(page.getByText("Searching...")).toBeVisible();
+    expect(one("[data-import-name-new]")).toBeNull();
+
+    // Or a new company, typed, once both searches have found none.
     await userEvent.fill(page.getByRole("combobox", { name: "Company" }), "Northgate Labs");
     await userEvent.click(page.getByText('New company "Northgate Labs"'));
     await expect.poll(() => labelCalls().at(-1)).toEqual({ ids: ["pd2"], patch: { company: "Northgate Labs" } });

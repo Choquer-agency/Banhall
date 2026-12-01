@@ -82,14 +82,14 @@ beforeAll(async () => {
   // Final PDs: two scheme-named (DW, and PN reviewed by SO), one not.
   await put(`${year}/Submitted/04 CedarlineSystems 2025-03-31 T1.DW Project4.docx`, dwPd);
   await put(
-    `${year}/Submitted/05 CedarlineSystems 2025-03-31 R2.PN.SO Sensors.docx`,
+    `${year}/Submitted/05 CedarlineSystems 2025-03-31 T2.PN.SO Sensors.docx`,
     await docxBody(paragraph("Written by Priya Nair") + paragraph("Sensor housing trials, a longer text than the other one."))
   );
   await put(`${year}/Submitted/Cedarline Systems PD 2 final Priya Nair.docx`, await docxBody(paragraph("Author: Kim Tran")));
-  // A version token with three initials groups, which the scheme does not read.
+  // A version token with three initials groups, unpacked positionally.
   await put(`${year}/Submitted/06 Cedarline Systems 2025-03-31 T0.DW.PN.SO Seals.docx`, await docxBody(paragraph("Prepared by Dana Whitlock")));
-  // A draft with the same bytes as the DW final PD, with a version token.
-  await put(`${year}/Drafts/04 CedarlineSystems 2025-03-31 R1.DW Project4.docx`, dwPd);
+  // A draft with the same bytes as the DW final PD, with a W version token.
+  await put(`${year}/Drafts/04 CedarlineSystems 2025-03-31 W1.DW Project4.docx`, dwPd);
   await put(`${year}/In Review/notes for Sam Okafor.txt`, `${SECRET_SENTENCE}.`);
   await put(`${year}/WIP/Technical/Audio/interview Kim Tran.txt`, "Interviewer: what changed in the second trial?");
   await put(`${year}/Financials/claim.docx`, "not really a Word file");

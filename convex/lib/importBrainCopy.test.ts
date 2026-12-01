@@ -441,4 +441,85 @@ describe("the copy's fields", () => {
     expect(buildImportBrainCopy(input({}, { companyKey: undefined, clientName: undefined }), PD)).toMatchObject({ ok: false, code: "no_company" });
     expect(buildImportBrainCopy(input(), "   ")).toMatchObject({ ok: false, code: "no_text" });
   });
+
+  test("refuses W and R versions in final_pd unless explicitly promotedFromDraft", () => {
+    const rUnpromoted = buildImportBrainCopy(input({}, { category: "final_pd", versionCode: "R" }), PD);
+    expect(rUnpromoted).toMatchObject({ ok: false, code: "draft_not_promoted" });
+    const wUnpromoted = buildImportBrainCopy(input({}, { category: "final_pd", versionCode: "W" }), PD);
+    expect(wUnpromoted).toMatchObject({ ok: false, code: "draft_not_promoted" });
+
+    const rPromoted = buildImportBrainCopy(
+      input({}, { category: "final_pd", versionCode: "R", promotedFromDraft: true }),
+      PD
+    );
+    expect(rPromoted.ok).toBe(true);
+  });
+
+  test("stores scrubbed Section B prose only, scrubbing Section A claimant, Line 268 contractor orgs, firmNames, and alphanumeric brands while preserving ordinary words like zone", () => {
+    const t661 = [
+      "Name of Claimant: MacKenzie & MacKenzie Consulting Inc.",
+      "Project: 01",
+      "Taxation Year Ending: 2026-07-31",
+      "200",
+      "Project title",
+      "Multi-GPU Zone Extraction Pipeline",
+      "Section B",
+      "242 What scientific or technological uncertainties did you attempt to overcome? (Maximum 350 words)",
+      "1234567890123456789012345678901234567890",
+      "3GA engineers and MacKenzie & MacKenzie Consulting Inc. investigated buffer zone throttling with Banhall Advisors and Acme Machining Ltd.",
+      "244 What work did you perform? (Maximum 700 words)",
+      "Sean MacKenzie and Bailey Fisher tested multi-GPU batching across the staging zone.",
+      "246 What scientific or technological advancements did you achieve? (Maximum 350 words)",
+      "Achieved deterministic throughput across every processing zone.",
+      "Part 2 Section C - Project information",
+      "254 Name Sean MacKenzie",
+      "268 Names of individuals or companies",
+      "Bailey Fisher",
+      "Acme Machining Ltd.",
+      "Part 3 - Expenditures",
+      "300 Salary 240000",
+    ].join("\n");
+
+    const result = buildImportBrainCopy(
+      input(
+        {
+          company: { name: "3GA Zone Systems", industry: "software" },
+          identity: { organizations: ["3GA Zone Systems"], people: [] },
+          firmNames: ["Banhall Advisors"],
+          writer: { name: "Old Name", tier: 0.9 },
+          writerLabel: "Orel Moisa",
+        },
+        {
+          name: "01 3GAZoneSystems 2026-07-31 T0.OM.TL.SM Pipeline.docx",
+          clientName: "3GA Zone Systems",
+          companyKey: "3ga zone systems",
+          versionCode: "T",
+          scienceCode: "2.02.09",
+        }
+      ),
+      t661
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.fields.writerName).toBe("Orel Moisa");
+    expect(result.fields.content).toContain("Project title: Multi-GPU Zone Extraction Pipeline");
+    expect(result.fields.content).toContain("Field of science or technology code: 2.02.09");
+    expect(result.fields.content).toContain("buffer zone throttling");
+    expect(result.fields.content).toContain("processing zone.");
+    expect(result.fields.content).not.toMatch(/3GA|MacKenzie|Banhall|Acme Machining|Bailey Fisher|Section C|Part 3|240000|1234567890/);
+  });
+
+  test("warns in Brain check when a T661 document cannot have Section B isolated automatically", () => {
+    const partialT661 = [
+      "Name of Claimant: Quillmere Analytics Ltd.",
+      "Section A - Project identification",
+      "Line 200: Thermal control study",
+      "Freeform summary describing thermal calibration tests without standard 242/244/246 headings.",
+    ].join("\n");
+    const result = buildImportBrainCopy(input(), partialT661);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.warnings.some((w) => w.includes("Section B (Lines 242, 244, 246) could not be isolated"))).toBe(true);
+  });
 });

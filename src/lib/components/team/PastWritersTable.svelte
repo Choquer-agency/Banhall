@@ -54,6 +54,8 @@
     isActive?: boolean;
     /** Number of imported PDs as writer/reviewer. */
     fileCount?: number;
+    /** Live final PD count (excluding drafts, review copies, and deleted files). */
+    pdCount?: number;
     reviewCount?: number;
     /** The one member with the same saved initials, if exactly one: the Link dialog starts with them. */
     sameInitialsAs: { userId: string; name: string; canLink: boolean } | null;
@@ -107,7 +109,7 @@
         {#if showActions}<span role="columnheader" class="sr-only">Actions</span>{/if}
       </div>
       {#each writers as writer (writer._id)}
-        {@const pdCount = writer.fileCount ?? 0}
+        {@const pdCount = writer.pdCount ?? writer.fileCount ?? 0}
         {@const effectiveWeight = writerWeight(writer.weight, writer.staffRole)}
         {@const hasCustomWeight = writer.weight !== undefined && writer.weight !== null}
         <div role="row" data-past-writer-row={writer._id} class={PEOPLE_ROW}>

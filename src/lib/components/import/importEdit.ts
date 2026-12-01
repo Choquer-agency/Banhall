@@ -53,8 +53,8 @@ export type VersionCode = "W" | "R" | "T" | "S";
 export const VERSION_CODES: readonly { code: VersionCode; label: string }[] = [
   { code: "W", label: "W - work in progress" },
   { code: "R", label: "R - in review" },
-  { code: "T", label: "T - to be submitted" },
-  { code: "S", label: "S - submitted" },
+  { code: "T", label: "T - final (to be submitted)" },
+  { code: "S", label: "S - final (submitted)" },
 ];
 
 /** The version numbers the menu offers (0 to 9, including S0 for original submitted). */

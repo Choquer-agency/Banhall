@@ -27,6 +27,8 @@ const V8_TESTS = new Set([
   "shared/transcriptParse.v8.test.ts",
   "shared/transcriptParse.v9.test.ts",
   "shared/transcriptParse.preservation.test.ts",
+  "shared/pdSectionA.test.ts",
+  "convex/lib/importBrainCopy.test.ts",
   "convex/lib/placeholders.v8.test.ts",
   "convex/privacyWave2.sdk.test.ts",
 ]);

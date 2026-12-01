@@ -123,8 +123,12 @@ const LABEL_KEYS = [
   "versionNumber",
   "writerInitials",
   "reviewerInitials",
+  "reviewerInProgress",
+  "clientInitials",
+  "financialInitials",
   "initialsGroups",
   "pdTitle",
+  "versionChainKey",
 ] as const;
 
 /** The upsert arguments a feeder sends for a file at `path`, as http.ts builds them. */
@@ -222,7 +226,7 @@ describe("Import sheet labels on ingestion items", () => {
       versionNumber: 2,
       writerInitials: "PN",
       fiscalYearEnd: Date.UTC(2024, 11, 31),
-      fiscalYearEndAssumed: true,
+      fiscalYearEndAssumed: false,
     });
     // The extension is not read as reviewer initials.
     expect("reviewerInitials" in item!).toBe(false);
@@ -234,8 +238,8 @@ describe("Import sheet labels on ingestion items", () => {
     const id = (await t.mutation(internal.ingestion.upsertDiscoveredItem, args))!;
     await t.run((ctx) => ctx.db.patch(id, { status: "pending_review", pairStatus: "missing_transcript" }));
 
-    // Same bytes, new folder: a metadata-only change.
-    const moved = discoveredArgs(`Cedarline Systems/2026 - Mar 31/Financials/${PD_NAME}`, {
+    // Same bytes, new folder and non-PD filename: a metadata-only change.
+    const moved = discoveredArgs("Cedarline Systems/2026 - Mar 31/Financials/notes.docx", {
       driveItemId: "moving",
     });
     await expect(t.mutation(internal.ingestion.upsertDiscoveredItem, moved)).resolves.toBeNull();

@@ -146,12 +146,18 @@
   let openFile = $state<SheetFileRow["_id"] | null>(null);
   let panelFileIds = $state<SheetFileRow["_id"][]>([]);
 
-  function readVisibleFileIds(): SheetFileRow["_id"][] {
+  function readVisibleFileIds(targetId?: SheetFileRow["_id"]): SheetFileRow["_id"][] {
     if (!pageRoot) return [];
-    const scope = searching
+    const rootScope = searching
       ? pageRoot.querySelector<HTMLElement>("[data-import-search-results]")
       : pageRoot.querySelector<HTMLElement>("[data-import-sheet-container]");
-    if (!scope) return [];
+    if (!rootScope) return [];
+    let scope: HTMLElement = rootScope;
+    if (!searching && targetId) {
+      const targetRow = rootScope.querySelector<HTMLElement>(`[data-import-file="${CSS.escape(targetId)}"]`);
+      const sectionScope = targetRow?.closest<HTMLElement>("[data-import-section]");
+      if (sectionScope) scope = sectionScope;
+    }
     const ids = new Set<SheetFileRow["_id"]>();
     for (const element of scope.querySelectorAll<HTMLElement>("[data-import-file]")) {
       const value = element.dataset.importFile as SheetFileRow["_id"] | undefined;
@@ -161,7 +167,7 @@
   }
 
   function openFileView(id: SheetFileRow["_id"]) {
-    const visible = readVisibleFileIds();
+    const visible = readVisibleFileIds(id);
     panelFileIds = visible.includes(id) ? visible : [id];
     openFile = id;
   }
@@ -272,7 +278,7 @@
         <!-- Final PD progress (2026-11-17): the whole Import, so on every tab. -->
         <ImportProgressLine />
         {#if tab === "brain"}
-          <ImportBrainCheck total={brainWaiting} />
+          <ImportBrainCheck total={brainWaiting} onOpenFile={openFileView} />
         {:else if sheetTab === null}
           <ImportHistory />
         {:else}
@@ -322,6 +328,10 @@
       fileIds={panelFileIds}
       onSelectFile={(nextId) => (openFile = nextId)}
       onRemoved={stepFileAfterRemoval}
+      onSentBack={(sentId) => {
+        selection.remove([sentId]);
+        openFile = null;
+      }}
       onClose={() => (openFile = null)}
     />
   {/if}

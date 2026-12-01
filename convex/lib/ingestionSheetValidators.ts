@@ -57,7 +57,8 @@ export const checkReasonValidator = v.union(
   v.literal("no_fiscal_year"),
   v.literal("no_science_code"),
   v.literal("no_writer"),
-  v.literal("unmatched_initials")
+  v.literal("unmatched_initials"),
+  v.literal("draft_in_final")
 );
 export type CheckReason = Infer<typeof checkReasonValidator>;
 
@@ -175,6 +176,8 @@ export const sheetLabelPatchValidator = v.object({
   writerName: v.optional(v.string()),
   writer: v.optional(writerChoiceValidator),
   scienceCode: v.optional(v.string()),
+  // 2026-12-01: explicit audited override promoting an unsubmitted W/R draft to final_pd.
+  promotedFromDraft: v.optional(v.boolean()),
 });
 export type SheetLabelPatch = Infer<typeof sheetLabelPatchValidator>;
 

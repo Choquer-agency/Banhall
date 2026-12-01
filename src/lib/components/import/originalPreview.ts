@@ -14,6 +14,11 @@ import {
   type EmailPreview,
   type SheetPreview,
 } from "$lib/components/companies/files/previewRenderers";
+import {
+  countDocxCommentsXml,
+  countDocxTrackChangesXml,
+  unwrapTrackedMovesXml,
+} from "../../../../shared/docxRevisions";
 
 export type { EmailPreview, SheetPreview };
 export { renderPdfPages, SHEET_PREVIEW_MAX_BYTES };
@@ -60,8 +65,9 @@ export function fileTypeLabel(fileName: string): string {
   const ext = extensionOf(fileName);
   switch (ext) {
     case "docx":
-    case "doc":
       return "Word file";
+    case "doc":
+      return "Legacy .doc file";
     case "pdf":
       return "PDF";
     case "xlsx":
@@ -121,9 +127,54 @@ export function formatFileSize(bytes?: number | null): string | null {
   return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
-/** Converts a .docx buffer to safe HTML via the shared preview renderer. */
+/**
+ * Converts a .docx buffer to safe HTML via the shared preview renderer,
+ * unwrapping `<w:moveTo>` tracked moves first so Original matches Word's
+ * accepted-changes view and backend extraction.
+ */
 export async function renderDocxPreview(buffer: ArrayBuffer): Promise<string> {
-  return wordToSafeHtml(buffer);
+  let renderBuffer = buffer;
+  try {
+    const JSZip = (await import("jszip")).default;
+    const zip = await JSZip.loadAsync(buffer);
+    const docEntry = zip.file("word/document.xml");
+    if (docEntry) {
+      const xml = await docEntry.async("string");
+      const patched = unwrapTrackedMovesXml(xml);
+      if (patched !== xml) {
+        zip.file("word/document.xml", patched);
+        renderBuffer = await zip.generateAsync({ type: "arraybuffer" });
+      }
+    }
+  } catch {
+    // Non-zip or malformed input falls through to Mammoth's own error handling.
+  }
+  return wordToSafeHtml(renderBuffer);
+}
+
+/** Counts tracked changes (content + formatting/property revisions) and comments inside a .docx zip. */
+export async function inspectDocxRevisions(
+  buffer: ArrayBuffer
+): Promise<{ trackChangeCount: number; commentCount: number }> {
+  try {
+    const JSZip = (await import("jszip")).default;
+    const zip = await JSZip.loadAsync(buffer);
+    let trackChangeCount = 0;
+    let commentCount = 0;
+    const docEntry = zip.file("word/document.xml");
+    if (docEntry) {
+      const xml = await docEntry.async("string");
+      trackChangeCount = countDocxTrackChangesXml(xml);
+    }
+    const commentsEntry = zip.file("word/comments.xml");
+    if (commentsEntry) {
+      const xml = await commentsEntry.async("string");
+      commentCount = countDocxCommentsXml(xml);
+    }
+    return { trackChangeCount, commentCount };
+  } catch {
+    return { trackChangeCount: 0, commentCount: 0 };
+  }
 }
 
 /** Reads the first sheet into a bounded table via the shared preview renderer. */

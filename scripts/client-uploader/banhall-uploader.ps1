@@ -357,6 +357,12 @@ $staged = 0; $skipped = 0; $tooLarge = 0; $failed = 0
 foreach ($e in $entries) {
     $f = $e.File
     $rel = $e.Rel
+    if ($f.Length -eq 0) {
+        $skipped++
+        Write-Host ("  - empty       {0}" -f $rel) -ForegroundColor DarkGray
+        Write-Log ("SKIPPED`t$rel`tempty")
+        continue
+    }
     if ($f.Length -gt $maxBytes) {
         $tooLarge++
         Write-Host ("  - too large   {0}" -f $rel) -ForegroundColor DarkGray
@@ -427,7 +433,7 @@ foreach ($e in $entries) {
                 Read-Host "Press Enter to close"
                 exit 1
             }
-            if ($status -ge 400 -and $status -lt 500) {
+            if ($status -ge 400 -and $status -lt 500 -and $status -ne 408 -and $status -ne 429) {
                 $failed++
                 $detail = if ($why) { " - $why" } else { "" }
                 Write-Host ("  x rejected    {0} (HTTP {1}{2})" -f $rel, $status, $detail) -ForegroundColor Yellow

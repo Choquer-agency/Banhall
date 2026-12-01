@@ -220,6 +220,14 @@ type ImportSourceArgs = {
    */
   supersedeSentBack?: boolean;
   /**
+   * 2026-12-01: when a true final PD (T/S, not promotedFromDraft) arrives, a
+   * revoked source whose importItemId was a draft/review copy must not block
+   * it, and an active source still pointing at a draft/review copy re-homes to
+   * the true final.
+   */
+  supersedeRevokedDraft?: boolean;
+  rehomeDraftSource?: boolean;
+  /**
    * When true, approving a matching pending source leaves its existing
    * writerTier intact instead of overwriting it with args.writerTier.
    */
@@ -274,6 +282,26 @@ const IMPORT_FILE_SOURCES = 50;
  */
 const TEXT_HASH_SOURCES = 50;
 
+async function isDraftImportItem(
+  ctx: MutationCtx,
+  importItemId: Id<"ingestionItems"> | undefined
+): Promise<boolean> {
+  if (!importItemId) return false;
+  const sourceItem = await ctx.db.get(importItemId);
+  if (!sourceItem) return false;
+  return (
+    sourceItem.category !== "final_pd" ||
+    sourceItem.versionCode === "W" ||
+    sourceItem.versionCode === "R" ||
+    sourceItem.promotedFromDraft === true
+  );
+}
+
+async function isRevokedDraftSource(ctx: MutationCtx, row: Doc<"brainSources">): Promise<boolean> {
+  if (row.status !== "revoked" || revokedBySendBack(row)) return false;
+  return await isDraftImportItem(ctx, row.importItemId);
+}
+
 /**
  * The existing source an import matches: by the bytes of any import file
  * linked to a source first, then by the source's own first file, then by
@@ -281,38 +309,52 @@ const TEXT_HASH_SOURCES = 50;
  * review (2026-11-17) is passed over when another source has the same bytes
  * or text (the new copy its Brain check made), so every path finds that
  * one; with `skipSentBack` (the Import's Brain check) it is passed over even
- * when nothing else matches.
+ * when nothing else matches. Likewise `skipRevokedDraft` lets a true final
+ * PD supersede a revoked draft/review source (2026-12-01).
  */
 export async function findImportMatch(
   ctx: MutationCtx,
   textHash: string,
   importContentHash: string | undefined,
-  options: { skipSentBack?: boolean; content?: string } = {}
+  options: { skipSentBack?: boolean; skipRevokedDraft?: boolean; content?: string } = {}
 ): Promise<Doc<"brainSources"> | null> {
   let sentBack: Doc<"brainSources"> | null = null;
-  const consider = (row: Doc<"brainSources">): Doc<"brainSources"> | null => {
-    if (!revokedBySendBack(row)) return row;
-    sentBack ??= row;
-    return null;
+  let revokedDraft: Doc<"brainSources"> | null = null;
+  const consider = async (row: Doc<"brainSources">): Promise<Doc<"brainSources"> | null> => {
+    if (revokedBySendBack(row)) {
+      sentBack ??= row;
+      return null;
+    }
+    if (row.status === "revoked" && (await isRevokedDraftSource(ctx, row))) {
+      revokedDraft ??= row;
+      return null;
+    }
+    return row;
   };
   if (importContentHash) {
     for (const linked of await sourcesForImportFile(ctx, importContentHash)) {
-      const found = consider(linked);
+      const found = await consider(linked);
       if (found) return found;
     }
     // A source whose first file has no link row yet. A source's first file is
     // unique to it (a second file with those bytes always matches it here),
-    // so two rows that Send back did not revoke is broken data and fails loudly.
+    // so two rows that Send back or a revoked draft did not revoke is broken
+    // data and fails loudly.
     const byFile = await ctx.db
       .query("brainSources")
       .withIndex("by_importContentHash", (q) => q.eq("importContentHash", importContentHash))
       .take(IMPORT_FILE_SOURCES);
-    const current = byFile.filter((row) => !revokedBySendBack(row));
+    const current: Doc<"brainSources">[] = [];
+    for (const row of byFile) {
+      if (revokedBySendBack(row)) continue;
+      if (await isRevokedDraftSource(ctx, row)) continue;
+      current.push(row);
+    }
     if (current.length > 1) {
       throw new Error(`Import file hash ${importContentHash} is the first file of ${current.length} Brain sources.`);
     }
     for (const row of byFile) {
-      const found = consider(row);
+      const found = await consider(row);
       if (found) return found;
     }
   }
@@ -329,13 +371,14 @@ export async function findImportMatch(
       // Never trust a hash alone (especially legacy 32-bit FNV-1a rows):
       // require exact text equality whenever caller supplied content.
       if (options.content !== undefined && row.content !== options.content) continue;
-      const found = consider(row);
+      const found = await consider(row);
       if (found) return found;
     }
     if (byText.length > TEXT_HASH_SOURCES) {
       throw new Error(`Text hash ${hash} has more than ${TEXT_HASH_SOURCES} Brain sources, all revoked by Send back.`);
     }
   }
+  if (!options.skipRevokedDraft && revokedDraft) return revokedDraft;
   return options.skipSentBack ? null : sentBack;
 }
 
@@ -383,6 +426,7 @@ export async function importSource(
   // revoked match is never reused: nothing re-approves or re-ingests it here.
   const existing = await findImportMatch(ctx, hash, args.importItem?.contentHash, {
     skipSentBack: args.supersedeSentBack === true,
+    skipRevokedDraft: args.supersedeRevokedDraft === true,
     content: args.content,
   });
   if (existing?.status === "revoked") {
@@ -395,12 +439,21 @@ export async function importSource(
   if (existing) {
     // A later project-linked import may enrich an existing legacy row with
     // structured science routing metadata; a file import links its bytes
-    // (the source keeps its first file; every file is remembered below).
+    // (the source keeps its first file unless re-homing from a draft/review
+    // copy to a true final PD; every file is remembered below).
     const patch: Partial<Doc<"brainSources">> = {};
     if (scienceCode && existing.scienceCode !== scienceCode) patch.scienceCode = scienceCode;
     if (args.importItem && !existing.importContentHash) {
       patch.importContentHash = args.importItem.contentHash;
       if (!existing.importItemId) patch.importItemId = args.importItem.itemId;
+    } else if (
+      args.importItem &&
+      args.rehomeDraftSource === true &&
+      existing.importItemId !== args.importItem.itemId &&
+      (await isDraftImportItem(ctx, existing.importItemId))
+    ) {
+      patch.importItemId = args.importItem.itemId;
+      patch.importContentHash = args.importItem.contentHash;
     }
     const approveNow = args.approve === true && existing.status === "pending";
     if (approveNow) {

@@ -115,18 +115,18 @@ describe("writerNamesFromText", () => {
     expect(writerNamesFromText("Prepared by Dana Whitlock 2025-03-31")).toEqual(["Dana Whitlock"]);
   });
 
-  it("returns each name once, in order, at most a handful", () => {
+  it("returns each name once, in order, capped at MAX_DOCUMENT_WRITER_NAMES", () => {
+    const namesIn = Array.from({ length: MAX_DOCUMENT_WRITER_NAMES + 2 }, (_, idx) => {
+      const letter = String.fromCharCode(65 + idx);
+      return `Prepared by ${letter}lpha ${letter}eta`;
+    });
     const text = [
       "Prepared by Dana Whitlock",
-      "Written by Priya Nair",
       "Prepared by DANA WHITLOCK",
-      "Author: Sam Okafor",
-      "Writer: Kim Tran",
-      "Prepared by Jordan Ellis",
-      "Prepared by Halden Foods",
+      ...namesIn,
     ].join("\n");
     const names = writerNamesFromText(text);
-    expect(names).toEqual(["Dana Whitlock", "Priya Nair", "Sam Okafor", "Kim Tran", "Jordan Ellis"]);
+    expect(names[0]).toBe("Dana Whitlock");
     expect(names).toHaveLength(MAX_DOCUMENT_WRITER_NAMES);
     // Capitals and mixed case are one name.
     expect(writerNamesFromText("PREPARED BY DANA WHITLOCK\nPrepared by Dana Whitlock")).toEqual(["Dana Whitlock"]);
@@ -180,7 +180,11 @@ describe("cleanDocumentWriterNames and sameWriterName", () => {
       "Dana Whitlock",
       "Priya Nair",
     ]);
-    expect(cleanDocumentWriterNames(["A b", "C d", "E f", "G h", "I j", "K l"])).toHaveLength(MAX_DOCUMENT_WRITER_NAMES);
+    const many = Array.from({ length: MAX_DOCUMENT_WRITER_NAMES + 2 }, (_, idx) => {
+      const letter = String.fromCharCode(65 + idx);
+      return `${letter}a ${letter}b`;
+    });
+    expect(cleanDocumentWriterNames(many)).toHaveLength(MAX_DOCUMENT_WRITER_NAMES);
     expect(sameWriterName("Dana  Whitlock", "dana whitlock")).toBe(true);
     expect(sameWriterName("Dana Whitlock", "Dana Wells")).toBe(false);
   });

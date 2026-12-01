@@ -441,8 +441,8 @@ describe("the bar's words", () => {
     expect(VERSION_CODES.map((entry) => entry.label)).toEqual([
       "W - work in progress",
       "R - in review",
-      "T - to be submitted",
-      "S - submitted",
+      "T - final (to be submitted)",
+      "S - final (submitted)",
     ]);
     expect(deletedReasonText("deleted")).toBe("Deleted in Import");
     expect(deletedReasonText("removed_in_onedrive")).toBe("Removed in OneDrive");

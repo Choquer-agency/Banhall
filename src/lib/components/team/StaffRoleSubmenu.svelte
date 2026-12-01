@@ -8,19 +8,16 @@
   import { MENU_CONTENT, MENU_ITEM } from "./menuStyles";
   import {
     WRITER_STAFF_ROLES,
-    WRITER_STAFF_ROLE_DEFAULT_WEIGHTS,
     WRITER_STAFF_ROLE_LABELS,
-    writerWeightText,
     type WriterStaffRole,
   } from "../../../../shared/writerWeight";
 
   let {
     current = null,
-    showDefaultWeights = false,
     onSelect,
   }: {
     current?: WriterStaffRole | null;
-    /** Only Owner and Developer viewers see role default weights. */
+    /** Kept for caller compatibility; staff roles do not carry default weights. */
     showDefaultWeights?: boolean;
     onSelect: (staffRole: WriterStaffRole | null) => void;
   } = $props();
@@ -41,7 +38,6 @@
         PD staff role
       </DropdownMenu.GroupHeading>
       {#each WRITER_STAFF_ROLES as staffRole (staffRole)}
-        {@const defaultWeight = WRITER_STAFF_ROLE_DEFAULT_WEIGHTS[staffRole]}
         <DropdownMenu.Item
           data-staff-role-choice={staffRole}
           aria-checked={staffRole === current}
@@ -54,11 +50,6 @@
             {/if}
           </span>
           <span class="min-w-0 flex-1 truncate">{WRITER_STAFF_ROLE_LABELS[staffRole]}</span>
-          {#if showDefaultWeights}
-            <span class="shrink-0 text-xs tabular-nums text-ink-muted">
-              {defaultWeight !== null ? writerWeightText(defaultWeight) : "No weight"}
-            </span>
-          {/if}
         </DropdownMenu.Item>
       {/each}
       {#if current !== null}

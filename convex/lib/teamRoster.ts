@@ -195,6 +195,7 @@ export async function writerForUser(ctx: MutationCtx, user: Doc<"users">): Promi
     createdVia: "import",
     createdAt: Date.now(),
     fileCount: 0,
+    finalPdCount: 0,
     ...(linkedWeight !== null ? { tier: linkedWeight } : {}),
     ...(linkedStaffRole !== undefined ? { staffRole: linkedStaffRole } : {}),
   });
@@ -292,12 +293,14 @@ async function checkInitials(ctx: MutationCtx, initials: string): Promise<Writer
   const members = await membersWithInitials(ctx, initials);
   if (members.length === 1) return await writerForUser(ctx, members[0]);
   if (members.length > 1) return null;
-  const writers = await writersMadeFromInitials(ctx, initials);
-  if (writers.length === 1) return writers[0];
-  if (writers.length > 1) return null;
+  // Curated person-created writers take precedence over bare import rows so
+  // pre-entering Tracy or another writer always matches their record.
   const preentered = await preenteredWritersWithInitials(ctx, initials);
   if (preentered.length === 1) return preentered[0];
   if (preentered.length > 1) return null;
+  const writers = await writersMadeFromInitials(ctx, initials);
+  if (writers.length === 1) return writers[0];
+  if (writers.length > 1) return null;
   return await newWriterFromInitials(ctx, initials);
 }
 
@@ -307,6 +310,7 @@ async function newWriterFromInitials(ctx: MutationCtx, initials: string): Promis
     createdVia: "import",
     createdAt: Date.now(),
     fileCount: 0,
+    finalPdCount: 0,
   });
   return (await ctx.db.get(id))!;
 }
@@ -398,6 +402,39 @@ export async function nameWriterFromDocument(
   return { writerId: writer._id, label: writerLabelFor({ ...writer, ...patch }, null) };
 }
 
+type ReviewerNamingInput = Pick<
+  IngestionItemFields,
+  "reviewerId" | "reviewerInitials" | "category" | "documentWriterNames" | "clientName"
+>;
+
+/**
+ * Same auto-naming rule as `nameWriterFromDocument`, applied to slot 2
+ * `reviewerId` so bare reviewers (like "ES" or "MO") take their full name
+ * from DOCX comment / track-change authors when unambiguous.
+ */
+export async function nameReviewerFromDocument(
+  ctx: MutationCtx,
+  row: ReviewerNamingInput
+): Promise<{ writerId: Id<"pdWriters">; label: string } | null> {
+  if (!row.reviewerId || !row.documentWriterNames?.length) return null;
+  if (row.category !== "final_pd" && row.category !== "review_copy" && row.category !== "draft") return null;
+  const initials = writerInitialsKey(row.reviewerInitials);
+  if (!initials) return null;
+  const candidate = writerNameForInitials(row.documentWriterNames, initials, { companyName: row.clientName });
+  if (candidate === null) return null;
+  const reviewer = await ctx.db.get(row.reviewerId);
+  if (!reviewer || reviewer.initials !== initials || !documentMayName(reviewer)) return null;
+  let patch: Partial<WriterDoc>;
+  if (!reviewer.name) {
+    if (await nameTaken(ctx, candidate, reviewer._id)) return null;
+    patch = { name: candidate, nameSource: "document" };
+  } else if (sameWriterName(reviewer.name, candidate)) return null;
+  else patch = { name: undefined, nameSource: "documents_disagree" };
+  await ctx.db.patch(reviewer._id, patch);
+  forgetWriterMatches(ctx);
+  return { writerId: reviewer._id, label: writerLabelFor({ ...reviewer, ...patch }, null) };
+}
+
 /**
  * The writer a person chose (writerChoiceValidator): a team member's own
  * (made if they have none), a writer by id, or, for a typed name, the
@@ -435,6 +472,7 @@ export async function writerForChoice(
     ...(options.by ? { createdBy: options.by } : {}),
     createdAt: Date.now(),
     fileCount: 0,
+    finalPdCount: 0,
   });
   forgetWriterMatches(ctx);
   return (await ctx.db.get(id))!;
@@ -596,22 +634,26 @@ export async function linkWriterFromInvite(
 }
 
 /** What a file points at that the writers' counts follow (adjustWriterFiles). */
-export type WriterRefs = Pick<IngestionItemFields, "writerId" | "writerBeforePick" | "reviewerId" | "reviewerBeforePick">;
+export type WriterRefs = Pick<
+  IngestionItemFields,
+  "writerId" | "writerBeforePick" | "reviewerId" | "reviewerBeforePick" | "category" | "status"
+>;
 
-type CountField = "fileCount" | "heldCount" | "reviewCount";
+type CountField = "fileCount" | "finalPdCount" | "heldCount" | "reviewCount";
+
+function liveFinalPdWriterId(ref: WriterRefs | null): Id<"pdWriters"> | undefined {
+  if (!ref?.writerId) return undefined;
+  if (ref.category !== "final_pd") return undefined;
+  if (ref.status === "deleted" || ref.status === "rejected") return undefined;
+  return ref.writerId;
+}
 
 /**
- * Moves the counts when a file's writer or reviewer, or the one it
- * remembers from before a pick, changes (insertItem and patchItem; null for
- * no file): fileCount for the writer, reviewCount (2026-11-17) for the
- * reviewer, heldCount for either one remembered. A bare writer the check
- * made goes when nothing points at it any more (removableWhenUnused).
- *
- * Not sharded: every file staged for one writer writes that writer's row,
- * so a large sync whose files share one writer serializes on it. Convex
- * retries the conflicting writes; the import feeders write at most a Graph
- * page (250 files) per mutation, so this is a slower sync, not a failure.
- * Shard the counter (several rows per writer, summed on read) if it shows.
+ * Moves the counts when a file's writer, reviewer, category, status, or the
+ * writer it remembers from before a pick changes (insertItem and patchItem;
+ * null for no file): fileCount for all references (keeps writerInUse exact),
+ * finalPdCount for live final_pd rows on review/approved (Team's "PDs" column),
+ * reviewCount for reviewers, heldCount for remembered writers.
  */
 export async function adjustWriterFiles(
   ctx: MutationCtx,
@@ -623,15 +665,32 @@ export async function adjustWriterFiles(
     if ((from ?? null) !== (to ?? null)) moves.push([to, field, 1], [from, field, -1]);
   };
   move("fileCount", before?.writerId, after?.writerId);
+  move("finalPdCount", liveFinalPdWriterId(before), liveFinalPdWriterId(after));
   move("heldCount", before?.writerBeforePick?.writerId, after?.writerBeforePick?.writerId);
   move("reviewCount", before?.reviewerId, after?.reviewerId);
   move("heldCount", before?.reviewerBeforePick?.reviewerId, after?.reviewerBeforePick?.reviewerId);
   const lowered = new Set<Id<"pdWriters">>();
+  // Snapshot legacy writer rows (created before `finalPdCount` existed) before
+  // `fileCount` changes in this loop so an un-backfilled row with existing
+  // files is never overwritten with `0 +/- 1`.
+  const unbackfilledFinalCount = new Set<Id<"pdWriters">>();
+  for (const [id, field] of moves) {
+    if (!id || field !== "finalPdCount" || unbackfilledFinalCount.has(id)) continue;
+    const initial = await ctx.db.get(id);
+    if (initial && initial.finalPdCount === undefined && initial.fileCount > 0) {
+      unbackfilledFinalCount.add(id);
+    }
+  }
   for (const [id, field, by] of moves) {
     if (!id) continue;
+    if (field === "finalPdCount" && unbackfilledFinalCount.has(id)) continue;
     const writer = await ctx.db.get(id);
     if (!writer) continue;
-    await ctx.db.patch(writer._id, { [field]: Math.max(0, (writer[field] ?? 0) + by) });
+    const base =
+      field === "finalPdCount"
+        ? (writer.finalPdCount ?? 0)
+        : (writer[field] ?? 0);
+    await ctx.db.patch(writer._id, { [field]: Math.max(0, base + by) });
     if (by < 0) lowered.add(writer._id);
   }
   for (const id of lowered) {
@@ -761,9 +820,9 @@ export function memberWriterStaffRole(rows: readonly WriterDoc[]): WriterStaffRo
   return own?.staffRole ?? linked?.staffRole ?? null;
 }
 
-/** Total imported PD file count across a team member's own and linked writer rows. */
+/** Total live final PD count across a team member's own and linked writer rows. */
 export function memberPdCount(rows: readonly WriterDoc[]): number {
   let total = 0;
-  for (const row of rows) total += row.fileCount;
+  for (const row of rows) total += row.finalPdCount ?? row.fileCount;
   return total;
 }

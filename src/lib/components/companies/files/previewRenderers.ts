@@ -58,6 +58,7 @@ export async function renderPdfPages(
       const context = canvas.getContext("2d");
       if (!context) break;
       await page.render({ canvasContext: context, viewport }).promise;
+      if (!isCurrent()) break;
       container.append(canvas);
     }
     return { pageCount: pdf.numPages, drawn };
@@ -86,6 +87,14 @@ export function sanitizeWordHtml(html: string): string {
   const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
   const clean = (node: Element) => {
     for (const child of Array.from(node.children)) {
+      if (
+        child.tagName === "INPUT" &&
+        (child.getAttribute("type") ?? "").toLowerCase() === "checkbox"
+      ) {
+        const checked = child.hasAttribute("checked");
+        child.replaceWith(doc.createTextNode(checked ? "\u2611 " : "\u2610 "));
+        continue;
+      }
       if (DROPPED_TAGS.has(child.tagName)) {
         child.remove();
         continue;

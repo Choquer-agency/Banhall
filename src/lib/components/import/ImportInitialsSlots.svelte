@@ -158,6 +158,7 @@
     untrack(() => {
       if (targetId !== lastFileId || !lastSeed) {
         lastFileId = targetId;
+        saving = false;
         applySeed(incoming);
         return;
       }
@@ -295,9 +296,10 @@
     }
     saving = true;
     error = null;
+    const targetId = fileId;
     try {
       await reassign({
-        id: fileId,
+        id: targetId,
         writerInitials: nextWriter,
         reviewerInitials: nextReviewer,
         clientInitials: nextClient,
@@ -307,19 +309,21 @@
         ...(droppedUnassigned.length > 0 ? { dropUnassignedInitials: droppedUnassigned } : {}),
         reviewerInProgress: nextReviewer !== null ? inProgress : false,
       });
-      applySeed({
-        writer: nextWriter ?? "",
-        reviewer: nextReviewer ?? "",
-        client: joinInitials(nextClient ?? undefined, nextExtraClients.length > 0 ? nextExtraClients : undefined),
-        financial: nextFinancial ?? "",
-        coWriters: nextCoWriters.join(", "),
-        inProgress: nextReviewer !== null ? inProgress : false,
-      });
+      if (fileId === targetId) {
+        applySeed({
+          writer: nextWriter ?? "",
+          reviewer: nextReviewer ?? "",
+          client: joinInitials(nextClient ?? undefined, nextExtraClients.length > 0 ? nextExtraClients : undefined),
+          financial: nextFinancial ?? "",
+          coWriters: nextCoWriters.join(", "),
+          inProgress: nextReviewer !== null ? inProgress : false,
+        });
+      }
       toast("Initials updated", IMPORT_TOAST);
     } catch (cause) {
-      error = userErrorMessage(cause, "Could not update initials.");
+      if (fileId === targetId) error = userErrorMessage(cause, "Could not update initials.");
     } finally {
-      saving = false;
+      if (fileId === targetId) saving = false;
     }
   }
 

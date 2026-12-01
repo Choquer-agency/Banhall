@@ -34,6 +34,7 @@
   import ImportCompanyBand from "./ImportCompanyBand.svelte";
   import type { ImportSelection } from "./importSelection.svelte";
   import {
+    bandSections,
     COMPANIES_PAGE_MAX,
     EMPTY_TAB_TEXT,
     NO_COMPANY_KEY,
@@ -95,10 +96,17 @@
   const openSections = new SvelteMap<string, SvelteSet<ImportCategory>>();
   const NONE_OPEN: ReadonlySet<ImportCategory> = new Set();
 
-  function setCompanyOpen(key: string, value: boolean) {
+  function setCompanyOpen(key: string, value: boolean, band?: SheetBand) {
     if (value) {
       openCompanies.add(key);
-      openSections.set(key, new SvelteSet<ImportCategory>(["final_pd"]));
+      const visible = tab === "review" && band ? bandSections(band, onlyToCheck, onlyNew) : [];
+      const firstSection: ImportCategory =
+        visible.length > 0
+          ? visible.some((entry) => entry.category === "final_pd")
+            ? "final_pd"
+            : visible[0].category
+          : "final_pd";
+      openSections.set(key, new SvelteSet<ImportCategory>([firstSection]));
     } else {
       openCompanies.delete(key);
     }
@@ -188,7 +196,7 @@
       if (key !== null) {
         pendingJump = null;
         if (keys.has(key)) {
-          if (!openCompanies.has(key)) setCompanyOpen(key, true);
+          if (!openCompanies.has(key)) setCompanyOpen(key, true, live.find((entry) => entry.companyKey === key));
           void tick().then(() => reveal(key));
         }
       }
@@ -224,7 +232,7 @@
           {selection}
           open={openCompanies.has(band.companyKey)}
           openSections={openSections.get(band.companyKey) ?? NONE_OPEN}
-          onToggle={() => setCompanyOpen(band.companyKey, !openCompanies.has(band.companyKey))}
+          onToggle={() => setCompanyOpen(band.companyKey, !openCompanies.has(band.companyKey), band)}
           onToggleSection={(category) => toggleSection(band.companyKey, category)}
         />
       {/each}

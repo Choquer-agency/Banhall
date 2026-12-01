@@ -30,12 +30,15 @@ import {
   MAX_FILE_BYTES,
   classify,
   extensionOf,
+  isJunkPath,
 } from "./lib/ingestionClassify";
 import { createHash } from "node:crypto";
 import { readFileOnServer } from "./ai/fileReader";
 import { scienceCodeFromText } from "./lib/scienceCodeFromText";
+import { extractDocxMetadata } from "./lib/docxMetadata";
 import { IMPORT_TEXT_CUT_NOTE } from "./lib/ingestionSheet";
 import { writerNamesFromText } from "../shared/writerNameFromText";
+import { extractSectionA } from "../shared/pdSectionA";
 import { clientNamesFromSectionC } from "../shared/pdSectionC";
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
@@ -194,6 +197,19 @@ async function finishExtraction(
   const textStorageId = await ctx.storage.store(
     new Blob([bounded.text], { type: "text/plain" })
   );
+  const docxMeta = extensionOf(fileName) === "docx" ? await extractDocxMetadata(bytes) : null;
+  const sectionA = extractSectionA(bounded.text);
+  const extractedTextHash = createHash("sha256")
+    .update(bounded.text.replace(/\s+/g, " ").trim())
+    .digest("hex");
+  const documentWriterNames = [
+    ...writerNamesFromText(bounded.text),
+    ...(docxMeta?.authorNames ?? []),
+  ];
+  const documentClientNames = [
+    ...clientNamesFromSectionC(bounded.text),
+    ...(docxMeta?.clientCandidates ?? []),
+  ];
   await ctx.runMutation(internal.ingestion.markItemProcessed, {
     itemId,
     storageId,
@@ -204,16 +220,20 @@ async function finishExtraction(
     extractNote: bounded.truncated
       ? `${note ? `${note}; ` : ""}${IMPORT_TEXT_CUT_NOTE} ${MAX_TEXT_BYTES} bytes`
       : note,
+    extractedTextHash,
+    ...(sectionA.claimantName ? { documentClaimantName: sectionA.claimantName } : {}),
+    ...(sectionA.projectTitle ? { documentTitle: sectionA.projectTitle } : {}),
+    ...(docxMeta && docxMeta.trackChangeCount > 0 ? { trackChangeCount: docxMeta.trackChangeCount } : {}),
+    ...(docxMeta && docxMeta.commentCount > 0 ? { commentCount: docxMeta.commentCount } : {}),
     // Read from the whole text, not the preview; the mutation keeps it only
     // for a final PD with no science code a person set.
     documentScienceCode: scienceCodeFromText(bounded.text),
-    // The same for who wrote it ("Prepared by Dana Whitlock"): the mutation
-    // names a past writer the check made only from a name matching the
-    // file's writer initials.
-    documentWriterNames: writerNamesFromText(bounded.text),
+    // Body writer cues plus validated DOCX review/comment authors so bare
+    // writer & reviewer initials resolve to real names without AI.
+    documentWriterNames,
     // Client-side technical contacts from CRA Schedule 60 Section C (lines 254,
-    // 256, 260/261 table), used for client initials matching and Brain PII redaction.
-    documentClientNames: clientNamesFromSectionC(bounded.text),
+    // 256, 260/261, 268) plus DOCX comment/track-change authors.
+    documentClientNames,
   });
 }
 
@@ -374,6 +394,11 @@ async function walkDelta(
         continue;
       }
       const relPath = resolved.rel;
+      const fullRel = relPath ? `${relPath}/${item.name}` : item.name;
+      if (isJunkPath(fullRel)) {
+        skipped++;
+        continue;
+      }
       const meta = classify(relPath, item.name);
       const contentHash =
         item.file?.hashes?.quickXorHash ??

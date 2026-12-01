@@ -105,7 +105,8 @@
     () => ({ initialNumItems: reloadSize(listed, firstPage, FILES_PAGE_MAX), keepPreviousData: true })
   );
 
-  const note = $derived(tab === "review" && !onlyNew ? sectionNote(section.counts) : null);
+  const allVisibleInSection = $derived(!onlyNew || (section.counts.newFiles ?? 0) === section.counts.total);
+  const note = $derived(tab === "review" && allVisibleInSection ? sectionNote(section.counts) : null);
   const notSorted = $derived(section.category === "unknown");
 
   const rows = $derived(filesQ.results as SheetFileRow[]);
@@ -132,7 +133,7 @@
     notSorted ? Math.max(0, section.counts.total - beingRead) : section.counts.total
   );
   // Hide unfiltered group delete while "To check" or "New" hides sibling rows in this section.
-  const canDeleteSection = $derived(tab === "review" && !onlyToCheck && !onlyNew && deletableCount > 0);
+  const canDeleteSection = $derived(tab === "review" && !onlyToCheck && allVisibleInSection && deletableCount > 0);
 
   async function deleteSection() {
     if (deleting) return;

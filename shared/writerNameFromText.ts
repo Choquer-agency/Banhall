@@ -15,8 +15,8 @@
 // "Prepared by:\n\nDana Whitlock", and "Written by Priya Nair<tab>Date" keeps
 // its tab, which ends the name.
 
-/** Names one file keeps, at most. */
-export const MAX_DOCUMENT_WRITER_NAMES = 5;
+/** Names one file keeps, at most (covering body cues plus DOCX review/comment authors). */
+export const MAX_DOCUMENT_WRITER_NAMES = 12;
 /** The longest name kept (the writer name rule, convex/lib/ingestionSheet.ts). */
 const MAX_NAME_LENGTH = 120;
 const MIN_WORDS = 2;

@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
+import JSZip from "jszip";
 import { formatFolderPath } from "./aiReadFormat";
 import {
   detectFileKind,
   fileTypeLabel,
   formatFileSize,
+  inspectDocxRevisions,
   originalCaption,
   renderDocxPreview,
   renderEmailPreview,
@@ -58,5 +60,27 @@ describe("originalPreview", () => {
     expect(typeof renderEmailPreview).toBe("function");
     expect(typeof renderPdfPages).toBe("function");
     expect(SHEET_PREVIEW_MAX_BYTES).toBeGreaterThan(0);
+  });
+
+  it("labels legacy .doc files explicitly and counts content + formatting tracked changes and comments", async () => {
+    expect(fileTypeLabel("Old PD.doc")).toBe("Legacy .doc file");
+    const zip = new JSZip();
+    zip.file(
+      "word/document.xml",
+      `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p><w:r><w:rPr><w:rPrChange w:id="1" w:author="Alex"/></w:rPr><w:t>Fmt</w:t></w:r></w:p>
+          <w:p><w:ins w:id="2" w:author="Alex"><w:r><w:t>Added</w:t></w:r></w:ins></w:p>
+        </w:body>
+      </w:document>`
+    );
+    zip.file(
+      "word/comments.xml",
+      `<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:comment w:id="1" w:author="Alex"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment>
+      </w:comments>`
+    );
+    const buf = await zip.generateAsync({ type: "arraybuffer" });
+    expect(await inspectDocxRevisions(buf)).toEqual({ trackChangeCount: 2, commentCount: 1 });
   });
 });
