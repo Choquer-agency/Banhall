@@ -216,7 +216,7 @@ function Get-UploadRefusal($rels, [string]$root) {
         if ($segs.Count -lt 3) {
             $fname = ""
             if ($segs.Count -gt 0) { $fname = $segs[$segs.Count - 1] }
-            if ($fname -notmatch '^\d{2}[A-Za-z]?\s+.+\s+(?:19|20)\d{2}-\d{2}-\d{2}\s+[WRTSwrts]\d+') { $short++ }
+            if ($fname -notmatch '^\d{2}[A-Za-z]?\s+.+[\s-]+(?:19|20)\d{2}-\d{2}-\d{2}[\s-]+[WRTSwrts]\d+') { $short++ }
         }
         # Folder segments only: the last segment is the file name.
         for ($i = 0; $i -lt ($segs.Count - 1); $i++) {

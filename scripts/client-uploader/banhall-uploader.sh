@@ -242,7 +242,7 @@ upload_refusal() {
     { total++
       if (n < 3) {
         fname = seg[n]
-        if (fname !~ /^[0-9][0-9][A-Za-z]?[[:space:]]+.*[[:space:]](19|20)[0-9][0-9]-[0-9][0-9]-[0-9][0-9][[:space:]]+[WRTSwrts][0-9]+/) short++
+        if (fname !~ /^[0-9][0-9][A-Za-z]?[[:space:]]+.+[[:space:]-]+(19|20)[0-9][0-9]-[0-9][0-9]-[0-9][0-9][[:space:]-]+[WRTSwrts][0-9]+/) short++
       }
       for (i = 1; i < n; i++) if (tolower(seg[i]) ~ /applications/) {
         path = seg[1]; for (j = 2; j <= i; j++) path = path SUBSEP seg[j]

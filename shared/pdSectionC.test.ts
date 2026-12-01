@@ -205,4 +205,18 @@ describe("initialsOfClientName and matchClientInitials", () => {
       "Pacific Precision Fabrication Inc.",
     ]);
   });
+
+  it("extracts personal names that also happen to be city or province names (such as Victoria Foster)", () => {
+    const sample = [
+      "Section C - Additional project information",
+      "254 Name",
+      "Victoria Foster",
+      "260 List the key individuals directly involved",
+      "Name\tQualifications/experience",
+      "Victoria Foster\tLead engineer",
+    ].join("\n");
+    const contacts = clientNamesFromSectionC(sample);
+    expect(contacts).toEqual([{ name: "Victoria Foster", source: "section_c" }]);
+    expect(clientNamesForRedaction(contacts)).toContain("Victoria Foster");
+  });
 });

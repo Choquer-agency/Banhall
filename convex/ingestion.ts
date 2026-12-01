@@ -18,6 +18,7 @@ import {
   contentHash as brainContentHash,
   findImportMatch,
   importSource,
+  isDraftImportItem,
   recordOldPageCopy,
   relabelImportedSource,
   revokeBrainSourceRow,
@@ -2604,8 +2605,19 @@ export const finishBrainCheck = internalMutation({
       return { ok: false, reason: BRAIN_COPY_DIFFERS };
     }
     // An approved match keeps its own labels, so it is reused only when they
-    // are the ones the person read; a pending match takes this copy's.
-    if (match && match.status === "approved" && !brainSourceHasLabels(match, fields)) {
+    // are the ones the person read; a pending match or a draft source being
+    // re-homed by a true final PD takes this copy's writer/tier labels.
+    const rehomingDraftMatch =
+      Boolean(match && match.status === "approved" && isTrueFinal) &&
+      match?.importItemId !== importItemId &&
+      (await isDraftImportItem(ctx, match?.importItemId));
+    const labelsMatch =
+      !match || match.status !== "approved"
+        ? true
+        : rehomingDraftMatch
+          ? match.title === fields.title && match.industry === fields.industry
+          : brainSourceHasLabels(match, fields);
+    if (!labelsMatch) {
       return { ok: false, reason: BRAIN_COPY_LABELS_DIFFER };
     }
     const result = await importSource(
@@ -3883,9 +3895,17 @@ export const backfillWriterFinalPdCounts = internalMutation({
     tab: v.optional(v.union(v.literal("review"), v.literal("approved"))),
     itemCursor: v.optional(v.union(v.string(), v.null())),
     runningCount: v.optional(v.number()),
+    startedFrom: v.optional(
+      v.object({
+        id: v.id("importFinalPdCounts"),
+        revision: v.number(),
+      })
+    ),
+    restarts: v.optional(v.number()),
   },
   returns: v.object({ updated: v.number(), done: v.boolean() }),
   handler: async (ctx, args) => {
+    const restarts = args.restarts ?? 0;
     // Finish an in-progress writer whose items spanned multiple pages.
     if (args.currentWriterId) {
       const writer = await ctx.db.get(args.currentWriterId);
@@ -3908,6 +3928,8 @@ export const backfillWriterFinalPdCounts = internalMutation({
             tab,
             itemCursor: page.continueCursor,
             runningCount: count,
+            ...(args.startedFrom ? { startedFrom: args.startedFrom } : {}),
+            restarts,
           });
           return { updated: 0, done: false };
         }
@@ -3918,8 +3940,42 @@ export const backfillWriterFinalPdCounts = internalMutation({
             tab: "approved",
             itemCursor: null,
             runningCount: count,
+            ...(args.startedFrom ? { startedFrom: args.startedFrom } : {}),
+            restarts,
           });
           return { updated: 0, done: false };
+        }
+        // Guard against intervening final-PD writes (such as an approval moving
+        // a file from review to approved between steps) using the global
+        // importFinalPdCounts revision counter, matching rebuildImportFinalPdCounts.
+        const latestTotal = await collapseFinalPdTotalRows(ctx);
+        if (
+          args.startedFrom &&
+          (latestTotal._id !== args.startedFrom.id || (latestTotal.revision ?? 0) !== args.startedFrom.revision)
+        ) {
+          if (restarts < FINAL_PD_REBUILD_MAX_RESTARTS) {
+            await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+              writerCursor: args.writerCursor,
+              currentWriterId: writer._id,
+              tab: "review",
+              itemCursor: null,
+              runningCount: 0,
+              startedFrom: { id: latestTotal._id, revision: latestTotal.revision ?? 0 },
+              restarts: restarts + 1,
+            });
+            return { updated: 0, done: false };
+          }
+          console.warn(
+            "backfillWriterFinalPdCounts: final PDs kept changing while scanning writer; skipping stale write",
+            { writerId: writer._id, restarts }
+          );
+          if (args.writerCursor !== null) {
+            await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+              writerCursor: args.writerCursor,
+            });
+            return { updated: 0, done: false };
+          }
+          return { updated: 0, done: true };
         }
         let updated = 0;
         if (writer.finalPdCount !== count) {
@@ -3950,6 +4006,7 @@ export const backfillWriterFinalPdCounts = internalMutation({
     const writer = writersPage.page[0];
     if (!writer) return { updated: 0, done: true };
 
+    const total = await collapseFinalPdTotalRows(ctx);
     // Convex allows at most one `.paginate()` per function execution, so hand
     // the writer off to the item-counting step in its own scheduled mutation.
     await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
@@ -3958,6 +4015,8 @@ export const backfillWriterFinalPdCounts = internalMutation({
       tab: "review",
       itemCursor: null,
       runningCount: 0,
+      startedFrom: { id: total._id, revision: total.revision ?? 0 },
+      restarts: 0,
     });
     return { updated: 0, done: false };
   },

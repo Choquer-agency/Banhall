@@ -469,7 +469,7 @@ describe("the Brain check order (owner, 2026-11-18)", () => {
   });
 
   it("lets a true T0 final supersede a revoked draft Brain source and re-home an active draft-linked source with identical text", async () => {
-    const { t, admin } = await setup();
+    const { t, admin, tracyId } = await setup();
     const stageWithName = async (path: string, hash: string, text: string) => {
       const segments = path.split("/");
       const name = segments.pop()!;
@@ -505,10 +505,11 @@ describe("the Brain check order (owner, 2026-11-18)", () => {
       return row!._id;
     };
 
-    // 1. Active promoted R2 draft enters Brain first; later T0 final with identical text re-homes the source.
+    // 1. Active promoted R2 draft (different writer & weight) enters Brain first;
+    // later T0 final with identical text re-homes the source and refreshes writerName/writerTier.
     const text9 = pdText(9);
     const r2Id = await stageWithName(
-      `${FY}/In Review/09 CedarlineSystems 2025-03-31 R2.TL.PN ColdChainSensorDrift9.docx`,
+      `${FY}/In Review/09 CedarlineSystems 2025-03-31 R2.DW.PN ColdChainSensorDrift9.docx`,
       "bytes-r2-9",
       text9
     );
@@ -517,16 +518,37 @@ describe("the Brain check order (owner, 2026-11-18)", () => {
       patch: { category: "final_pd", promotedFromDraft: true },
     });
     const draftSourceId = await inBrain(t, admin, r2Id);
-    expect((await t.run((ctx) => ctx.db.get(draftSourceId)))?.importItemId).toBe(r2Id);
+    expect(await t.run((ctx) => ctx.db.get(draftSourceId))).toMatchObject({
+      importItemId: r2Id,
+      writerName: "DW",
+      writerTier: 0.7,
+    });
 
     const t0Id = await stageWithName(
       `${FY}/Submitted/09 CedarlineSystems 2025-03-31 T0.TL.PN ColdChainSensorDrift9.docx`,
       "bytes-t0-9",
       text9
     );
+    await admin.mutation(api.users.setWriterWeight, { userId: tracyId, weight: 1 });
+    await settle(t);
+    const embedsBeforeRehome = enqueue.mock.calls.length;
     const rehomedSourceId = await inBrain(t, admin, t0Id);
     expect(rehomedSourceId).toBe(draftSourceId);
-    expect((await t.run((ctx) => ctx.db.get(rehomedSourceId)))?.importItemId).toBe(t0Id);
+    expect(await t.run((ctx) => ctx.db.get(rehomedSourceId))).toMatchObject({
+      importItemId: t0Id,
+      writerName: "Tracy Lindqvist",
+      writerTier: 1,
+    });
+    const rehomeAudits = await t.run((ctx) => ctx.db.query("brainAuditLog").collect());
+    expect(
+      rehomeAudits.some(
+        (a) =>
+          a.sourceId === rehomedSourceId &&
+          a.action === "relabel" &&
+          Boolean(a.reason?.includes("Final PD replaced promoted draft source"))
+      )
+    ).toBe(true);
+    expect(enqueue.mock.calls.length).toBeGreaterThan(embedsBeforeRehome);
 
     // 2. Revoked draft source is superseded cleanly when a true T0 final arrives with the same text.
     const text10 = pdText(10);

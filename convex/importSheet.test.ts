@@ -6221,6 +6221,27 @@ describe("removeGroupItems and sheetFile originalUrl", () => {
     const retierRes = await t.mutation(internal.ingestion.retierUnassignedRoleWriters, { cursor: null });
     expect(retierRes.scheduled).toBeGreaterThanOrEqual(1);
     expect(retierRes.done).toBe(true);
+
+    // Concurrent approval between review and approved backfill steps restarts cleanly without double-counting.
+    const staleTotal = await t.run((ctx) =>
+      ctx.db.query("importFinalPdCounts").withIndex("by_kind_and_key", (q) => q.eq("kind", "total")).first()
+    );
+    // Simulate a review-step tally (1) handed off to approved-step after an approval bumped total.revision.
+    await t.run((ctx) => ctx.db.patch(legacyWriterId, { finalPdCount: undefined }));
+    const restartRes = await t.mutation(internal.ingestion.backfillWriterFinalPdCounts, {
+      writerCursor: null,
+      currentWriterId: legacyWriterId,
+      tab: "approved",
+      itemCursor: null,
+      runningCount: 2,
+      startedFrom: { id: staleTotal!._id, revision: (staleTotal!.revision ?? 0) - 1 },
+      restarts: 0,
+    });
+    expect(restartRes).toEqual({ updated: 0, done: false });
+    // It must NOT write the stale double-counted 2; finishing scheduled restart writes the exact count 1.
+    expect((await t.run((ctx) => ctx.db.get(legacyWriterId)))?.finalPdCount).toBeUndefined();
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect((await t.run((ctx) => ctx.db.get(legacyWriterId)))?.finalPdCount).toBe(1);
   });
 });
 

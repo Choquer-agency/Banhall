@@ -282,7 +282,7 @@ const IMPORT_FILE_SOURCES = 50;
  */
 const TEXT_HASH_SOURCES = 50;
 
-async function isDraftImportItem(
+export async function isDraftImportItem(
   ctx: MutationCtx,
   importItemId: Id<"ingestionItems"> | undefined
 ): Promise<boolean> {
@@ -442,6 +442,7 @@ export async function importSource(
     // (the source keeps its first file unless re-homing from a draft/review
     // copy to a true final PD; every file is remembered below).
     const patch: Partial<Doc<"brainSources">> = {};
+    let rehomedFromDraft = false;
     if (scienceCode && existing.scienceCode !== scienceCode) patch.scienceCode = scienceCode;
     if (args.importItem && !existing.importContentHash) {
       patch.importContentHash = args.importItem.contentHash;
@@ -454,6 +455,7 @@ export async function importSource(
     ) {
       patch.importItemId = args.importItem.itemId;
       patch.importContentHash = args.importItem.contentHash;
+      rehomedFromDraft = true;
     }
     const approveNow = args.approve === true && existing.status === "pending";
     if (approveNow) {
@@ -471,6 +473,23 @@ export async function importSource(
     }
     if (Object.keys(patch).length > 0) await patchBrainSource(ctx, existing, patch);
     if (args.importItem) await linkBrainSourceImportFile(ctx, existing._id, args.importItem);
+    // When a true final PD takes ownership of an already-approved draft source,
+    // refresh writerName/writerTier (and scienceCode) through relabelImportedSource
+    // so the Brain credits and ranks the final PD's writer and re-embeds if weight changed.
+    if (rehomedFromDraft && !approveNow && existing.status === "approved") {
+      const updated = (await ctx.db.get(existing._id)) ?? existing;
+      await relabelImportedSource(
+        ctx,
+        updated,
+        {
+          writerName: args.writerName ?? null,
+          writerTier: args.writerTier,
+          ...(scienceCode ? { scienceCode } : {}),
+        },
+        actor,
+        "Final PD replaced promoted draft source"
+      );
+    }
     if (approveNow) {
       await ctx.db.insert("brainAuditLog", {
         action: "approve",

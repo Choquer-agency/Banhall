@@ -1076,13 +1076,13 @@
                     type="button"
                     data-import-panel-demote-draft
                     onclick={() => void move({ category: file.versionCode === "W" ? "draft" : "review_copy" })}
-                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors hover:bg-gray-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir"
+                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors duration-150 ease-out hover:bg-gray-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
                   >{file.versionCode === "W" ? "Move to Drafts" : "Move to Review copies"}</button>
                   <button
                     type="button"
                     data-import-panel-confirm-promoted-final
                     onclick={() => void change({ promotedFromDraft: true })}
-                    class="inline-flex h-7 items-center rounded-md bg-action-primary px-2.5 text-xs leading-[calc(4/3)] font-medium text-action-primary-foreground transition-colors hover:bg-action-primary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir"
+                    class="inline-flex h-7 items-center rounded-md bg-action-primary px-2.5 text-xs leading-[calc(4/3)] font-medium text-action-primary-foreground transition-colors duration-150 ease-out hover:bg-action-primary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
                   >Keep as Final PD</button>
                 </div>
               </div>
@@ -1095,30 +1095,30 @@
               >
                 <p class="text-xs leading-[1.45] font-medium text-ink">No final copy (T0 or S0) found for this PD</p>
                 <p class="text-xs leading-[1.45] text-ink-muted">
-                  Review copies and drafts stay excluded from new-PD drafting and the Brain unless promoted.
+                  Review copies and drafts stay out of the Brain unless promoted.
                 </p>
                 <div class="flex flex-wrap gap-1.5 pt-0.5">
                   <button
                     type="button"
                     data-import-panel-promote-orphan
                     onclick={() => void change({ category: "final_pd", promotedFromDraft: true })}
-                    class="inline-flex h-7 items-center rounded-md bg-action-primary px-2.5 text-xs leading-[calc(4/3)] font-medium text-action-primary-foreground transition-colors hover:bg-action-primary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir"
+                    class="inline-flex h-7 items-center rounded-md bg-action-primary px-2.5 text-xs leading-[calc(4/3)] font-medium text-action-primary-foreground transition-colors duration-150 ease-out hover:bg-action-primary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
                   >Use as Final PD</button>
                   <button
                     type="button"
                     data-import-panel-keep-draft
                     onclick={() => {
                       keptDraftOnly.add(file._id);
-                      toast("Kept as draft only - excluded from drafting and the Brain", IMPORT_TOAST);
+                      toast("Kept as draft only - excluded from the Brain", IMPORT_TOAST);
                     }}
-                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors hover:bg-gray-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir"
+                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors duration-150 ease-out hover:bg-gray-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
                   >Keep as draft</button>
                   <button
                     type="button"
                     data-import-panel-delete-orphan
                     disabled={acting || !can.remove}
                     onclick={() => void handleDelete()}
-                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-danger-ink-muted transition-colors hover:bg-danger-surface disabled:opacity-45 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir"
+                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-danger-ink-muted transition-colors duration-150 ease-out hover:bg-danger-surface disabled:opacity-45 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
                   >Delete</button>
                 </div>
               </div>
@@ -1146,7 +1146,7 @@
                     target="_blank"
                     rel="noopener noreferrer"
                     data-import-panel-company-page-link
-                    class="inline-flex h-7 w-fit items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors hover:bg-primary-wash focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir"
+                    class="inline-flex h-7 w-fit items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors duration-150 ease-out hover:bg-primary-wash focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
                   >Open company page</a>
                 {:else}
                   <ImportPickerPopover label="Industry" align="end">
