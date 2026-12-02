@@ -407,6 +407,10 @@ Check "root-prefix Get-LabelLines is the bare payload the log records carry" {
 # what stops the run when the scan shows that assumption was wrong.
 Check "root-prefix Get-UploadRefusal accepts a no-anchor corpus folder whose files have Client and Fiscal-year folders" {
     (Expect "corpus folder" $null (Get-UploadRefusal @("Client/FY2025/x.docx", "Client/FY2025/PDs/y.pdf") "D:\SRED Files")),
+    (Expect "1-segment flat folder space-separated PD" $null (Get-UploadRefusal @("01 3GAMarine 2025-12-31 T0.LR.ES.IM FerryRetrofit.docx") "D:\Sample PDs")),
+    (Expect "1-segment flat folder dash-separated PD" $null (Get-UploadRefusal @("01 NorthwindCorp - 2025-08-31 - R0. DW. ProtoplastRegeneration.docx") "D:\Sample PDs")),
+    (Expect "2-segment flat folder space-separated PD" $null (Get-UploadRefusal @("Sample PDs/01 3GAMarine 2025-12-31 T0.LR.ES.IM FerryRetrofit.docx") "D:\Sample PDs")),
+    (Expect "2-segment flat folder dash-separated PD" $null (Get-UploadRefusal @("Sample PDs/01 NorthwindCorp - 2025-08-31 - R0. DW. ProtoplastRegeneration.docx") "D:\Sample PDs")),
     (Expect "no rels" $null (Get-UploadRefusal @() "D:\SRED Files")) |
         Where-Object { $_ } | Select-Object -First 1
 }

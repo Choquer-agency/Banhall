@@ -18,6 +18,7 @@ import {
   contentHash as brainContentHash,
   findImportMatch,
   importSource,
+  isDraftImportItem,
   recordOldPageCopy,
   relabelImportedSource,
   revokeBrainSourceRow,
@@ -91,6 +92,7 @@ import {
   listTeamRoster,
   liveWriter,
   membersWithInitials,
+  nameReviewerFromDocument,
   nameWriterFromDocument,
   pickedWriter,
   userDisplayLabel,
@@ -156,6 +158,7 @@ import {
 } from "./lib/importBrainCopy";
 import { dashboardCompanyKey, normalizeDashboardText } from "../shared/dashboardProjection";
 import { normalizeCraScienceCode } from "../shared/craScienceCodes";
+import { firmNames } from "./lib/firmNames";
 import { cleanDocumentWriterNames, writerNamesFromText } from "../shared/writerNameFromText";
 import {
   cleanDocumentClientNames,
@@ -164,7 +167,7 @@ import {
 } from "../shared/pdSectionC";
 import { industrySlug } from "../shared/industries";
 import { clientNamesLookAlike } from "../shared/clientNames";
-import { brainCheckWriterRank, writerWeight } from "../shared/writerWeight";
+import { brainCheckWriterRank, storedWriterWeight, writerWeight } from "../shared/writerWeight";
 import {
   APPROVAL_STALE_MS,
   approvedEditApplies,
@@ -325,11 +328,19 @@ async function previewScienceCodeForItem(
  * after an Admin's rename.
  */
 async function withDocumentName(ctx: MutationCtx, settled: IngestionItemFields): Promise<IngestionItemFields> {
-  const named = await nameWriterFromDocument(ctx, settled);
-  if (named === null) return settled;
-  await ctx.scheduler.runAfter(0, internal.ingestion.refreshWriterFiles, { writerId: named.writerId, tab: "review", cursor: null });
-  if (settled.status === "approved" || settled.writerName === undefined) return settled;
-  return settleItem({ ...settled, writerName: named.label });
+  let next = settled;
+  const named = await nameWriterFromDocument(ctx, next);
+  if (named !== null) {
+    await ctx.scheduler.runAfter(0, internal.ingestion.refreshWriterFiles, { writerId: named.writerId, tab: "review", cursor: null });
+    if (next.status !== "approved" && next.writerName !== undefined) {
+      next = settleItem({ ...next, writerName: named.label });
+    }
+  }
+  const namedReviewer = await nameReviewerFromDocument(ctx, next);
+  if (namedReviewer !== null) {
+    await ctx.scheduler.runAfter(0, internal.ingestion.refreshWriterFiles, { writerId: namedReviewer.writerId, tab: "review", cursor: null });
+  }
+  return next;
 }
 
 /** settleWithWriter's first step: the row settled with the writer its initials give. */
@@ -476,15 +487,29 @@ async function recomputePairGroup(ctx: MutationCtx, groupKey: string) {
     .withIndex("by_pairGroupKey", (q) => q.eq("pairGroupKey", groupKey))
     .take(300);
   const live = items.filter((i) => LIVE_STATUSES.has(i.status));
-  const pds = live.filter((i) => i.docKind === "pd").length;
+  const livePds = live.filter((i) => i.docKind === "pd");
+  const pds = livePds.length;
+  const pdNumberCounts = new Map<string, number>();
+  for (const pd of livePds) {
+    const key = pd.pdNumber?.trim().toLowerCase() ?? "";
+    pdNumberCounts.set(key, (pdNumberCounts.get(key) ?? 0) + 1);
+  }
   const transcripts = live.filter((i) => i.docKind === "transcript").length;
   for (const item of items) {
     let pairStatus: Doc<"ingestionItems">["pairStatus"];
     if (!LIVE_STATUSES.has(item.status)) {
       pairStatus = undefined;
     } else if (item.docKind === "pd") {
-      pairStatus =
-        pds > 1 ? "ambiguous_pd" : transcripts > 0 ? "paired" : "missing_transcript";
+      // Multi-project clients (e.g. Project 01 and Project 06 in the same FY)
+      // are distinct projects, not ambiguous duplicates; only flag ambiguous_pd
+      // when 2+ final PDs share the same pdNumber (or lack a pdNumber when pds > 1).
+      const key = item.pdNumber?.trim().toLowerCase() ?? "";
+      const isAmbiguous = key ? (pdNumberCounts.get(key) ?? 0) > 1 : pds > 1;
+      pairStatus = isAmbiguous
+        ? "ambiguous_pd"
+        : transcripts > 0
+          ? "paired"
+          : "missing_transcript";
     } else if (item.docKind === "transcript") {
       pairStatus = pds > 0 ? "paired" : "missing_pd";
     } else {
@@ -979,6 +1004,8 @@ export async function importBrainCopyFor(
   }
   const picks = !company && companyKey ? await newCompanyPicks(ctx, companyKey) : null;
   const writer = item.writerId ? await ctx.db.get(item.writerId) : null;
+  const resolvedWriterLabel = writer ? await writerLabel(ctx, writer) : null;
+  const configuredFirmNames = await firmNames(ctx);
   return buildImportBrainCopy(
     {
       item,
@@ -986,6 +1013,8 @@ export async function importBrainCopyFor(
       identity,
       newCompanyIndustry: picks?.industry,
       writer,
+      writerLabel: resolvedWriterLabel,
+      firmNames: configuredFirmNames,
       alsoRemove,
     },
     fullText
@@ -1015,6 +1044,7 @@ const importBrainCopyResultValidator = v.union(
     ok: v.literal(false),
     code: v.union(
       v.literal("not_final_pd"),
+      v.literal("draft_not_promoted"),
       v.literal("no_company"),
       v.literal("no_text"),
       v.literal("no_industry"),
@@ -1215,10 +1245,34 @@ export const sheetSearch = query({
     const text = args.text.trim().slice(0, 200);
     const needle = normalizeDashboardText(text);
     if (!needle) return { files: [], companies: [] };
-    const files = await ctx.db
+    const nameMatches = await ctx.db
       .query("ingestionItems")
       .withSearchIndex("search_name", (q) => q.search("name", text).eq("sheetTab", args.tab))
       .take(SHEET_SEARCH_FILES);
+    const files = [...nameMatches];
+    if (files.length < SHEET_SEARCH_FILES) {
+      const seenIds = new Set(files.map((file) => String(file._id)));
+      const scanned = await ctx.db
+        .query("ingestionItems")
+        .withIndex("by_sheetTab_and_companyKey_and_sheetSection_and_sortKey", (q) => q.eq("sheetTab", args.tab))
+        .take(250);
+      for (const file of scanned) {
+        if (files.length >= SHEET_SEARCH_FILES) break;
+        if (seenIds.has(String(file._id))) continue;
+        const fieldsToMatch = [
+          file.name,
+          file.pdTitle,
+          file.writerName,
+          file.writerInitials,
+          file.scienceCode,
+          file.clientName,
+        ];
+        if (fieldsToMatch.some((value) => value && normalizeDashboardText(value).includes(needle))) {
+          seenIds.add(String(file._id));
+          files.push(file);
+        }
+      }
+    }
     const bands = await ctx.db
       .query("importCompanies")
       .withIndex("by_sheetTab_and_companyKey", (q) => q.eq("sheetTab", args.tab))
@@ -1244,6 +1298,57 @@ export const sheetSearch = query({
       )
     );
     return { files: await withApprovedLinks(ctx, files, rows), companies };
+  },
+});
+
+/**
+ * Active canonical companies from `clients` matching `text` (or the top 20
+ * alphabetically when `text` is empty), so the Import company picker can
+ * choose existing companies even when they have no staged import band yet.
+ */
+export const searchCanonicalClients = query({
+  args: { text: v.string() },
+  returns: v.union(
+    v.null(),
+    v.array(
+      v.object({
+        companyKey: v.string(),
+        displayName: v.string(),
+        industry: v.optional(v.string()),
+      })
+    )
+  ),
+  handler: async (ctx, args) => {
+    if ((await adminOrNull(ctx)) === null) return null;
+    const needle = normalizeDashboardText(args.text.trim().slice(0, 200));
+    const active = await ctx.db
+      .query("clients")
+      .withIndex("by_status_and_nameKey", (q) => q.eq("status", "active"))
+      .take(CLIENT_DIRECTORY_BOUND);
+    const out: Array<{ companyKey: string; displayName: string; industry?: string }> = [];
+    const seen = new Set<string>();
+    for (const client of active) {
+      const displayName = client.name.trim();
+      if (!displayName) continue;
+      const companyKey = dashboardCompanyKey(displayName);
+      if (!companyKey || seen.has(companyKey)) continue;
+      if (needle && !companyKey.includes(needle)) {
+        const formerHit = (client.formerNames ?? []).some((former) =>
+          dashboardCompanyKey(former).includes(needle)
+        );
+        if (!formerHit) continue;
+      }
+      seen.add(companyKey);
+      out.push(
+        definedFields({
+          companyKey,
+          displayName,
+          industry: client.industry?.trim() || undefined,
+        })
+      );
+    }
+    out.sort((a, b) => a.displayName.localeCompare(b.displayName));
+    return out.slice(0, SHEET_SEARCH_COMPANIES);
   },
 });
 
@@ -1288,6 +1393,7 @@ export const sheetFile = query({
           detail: v.optional(v.string()),
         })
       ),
+      company: v.optional(v.union(v.null(), knownCompanyValidator)),
       lastModifiedAt: v.number(),
       reviewedAt: v.optional(v.number()),
       hasText: v.boolean(),
@@ -1295,6 +1401,20 @@ export const sheetFile = query({
       originalUrl: v.optional(v.string()),
       size: v.optional(v.number()),
       documentClientNames: v.optional(v.array(documentClientNameValidator)),
+      documentClaimantName: v.optional(v.string()),
+      promotedFromDraft: v.optional(v.boolean()),
+      trackChangeCount: v.optional(v.number()),
+      commentCount: v.optional(v.number()),
+      versionChain: v.optional(
+        v.object({
+          siblingCount: v.number(),
+          hasFinal: v.boolean(),
+          finalId: v.optional(v.id("ingestionItems")),
+          finalName: v.optional(v.string()),
+          sameTextAsFinal: v.boolean(),
+          isOrphanDraft: v.boolean(),
+        })
+      ),
     })
   ),
   handler: async (ctx, args) => {
@@ -1306,6 +1426,58 @@ export const sheetFile = query({
     const batch = item.batchId ? await ctx.db.get(item.batchId) : null;
     const batchAddedBy = batch?.addedBy ? ((await addedByName(ctx, batch.addedBy)) ?? undefined) : undefined;
     const approveBlock = item.sheetTab === "review" ? await approveBlockForItem(ctx, item) : undefined;
+    const companyKey = item.companyKey ?? NO_COMPANY_KEY;
+    const company = companyKey === NO_COMPANY_KEY ? null : await knownCompany(ctx, companyKey);
+    let versionChain:
+      | {
+          siblingCount: number;
+          hasFinal: boolean;
+          finalId?: Id<"ingestionItems">;
+          finalName?: string;
+          sameTextAsFinal: boolean;
+          isOrphanDraft: boolean;
+        }
+      | undefined;
+    const isPdCategory =
+      item.category === "final_pd" || item.category === "review_copy" || item.category === "draft";
+    if (isPdCategory && item.versionChainKey) {
+      const chainRows = await ctx.db
+        .query("ingestionItems")
+        .withIndex("by_versionChainKey", (q) => q.eq("versionChainKey", item.versionChainKey!))
+        .take(30);
+      const live = chainRows.filter((peer) => peer.status !== "deleted" && peer.status !== "rejected");
+      const siblings = live.filter((peer) => peer._id !== item._id);
+      const finals = live.filter((peer) => peer.category === "final_pd");
+      finals.sort((a, b) => {
+        if ((a.status === "approved") !== (b.status === "approved")) {
+          return a.status === "approved" ? -1 : 1;
+        }
+        return (b.versionNumber ?? -1) - (a.versionNumber ?? -1);
+      });
+      const finalPeer = finals[0];
+      const hasFinal = item.category === "final_pd" || Boolean(finalPeer);
+      const sameTextAsFinal =
+        item.category !== "final_pd" &&
+        Boolean(
+          finalPeer &&
+            item.extractedTextHash &&
+            finalPeer.extractedTextHash &&
+            item.extractedTextHash === finalPeer.extractedTextHash
+        );
+      const isOrphanDraft =
+        (item.category === "review_copy" || item.category === "draft") &&
+        !hasFinal &&
+        item.status !== "deleted" &&
+        item.status !== "rejected";
+      versionChain = definedFields({
+        siblingCount: siblings.length,
+        hasFinal,
+        finalId: finalPeer && finalPeer._id !== item._id ? finalPeer._id : undefined,
+        finalName: finalPeer && finalPeer._id !== item._id ? finalPeer.name : undefined,
+        sameTextAsFinal,
+        isOrphanDraft,
+      });
+    }
     return definedFields({
       ...row,
       sheetTab: item.sheetTab,
@@ -1322,6 +1494,7 @@ export const sheetFile = query({
       batchSource: batch?.source,
       addedByName: batchAddedBy,
       approveBlock,
+      company,
       lastModifiedAt: item.lastModifiedAt,
       reviewedAt: item.reviewedAt,
       hasText: hasReadText(item),
@@ -1329,6 +1502,11 @@ export const sheetFile = query({
       originalUrl,
       size: item.size,
       documentClientNames: item.documentClientNames,
+      documentClaimantName: item.documentClaimantName,
+      promotedFromDraft: item.promotedFromDraft,
+      trackChangeCount: item.trackChangeCount,
+      commentCount: item.commentCount,
+      versionChain,
     });
   },
 });
@@ -2411,16 +2589,35 @@ export const finishBrainCheck = internalMutation({
     // words, is never linked as this one.
     // A source revoked by Send back to review (2026-11-17) is passed over:
     // it undid an approval, so this copy, read by a person just now, is new.
+    // A true final PD (T/S, not promotedFromDraft) also supersedes a revoked
+    // draft/review source and re-homes an active source that pointed at one.
+    const isTrueFinal =
+      item.category === "final_pd" &&
+      item.promotedFromDraft !== true &&
+      item.versionCode !== "W" &&
+      item.versionCode !== "R";
     const match = await findImportMatch(ctx, brainContentHash(fields.content), importContentHash, {
       skipSentBack: true,
+      skipRevokedDraft: isTrueFinal,
       content: fields.content,
     });
     if (match && match.status !== "revoked" && match.content !== fields.content) {
       return { ok: false, reason: BRAIN_COPY_DIFFERS };
     }
     // An approved match keeps its own labels, so it is reused only when they
-    // are the ones the person read; a pending match takes this copy's.
-    if (match && match.status === "approved" && !brainSourceHasLabels(match, fields)) {
+    // are the ones the person read; a pending match or a draft source being
+    // re-homed by a true final PD takes this copy's writer/tier labels.
+    const rehomingDraftMatch =
+      Boolean(match && match.status === "approved" && isTrueFinal) &&
+      match?.importItemId !== importItemId &&
+      (await isDraftImportItem(ctx, match?.importItemId));
+    const labelsMatch =
+      !match || match.status !== "approved"
+        ? true
+        : rehomingDraftMatch
+          ? match.title === fields.title && match.industry === fields.industry
+          : brainSourceHasLabels(match, fields);
+    if (!labelsMatch) {
       return { ok: false, reason: BRAIN_COPY_LABELS_DIFFER };
     }
     const result = await importSource(
@@ -2430,6 +2627,8 @@ export const finishBrainCheck = internalMutation({
         approve: true,
         importItem: { itemId: importItemId, contentHash: importContentHash },
         supersedeSentBack: true,
+        supersedeRevokedDraft: isTrueFinal,
+        rehomeDraftSource: isTrueFinal,
       },
       adminId
     );
@@ -3392,11 +3591,21 @@ export const editApprovedFile = mutation({
         Object.assign(
           patch,
           chosen
-            ? { reviewerId: chosen._id, reviewerSource: "person" as const, reviewerBeforePick: undefined }
+            ? {
+                reviewerId: chosen._id,
+                reviewerSource: "person" as const,
+                reviewerBeforePick: undefined,
+                reviewerInProgress: undefined,
+              }
             : // "No reviewer" chosen by a person: no reviewerId, reviewerSource
               // "person", so its reviewer initials never fill it again (after a
               // Send back too) and the next approval files none.
-              { reviewerId: undefined, reviewerSource: "person" as const, reviewerBeforePick: undefined }
+              {
+                reviewerId: undefined,
+                reviewerSource: "person" as const,
+                reviewerBeforePick: undefined,
+                reviewerInProgress: undefined,
+              }
         );
         changes.push(
           definedFields({
@@ -3469,15 +3678,21 @@ export const editApprovedFile = mutation({
     // The Brain copy follows its writer and science code (its title is fixed words and a year).
     let brain: "relabeled" | "reembedded" | "none" = "none";
     const source = item.brainSourceId ? await ctx.db.get(item.brainSourceId) : null;
-    if (source && source.status !== "revoked" && (changed.has("writer") || changed.has("scienceCode"))) {
+    if (
+      source &&
+      source.status !== "revoked" &&
+      (!source.importItemId || source.importItemId === item._id) &&
+      (changed.has("writer") || changed.has("scienceCode"))
+    ) {
+      const resolvedBrainWriterName = newWriter ? (await writerLabel(ctx, newWriter)) || patch.writerName || null : undefined;
       const result = await relabelImportedSource(
         ctx,
         source,
         {
           ...(newWriter
             ? {
-                // As the Brain copy is made (convex/lib/importBrainCopy.ts): the writer's own name, else its label.
-                writerName: newWriter.name?.trim() || patch.writerName || null,
+                // Match buildImportBrainCopy: prefer resolved writerLabel (linked user display name), else stored name.
+                writerName: resolvedBrainWriterName ?? null,
                 writerTier: writerWeight(newWriter.tier, newWriter.staffRole),
               }
             : {}),
@@ -3505,7 +3720,13 @@ export const editApprovedFile = mutation({
 const importFileEventValidator = v.object({
   _id: v.id("importFileEvents"),
   // 2026-11-18 (second): "reopen_brain_check", a kept out PD put back in Brain check.
-  action: v.union(v.literal("edit"), v.literal("send_back"), v.literal("reopen_brain_check")),
+  // 2026-12-01: "promote_draft", an Admin confirmed an orphan W/R draft as Final PD.
+  action: v.union(
+    v.literal("edit"),
+    v.literal("send_back"),
+    v.literal("reopen_brain_check"),
+    v.literal("promote_draft")
+  ),
   at: v.number(),
   by: v.string(),
   changes: v.array(
@@ -3657,6 +3878,176 @@ export const retierWriterBrainCopies = internalMutation({
       });
     }
     return { retiered, passedOver, waitingMoved, done };
+  },
+});
+
+const BACKFILL_FINAL_PD_ITEMS_PAGE = 100;
+
+/**
+ * Bounded, paginated one-off backfill (2026-12-01) that seeds `pdWriters.finalPdCount`
+ * from live `category === "final_pd"` rows on `review` and `approved`. Safe to
+ * re-run; never scans an unbounded set in a single transaction.
+ */
+export const backfillWriterFinalPdCounts = internalMutation({
+  args: {
+    writerCursor: v.union(v.string(), v.null()),
+    currentWriterId: v.optional(v.id("pdWriters")),
+    tab: v.optional(v.union(v.literal("review"), v.literal("approved"))),
+    itemCursor: v.optional(v.union(v.string(), v.null())),
+    runningCount: v.optional(v.number()),
+    startedFrom: v.optional(
+      v.object({
+        id: v.id("importFinalPdCounts"),
+        revision: v.number(),
+      })
+    ),
+    restarts: v.optional(v.number()),
+  },
+  returns: v.object({ updated: v.number(), done: v.boolean() }),
+  handler: async (ctx, args) => {
+    const restarts = args.restarts ?? 0;
+    // Finish an in-progress writer whose items spanned multiple pages.
+    if (args.currentWriterId) {
+      const writer = await ctx.db.get(args.currentWriterId);
+      const tab = args.tab ?? "review";
+      let count = args.runningCount ?? 0;
+      if (writer) {
+        const page = await ctx.db
+          .query("ingestionItems")
+          .withIndex("by_writerId_and_sheetTab", (q) => q.eq("writerId", writer._id).eq("sheetTab", tab))
+          .paginate({ cursor: args.itemCursor ?? null, numItems: BACKFILL_FINAL_PD_ITEMS_PAGE });
+        for (const item of page.page) {
+          if (item.category === "final_pd" && item.status !== "deleted" && item.status !== "rejected") {
+            count += 1;
+          }
+        }
+        if (!page.isDone) {
+          await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+            writerCursor: args.writerCursor,
+            currentWriterId: writer._id,
+            tab,
+            itemCursor: page.continueCursor,
+            runningCount: count,
+            ...(args.startedFrom ? { startedFrom: args.startedFrom } : {}),
+            restarts,
+          });
+          return { updated: 0, done: false };
+        }
+        if (tab === "review") {
+          await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+            writerCursor: args.writerCursor,
+            currentWriterId: writer._id,
+            tab: "approved",
+            itemCursor: null,
+            runningCount: count,
+            ...(args.startedFrom ? { startedFrom: args.startedFrom } : {}),
+            restarts,
+          });
+          return { updated: 0, done: false };
+        }
+        // Guard against intervening final-PD writes (such as an approval moving
+        // a file from review to approved between steps) using the global
+        // importFinalPdCounts revision counter, matching rebuildImportFinalPdCounts.
+        const latestTotal = await collapseFinalPdTotalRows(ctx);
+        if (
+          args.startedFrom &&
+          (latestTotal._id !== args.startedFrom.id || (latestTotal.revision ?? 0) !== args.startedFrom.revision)
+        ) {
+          if (restarts < FINAL_PD_REBUILD_MAX_RESTARTS) {
+            await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+              writerCursor: args.writerCursor,
+              currentWriterId: writer._id,
+              tab: "review",
+              itemCursor: null,
+              runningCount: 0,
+              startedFrom: { id: latestTotal._id, revision: latestTotal.revision ?? 0 },
+              restarts: restarts + 1,
+            });
+            return { updated: 0, done: false };
+          }
+          console.warn(
+            "backfillWriterFinalPdCounts: final PDs kept changing while scanning writer; skipping stale write",
+            { writerId: writer._id, restarts }
+          );
+          if (args.writerCursor !== null) {
+            await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+              writerCursor: args.writerCursor,
+            });
+            return { updated: 0, done: false };
+          }
+          return { updated: 0, done: true };
+        }
+        let updated = 0;
+        if (writer.finalPdCount !== count) {
+          await ctx.db.patch(writer._id, { finalPdCount: count });
+          updated = 1;
+        }
+        if (args.writerCursor !== null) {
+          await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+            writerCursor: args.writerCursor,
+          });
+          return { updated, done: false };
+        }
+        return { updated, done: true };
+      }
+      if (args.writerCursor !== null) {
+        await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+          writerCursor: args.writerCursor,
+        });
+        return { updated: 0, done: false };
+      }
+      return { updated: 0, done: true };
+    }
+
+    const writersPage = await ctx.db
+      .query("pdWriters")
+      .paginate({ cursor: args.writerCursor, numItems: 1 });
+    const nextCursor = writersPage.isDone ? null : writersPage.continueCursor;
+    const writer = writersPage.page[0];
+    if (!writer) return { updated: 0, done: true };
+
+    const total = await collapseFinalPdTotalRows(ctx);
+    // Convex allows at most one `.paginate()` per function execution, so hand
+    // the writer off to the item-counting step in its own scheduled mutation.
+    await ctx.scheduler.runAfter(0, internal.ingestion.backfillWriterFinalPdCounts, {
+      writerCursor: nextCursor,
+      currentWriterId: writer._id,
+      tab: "review",
+      itemCursor: null,
+      runningCount: 0,
+      startedFrom: { id: total._id, revision: total.revision ?? 0 },
+      restarts: 0,
+    });
+    return { updated: 0, done: false };
+  },
+});
+
+/**
+ * Bounded, paginated one-off migration (2026-12-01) that schedules
+ * `retierWriterBrainCopies` for every writer with a `staffRole` and no custom
+ * `tier`, bringing pre-amendment Brain copies and waiting `brainCheckWriterRank`
+ * values from old role defaults (0.8/0.5/0.2) to `DEFAULT_WRITER_WEIGHT` (0.7).
+ */
+export const retierUnassignedRoleWriters = internalMutation({
+  args: { cursor: v.union(v.string(), v.null()) },
+  returns: v.object({ scheduled: v.number(), done: v.boolean() }),
+  handler: async (ctx, args) => {
+    const page = await ctx.db.query("pdWriters").paginate({ cursor: args.cursor, numItems: 50 });
+    let scheduled = 0;
+    for (const writer of page.page) {
+      if (storedWriterWeight(writer.tier) !== null || !writer.staffRole) continue;
+      await ctx.scheduler.runAfter(0, internal.ingestion.retierWriterBrainCopies, {
+        writerId: writer._id,
+        cursor: null,
+      });
+      scheduled += 1;
+    }
+    if (!page.isDone) {
+      await ctx.scheduler.runAfter(0, internal.ingestion.retierUnassignedRoleWriters, {
+        cursor: page.continueCursor,
+      });
+    }
+    return { scheduled, done: page.isDone };
   },
 });
 
@@ -4138,7 +4529,7 @@ export const setSheetLabels = mutation({
         // The file name is read for the category the person chose: a
         // scheme-named PD kept in a supporting folder gives its number,
         // version and initials once it is made a final PD (labels a person
-        // set stay).
+        // set stay). Also backfill company and FYE from the filename if missing.
         const read = pathFieldsFor(item.path, item.name, { ...item, ...patch });
         patch.pdNumber = read.pdNumber;
         patch.versionCode = read.versionCode;
@@ -4150,6 +4541,40 @@ export const setSheetLabels = mutation({
         patch.financialInitials = read.financialInitials;
         patch.initialsGroups = read.initialsGroups;
         patch.pdTitle = read.pdTitle;
+        if (
+          patch.category === "final_pd" ||
+          patch.category === "review_copy" ||
+          patch.category === "draft"
+        ) {
+          const edited = new Set(item.editedLabels ?? []);
+          if (
+            patch.clientName === undefined &&
+            (!item.clientName || item.companyKey === NO_COMPANY_KEY) &&
+            !edited.has("company") &&
+            read.clientName
+          ) {
+            patch.clientName = read.clientName;
+          }
+          if (
+            patch.fiscalYearEnd === undefined &&
+            item.fiscalYearEnd === undefined &&
+            !edited.has("fiscalYearEnd") &&
+            read.fiscalYearEnd !== undefined
+          ) {
+            patch.fiscalYearEnd = read.fiscalYearEnd;
+            patch.fiscalYearEndAssumed = read.fiscalYearEndAssumed;
+          }
+        }
+        if (patch.category !== "final_pd") {
+          patch.promotedFromDraft = undefined;
+        }
+      }
+      const nextCategory = patch.category ?? category;
+      const nextVersionCode = "versionCode" in patch ? patch.versionCode : item.versionCode;
+      const canCarryPromotion =
+        nextCategory === "final_pd" && (nextVersionCode === "R" || nextVersionCode === "W");
+      if (!canCarryPromotion && (patch.promotedFromDraft !== undefined || item.promotedFromDraft !== undefined)) {
+        patch.promotedFromDraft = undefined;
       }
       if (patch.category === "final_pd" && item.category !== "final_pd") {
         // Extraction reads the code only for a file that was a final PD then.
@@ -4157,6 +4582,14 @@ export const setSheetLabels = mutation({
       }
       const result = await patchItem(ctx, item, patch, { touch: true });
       if (!result.changed) continue;
+      if (item.promotedFromDraft !== true && result.after.promotedFromDraft === true) {
+        await ctx.db.insert("importFileEvents", {
+          itemId: id,
+          action: "promote_draft",
+          userId: admin,
+          at: Date.now(),
+        });
+      }
       outcome.changed(id);
       for (const key of pairGroupsTouched(item, result.after)) groups.add(key);
     }
@@ -4210,7 +4643,12 @@ export const setFileReviewers = mutation({
       const result = await patchItem(
         ctx,
         item,
-        { reviewerId: chosen._id, reviewerSource: "person", reviewerBeforePick: undefined },
+        {
+          reviewerId: chosen._id,
+          reviewerSource: "person",
+          reviewerBeforePick: undefined,
+          reviewerInProgress: undefined,
+        },
         { touch: true }
       );
       if (result.changed) outcome.changed(id);
@@ -4829,7 +5267,7 @@ export const migrateImportWriterInitials = internalMutation({
         const reuse = named.find((w) => !w.userId);
         writerId =
           reuse?._id ??
-          (await ctx.db.insert("pdWriters", { initials, name, createdVia: "person", createdBy: setBy, createdAt: row.updatedAt, fileCount: 0 }));
+          (await ctx.db.insert("pdWriters", { initials, name, createdVia: "person", createdBy: setBy, createdAt: row.updatedAt, fileCount: 0, finalPdCount: 0 }));
       }
       await ctx.db.insert("pdWriterPicks", { initials, writerId, setBy, updatedAt: row.updatedAt });
       forgetWriterMatches(ctx);
@@ -6031,6 +6469,14 @@ export const markItemProcessed = internalMutation({
     documentClientNames: v.optional(v.array(documentClientNameValidator)),
     // 2026-11-17: whether the extraction cut the text at the import's limit.
     textCut: v.optional(v.boolean()),
+    // 2026-12-01: SHA-256 of normalized extracted text for version-chain comparison.
+    extractedTextHash: v.optional(v.string()),
+    // 2026-12-01: Section A Claimant name and Line 200 title read from the file.
+    documentClaimantName: v.optional(v.string()),
+    documentTitle: v.optional(v.string()),
+    // 2026-12-01: OOXML revision and comment counts for preview fidelity warnings.
+    trackChangeCount: v.optional(v.number()),
+    commentCount: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const item = await ctx.db.get(args.itemId);
@@ -6064,9 +6510,18 @@ export const markItemProcessed = internalMutation({
       category === "final_pd" && documentCode !== undefined && !personCode
         ? { scienceCode: documentCode, scienceCodeSource: "document" as const }
         : {};
+    const isPdCategory =
+      category === "final_pd" || category === "review_copy" || category === "draft";
+    const documentTitle = args.documentTitle?.trim() ? cleanPdTitle(args.documentTitle) : undefined;
+    const pdTitlePatch =
+      isPdCategory && documentTitle && !(current.editedLabels ?? []).includes("pdTitle")
+        ? { pdTitle: documentTitle }
+        : {};
+    const claimantName = args.documentClaimantName?.trim().slice(0, 200) || undefined;
     await writeIngestionItemText(ctx, current._id, args.text);
     const { after } = await patchItem(ctx, current, {
       ...scienceCode,
+      ...pdTitlePatch,
       ...(await finishBatchRead(ctx, current, false)),
       storageId: args.storageId,
       text: undefined,
@@ -6074,6 +6529,10 @@ export const markItemProcessed = internalMutation({
       textStorageId: args.textStorageId,
       extractNote: args.extractNote,
       textCut: args.textCut,
+      extractedTextHash: args.extractedTextHash,
+      documentClaimantName: claimantName,
+      trackChangeCount: args.trackChangeCount,
+      commentCount: args.commentCount,
       // Kept for every file (its category may change); only a final PD,
       // draft or review copy names its writer (settleWithWriter).
       documentWriterNames:
@@ -6194,6 +6653,8 @@ export const importFilesHere = query({
         rows.some(
           (row) =>
             row.status !== "failed" &&
+            row.status !== "deleted" &&
+            row.status !== "rejected" &&
             !(row.driveItemId.startsWith("local:") && row.status === "discovered" && !row.storageId)
         )
       ) {

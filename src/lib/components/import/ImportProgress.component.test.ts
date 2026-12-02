@@ -162,7 +162,7 @@ describe("final PD progress on the Import page", () => {
       ["Not sorted yet", "", "0 of 38"],
     ]);
     expect(text(one("[data-import-progress-unsorted-note]"))).toBe(
-      "Not sorted yet: file names with three or four sets of initials. They get a writer once the client confirms what the extra initials mean."
+      "Not sorted yet: final PDs without a confirmed writer slot yet. Open a file to review or assign its writer initials."
     );
     // A row with every final PD approved says so in words too.
     const done = one('[data-import-progress-section="import-progress-years"] [data-import-progress-row="2025"]')!;

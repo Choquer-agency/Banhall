@@ -3,6 +3,7 @@ import { dashboardCompanyKey } from "../../shared/dashboardProjection";
 import {
   classify,
   fiscalYearEndFromLabel,
+  isJunkPath,
   labelsForItemPath,
   readLabelFiscalYearEnd,
   type Classified,
@@ -364,12 +365,13 @@ describe("classify fiscal year end from a final PD's file name", () => {
     }
   });
 
-  it("reads the date only from a final PD's name", () => {
+  it("reads the filename fiscal year end across all scheme-named PD categories", () => {
     const name = "04 NorthgateLabs 2025-03-31 R2.DW.PN Title.docx";
     for (const folders of ["Northgate Labs/2025/In Review", "Northgate Labs/2025/Drafts", "Northgate Labs/2025/Financials"]) {
       expect(classify(folders, name), folders).toMatchObject({
-        fiscalYearEnd: Date.UTC(2025, 11, 31),
-        fiscalYearEndAssumed: true,
+        category: "review_copy",
+        fiscalYearEnd: Date.UTC(2025, 2, 31),
+        fiscalYearEndAssumed: false,
       });
     }
   });
@@ -416,14 +418,12 @@ describe("classify PD file name fields", () => {
     expectNoPdFields(c);
   });
 
-  it("reads every field from a review copy or draft whose name carries a version token", () => {
-    const name = "04 CedarlineSystems 2025-03-31 R2.DW.PN ColdChainSensorDrift.docx";
-    for (const [folders, expected] of [
-      [`${FY}/In Review`, "review_copy"],
-      [`${FY}/Drafts`, "draft"],
-    ] as const) {
-      expect(classify(folders, name), folders).toMatchObject({
-        category: expected,
+  it("maps version codes T/S to final_pd, R to review_copy, and W to draft regardless of stage folder", () => {
+    const review = "04 CedarlineSystems 2025-03-31 R2.DW.PN ColdChainSensorDrift.docx";
+    for (const folders of [`${FY}/In Review`, `${FY}/Drafts`, `${FY}/Submitted`]) {
+      expect(classify(folders, review), folders).toMatchObject({
+        category: "review_copy",
+        docKind: "supporting",
         pdNumber: "4",
         versionCode: "R",
         versionNumber: 2,
@@ -433,8 +433,27 @@ describe("classify PD file name fields", () => {
       });
     }
     expect(
+      classify(`${FY}/Submitted`, "04 CedarlineSystems 2025-03-31 W0.DW ColdChain.docx")
+    ).toMatchObject({ category: "draft", docKind: "supporting", versionCode: "W", versionNumber: 0 });
+    // T0 and S0 are identical final_pd states (both Word and PDF), even outside a submit folder.
+    expect(
       classify(`${FY}/WIP`, "7 CedarlineSystems T3.SO ColdChain.pdf")
-    ).toMatchObject({ category: "draft", pdNumber: "7", versionCode: "T", versionNumber: 3, writerInitials: "SO" });
+    ).toMatchObject({ category: "final_pd", docKind: "pd", pdNumber: "7", versionCode: "T", versionNumber: 3, writerInitials: "SO" });
+    expect(
+      classify("Sample PDs for scraper", "01 NorthwindCorp. 2025-08-31 T0. DW.PN.KT Protoplast.docx")
+    ).toMatchObject({
+      clientName: "Northwind Corp",
+      companyKey: "northwind corp",
+      fiscalYear: 2025,
+      fiscalYearEnd: Date.UTC(2025, 7, 31),
+      fiscalYearEndAssumed: false,
+      category: "final_pd",
+      docKind: "pd",
+      pdNumber: "1",
+      versionCode: "T",
+      versionNumber: 0,
+      versionChainKey: "northwind corp::2025::1",
+    });
   });
 
   it("reads nothing from a review copy or draft whose name has no version token", () => {
@@ -445,16 +464,18 @@ describe("classify PD file name fields", () => {
     }
   });
 
-  it("reads nothing from a supporting file, transcript or company file", () => {
-    const name = "04 CedarlineSystems 2025-03-31 R2.DW.PN ColdChainSensorDrift.docx";
+  it("reads nothing from a transcript or non-scheme supporting/company/unknown file", () => {
+    const scheme = "04 CedarlineSystems 2025-03-31 R2.DW.PN ColdChainSensorDrift.docx";
+    const transcript = classify(`${FY}/In Review/Audio`, scheme);
+    expect(transcript.category).toBe("transcript");
+    expectNoPdFields(transcript);
     for (const [folders, expected] of [
       [`${FY}/Financials`, "supporting"],
       [FY, "supporting"],
-      [`${FY}/In Review/Audio`, "transcript"],
       ["Cedarline Systems", "company_file"],
       ["", "unknown"],
     ] as const) {
-      const c = classify(folders, name);
+      const c = classify(folders, "notes.docx");
       expect(c.category, folders).toBe(expected);
       expectNoPdFields(c);
     }
@@ -565,6 +586,7 @@ describe("labelsForItemPath", () => {
       writerInitials: "DW",
       reviewerInitials: "PN",
       pdTitle: "Cold Chain Sensor Drift",
+      versionChainKey: "cedarline systems::2025::4",
     });
   });
 
@@ -599,6 +621,7 @@ describe("labelsForItemPath", () => {
         "pdTitle",
         "reviewerInProgress",
         "reviewerInitials",
+        "versionChainKey",
         "versionCode",
         "versionNumber",
         "writerInitials",
@@ -607,5 +630,11 @@ describe("labelsForItemPath", () => {
     expect(labels).toMatchObject({ category: "company_file", companyKey: "halden foods" });
     expect(labels.pdNumber).toBeUndefined();
     expect(labels.fiscalYearEnd).toBeUndefined();
+  });
+
+  it("treats __MACOSX folders as junk even when child filenames lack a leading dot", () => {
+    expect(isJunkPath("__MACOSX/01 3GAMarine 2025-12-31 T0.LR.ES.IM Ferry.docx")).toBe(true);
+    expect(isJunkPath("Sample PDs/__MACOSX/._file.docx")).toBe(true);
+    expect(isJunkPath("Sample PDs/01 3GAMarine 2025-12-31 T0.LR.ES.IM Ferry.docx")).toBe(false);
   });
 });

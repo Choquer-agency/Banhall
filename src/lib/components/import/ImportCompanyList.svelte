@@ -41,12 +41,33 @@
   });
 
   const searchQ = useQuery(api.ingestion.sheetSearch, () => (settled === null ? "skip" : { tab: "review" as const, text: settled }));
-  const companies = $derived(settled === null ? [] : (searchQ.data?.companies ?? []));
-  const options = $derived(companies.map((company) => ({ value: bandName(company), label: bandName(company) })));
-  /** The search for exactly what is typed has answered, and found no company with its key. */
+  const canonicalQ = useQuery(api.ingestion.searchCanonicalClients, () => ({ text: settled ?? "" }));
+  const companies = $derived.by(() => {
+    const byKey = new Map<string, { companyKey: string; displayName: string }>();
+    for (const company of settled === null ? [] : (searchQ.data?.companies ?? [])) {
+      const displayName = bandName(company);
+      byKey.set(company.companyKey, { companyKey: company.companyKey, displayName });
+    }
+    for (const client of canonicalQ.data ?? []) {
+      if (!byKey.has(client.companyKey)) {
+        byKey.set(client.companyKey, { companyKey: client.companyKey, displayName: client.displayName });
+      }
+    }
+    return [...byKey.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
+  });
+  const options = $derived(companies.map((company) => ({ value: company.displayName, label: company.displayName })));
+  /** Both sheet search and canonical client search have answered for exactly what is typed, and found no company with its key. */
   const canOfferNew = $derived.by(() => {
     const typed = searchText(query);
-    if (typed === null || settled !== typed || searchQ.data === undefined || searchQ.data === null) return false;
+    if (
+      typed === null ||
+      settled !== typed ||
+      searchQ.data === undefined ||
+      searchQ.data === null ||
+      canonicalQ.data === undefined
+    ) {
+      return false;
+    }
     const key = dashboardCompanyKey(typed);
     return !companies.some((company) => company.companyKey === key);
   });
@@ -59,8 +80,8 @@
   {current}
   bind:query
   filter={false}
-  loading={settled !== null && searchQ.data === undefined}
-  hint="Type at least two letters of a company name."
+  loading={settled !== null && (searchQ.data === undefined || canonicalQ.data === undefined)}
+  hint={options.length > 0 ? undefined : "Type at least two letters of a company name."}
   newText={(typed) => `New company "${typed}"`}
   {canOfferNew}
   {onPick}

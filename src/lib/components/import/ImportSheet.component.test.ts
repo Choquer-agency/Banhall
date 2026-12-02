@@ -321,7 +321,7 @@ describe("ImportSheet", () => {
     expect(text(one("[data-import-code]", row("pd1")))).toBe("2.02.09");
     expect(text(one("[data-import-code-title]", row("pd1")))).toBe("Software engineering and technology");
     const mark = one('[data-ai-mark="aurora"]', cell("pd1", "science-code"))!;
-    expect(mark.getAttribute("aria-label")).toBe("Filled in by AI");
+    expect(mark.getAttribute("aria-label")).toBe("Read from file");
 
     // Initials only: muted.
     const initials = one("[data-import-writer-tone]", row("pd2"))!;

@@ -181,7 +181,6 @@ describe("parsePdFilename", () => {
       revision: "1",
       writerInitials: "SO",
       reviewerInitials: "DW",
-      reviewerInProgress: true,
       title: "Shelf Life Model",
     });
   });
@@ -381,11 +380,37 @@ describe("parsePdFilename on the firm's real name shapes (2026-11-17)", () => {
       revision: "0",
       writerInitials: "DW",
       reviewerInitials: "PN",
-      reviewerInProgress: true,
       clientInitials: "KT",
       financialInitials: "SO",
       initialsGroups: ["DW", "PN", "KT", "SO"],
       title: "Cold Chain-Sensor Drift",
+    });
+    // Lowercase reviewer initials stay flagged on R/W drafts, never on T/S finals.
+    expect(parsePdFilename("06 Halden Foods 2026-03-31 R3.dw.pn.kt ColdChain.docx")).toMatchObject({
+      versionCode: "R",
+      reviewerInitials: "PN",
+      reviewerInProgress: true,
+      clientInitials: "KT",
+    });
+    // Standalone dash separators and trailing dots after spaced initials.
+    expect(parsePdFilename("01 NorthwindCorp - 2025-08-31 - R0. DW. ProtoplastRegeneration.docx")).toEqual({
+      projectNumber: "1",
+      clientName: "Northwind Corp",
+      fiscalYearEnd: "2025-08-31",
+      versionCode: "R",
+      revision: "0",
+      writerInitials: "DW",
+      title: "Protoplast Regeneration",
+    });
+    expect(parsePdFilename("01 NorthwindCorp. 2025-08-31 R1. DW.PN. ProtoplastRegeneration.docx")).toEqual({
+      projectNumber: "1",
+      clientName: "Northwind Corp.",
+      fiscalYearEnd: "2025-08-31",
+      versionCode: "R",
+      revision: "1",
+      writerInitials: "DW",
+      reviewerInitials: "PN",
+      title: "Protoplast Regeneration",
     });
     // One or two groups keep today's meaning and give no initialsGroups array.
     expect(parsePdFilename("01 Cedarline Systems 2026-03-31 T0.DW LabelVision.docx")?.initialsGroups).toBeUndefined();

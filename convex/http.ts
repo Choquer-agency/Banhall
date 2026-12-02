@@ -6,9 +6,11 @@ import {
   INGEST_EXTENSIONS,
   MAX_FILE_BYTES,
   extensionOf,
+  isJunkPath,
   sanitizeRelPath,
   uploadUpsertFields,
 } from "./lib/ingestionClassify";
+import { parsePdFilename } from "../shared/pdFilename";
 
 const http = httpRouter();
 
@@ -48,10 +50,12 @@ http.route({
     const url = new URL(req.url);
     const relPath = sanitizeRelPath(url.searchParams.get("path") ?? "");
     const mtimeRaw = Number(url.searchParams.get("mtime") ?? "");
-    const claimedHash = (url.searchParams.get("hash") ?? "").trim();
-    if (!relPath || relPath.split("/").length < 2) {
+    const claimedHash = (url.searchParams.get("hash") ?? "").trim().toLowerCase();
+    const baseName = relPath ? relPath.split("/").pop()! : "";
+    const allowSingleSegment = Boolean(relPath && relPath.split("/").length === 1 && parsePdFilename(baseName));
+    if (!relPath || (relPath.split("/").length < 2 && !allowSingleSegment)) {
       return Response.json(
-        { error: "Invalid or missing ?path (expected Client/Fiscal year/…/file)" },
+        { error: "Invalid or missing ?path (expected Client/Fiscal year/.../file or a scheme-named PD)" },
         { status: 400 }
       );
     }
@@ -61,7 +65,13 @@ http.route({
         { status: 400 }
       );
     }
-    const name = relPath.split("/").pop()!;
+    if (isJunkPath(relPath)) {
+      return Response.json(
+        { skipped: true, reason: "system or hidden file" },
+        { status: 200 }
+      );
+    }
+    const name = baseName;
     if (!INGEST_EXTENSIONS.has(extensionOf(name))) {
       return Response.json(
         { skipped: true, reason: "unsupported file type" },

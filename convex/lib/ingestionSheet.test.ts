@@ -356,7 +356,7 @@ describe("pathFieldsFor", () => {
 
 describe("pathFieldsFor with a category a person set", () => {
   it("reads the file name for that category", () => {
-    const path = `${FY}/Background/${PD_NAME}`;
+    const path = `${FY}/WIP/Technical/Audio/${PD_NAME}`;
     expect(pathFieldsFor(path, PD_NAME).pdNumber).toBeUndefined();
     expect(
       pathFieldsFor(path, PD_NAME, { editedLabels: ["category"], category: "final_pd" })
@@ -569,7 +569,8 @@ describe("approved rows staged before the labels", () => {
   });
 
   it("are filled from the path like any other row when not approved", () => {
-    const row = settleItem({ ...oldApproved(`Halden Foods/2024 - Dec 31/Drafts/${PD_NAME}`), status: "pending_review" });
+    const draftName = "04 CedarlineSystems 2025-03-31 W2.DW.PN ColdChainSensorDrift.docx";
+    const row = settleItem({ ...oldApproved(`Halden Foods/2024 - Dec 31/Drafts/${draftName}`), status: "pending_review" });
     expect(row).toMatchObject({ clientName: "Halden Foods", fiscalYear: 2024, category: "draft", docKind: "supporting" });
   });
 });

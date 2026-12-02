@@ -43,6 +43,7 @@ const CHECK_WORDS: Record<CheckReason, string> = {
   no_science_code: "Needs a science code",
   no_writer: "Needs a writer",
   unmatched_initials: "Needs a writer: its initials could be more than one person",
+  draft_in_final: "Draft or review version in Final PDs: move to Drafts/Review copies or confirm as Final PD",
 };
 
 /** What a file still needs before it can be approved, one line each. */

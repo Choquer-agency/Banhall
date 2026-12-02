@@ -106,23 +106,39 @@ const PLACEHOLDER_EXACT = new Set([
 ]);
 
 const NON_PERSON_WORDS = new Set([
+  "academy",
   "additional",
+  "agronomist",
   "analyst",
   "applicable",
   "architect",
   "associate",
   "bachelor",
+  "biologist",
+  "biology",
+  "biotechnology",
+  "british",
   "business",
+  "calgary",
   "canada",
+  "center",
+  "centre",
+  "certificate",
   "check",
+  "chemical",
+  "chemist",
+  "chemistry",
   "chief",
   "claim",
   "claimant",
   "college",
+  "columbia",
   "company",
   "computer",
   "consultant",
+  "consulting",
   "contractor",
+  "coordinator",
   "corp",
   "corporation",
   "date",
@@ -138,6 +154,7 @@ const NON_PERSON_WORDS = new Set([
   "directly",
   "director",
   "draft",
+  "edmonton",
   "education",
   "electrical",
   "employee",
@@ -148,6 +165,8 @@ const NON_PERSON_WORDS = new Set([
   "executive",
   "experience",
   "external",
+  "fabricator",
+  "ferry",
   "firm",
   "fiscal",
   "form",
@@ -155,7 +174,9 @@ const NON_PERSON_WORDS = new Set([
   "general",
   "graduate",
   "group",
+  "halifax",
   "head",
+  "horticulture",
   "inc",
   "incorporated",
   "indicate",
@@ -177,23 +198,35 @@ const NON_PERSON_WORDS = new Set([
   "llc",
   "llp",
   "ltd",
+  "machinist",
   "management",
   "manager",
+  "manitoba",
+  "marine",
   "master",
   "mechanical",
+  "metallurgist",
   "months",
+  "montreal",
   "name",
   "names",
+  "naval",
+  "newfoundland",
   "number",
   "officer",
+  "ontario",
   "operations",
   "other",
+  "ottawa",
   "owner",
   "part",
   "partner",
   "people",
   "person",
   "personnel",
+  "physicist",
+  "physics",
+  "polytechnic",
   "position",
   "prepared",
   "president",
@@ -203,15 +236,19 @@ const NON_PERSON_WORDS = new Set([
   "program",
   "project",
   "projects",
+  "propulsion",
   "qualification",
   "qualifications",
   "quality",
+  "quebec",
   "report",
   "research",
   "researcher",
   "responses",
   "role",
+  "saskatchewan",
   "schedule",
+  "school",
   "science",
   "scientist",
   "section",
@@ -230,12 +267,17 @@ const NON_PERSON_WORDS = new Set([
   "technical",
   "technician",
   "technologies",
+  "technologist",
   "technology",
   "title",
+  "toronto",
   "total",
   "university",
+  "vancouver",
   "version",
   "vice",
+  "welder",
+  "winnipeg",
   "work",
   "worker",
   "year",
@@ -350,29 +392,35 @@ export function parseSectionCPersonName(raw: string): string | null {
   return formatted.length <= MAX_NAME_LENGTH ? formatted : null;
 }
 
-const SECTION_C_LINE_ANCHOR = /(?:^|\n)[ \t]*(?:section\s+c\b|253\b|254\b|260\b)/i;
+const SECTION_C_HEADING_ANCHOR = /(?:^|\n)[ \t]*section\s+c\b/i;
 const SECTION_C_INLINE_ANCHOR = /\bsection\s+c\b/i;
 const SECTION_C_INLINE_FIELD_ANCHOR =
-  /\b(?:253\s+employee\b|254\s+name\b|260\s+(?:names?\b|\/\s*261\b|list\s+the\s+key\b))/i;
+  /\b(?:253\s+employee\b|254\s+name\b|260\s+(?:names?\b|\/\s*261\b|list\s+the\s+key\b)|268\s+names?\b)/i;
+const SECTION_C_LINE_FALLBACK = /(?:^|\n)[ \t]*(?:253\b|254\b|260\b)/i;
 const INLINE_CRA_LINE_BREAK =
   /([^\n/])[ \t]+(?=(?:25[3-9]|26[015-9]|27\d|28\d|29\d)(?:\s|$)|(?:section\s+d|part\s+3)\b)/gi;
 const LINE_254_OR_256 = /^25[46](?:\b|(?=\s))/;
 const LINE_260 = /^260(?:\s*\/\s*261)?(?:\b|(?=\s))/;
+const LINE_268 = /^268(?:\s*\/\s*269)?(?:\b|(?=\s))/;
 const ANY_CRA_LINE_NUMBER = /^(?:2[456789]\d|3\d\d)(?:\b|(?=\s))/;
-const SECTION_C_STOP = /^(?:26[5-9]|27\d|28\d|29\d|section\s+d\b|part\s+3\b|line\s+26[5-9]\b)/i;
+const SECTION_C_STOP = /^(?:27\d|28\d|29\d|section\s+d\b|part\s+3\b|line\s+27\d\b|evidence\s+to\s+support\b)/i;
 const TABLE_HEADER_LINE =
-  /^(?:26[01]\b|names?\b|qualifications?\b|education\b|experience\b|title\b|role\b|list\s+the\s+key\s+individuals\b|indicate\s+their\b)/i;
+  /^(?:26[0189]\b|names?\b|qualifications?\b|education\b|experience\b|title\b|role\b|bn\b|details\b|business\s+number\b|list\s+the\s+key\s+individuals\b|indicate\s+their\b|names?\s+of\s+individuals\b)/i;
 const INLINE_TABLE_HEADER_PREFIX =
-  /^(?:26[01](?:\s*\/\s*261)?\s*)?(?:list\s+the\s+key\s+individuals[^\n]*?(?:qualifications\s*\/\s*experience|experience)|qualifications\s*\/\s*experience|names?)\s*:?\s*/i;
-const LABEL_ONLY_LINE = /^(?:name|names|employee|other\s+employee|external\s+consultant|firm)\s*:?$/i;
+  /^(?:26[0189](?:\s*\/\s*26[19])?\s*)?(?:list\s+the\s+key\s+individuals[^\n]*?(?:qualifications\s*\/\s*experience|experience)|names?\s+of\s+individuals\s+or\s+companies|qualifications\s*\/\s*experience|names?)\s*:?\s*/i;
+const LABEL_ONLY_LINE = /^(?:name|names|employee|other\s+employee|external\s+consultant|firm|bn|details)\s*:?$/i;
 
 function findSectionCStart(normalized: string): number {
-  const lineMatch = SECTION_C_LINE_ANCHOR.exec(normalized);
-  if (lineMatch) return lineMatch.index;
+  // Prefer an explicit "Section C" heading first so bare measurements like
+  // "254 mm" or "260 C" in Section B prose cannot hijack the scan.
+  const headingMatch = SECTION_C_HEADING_ANCHOR.exec(normalized);
+  if (headingMatch) return headingMatch.index;
   const inlineSection = SECTION_C_INLINE_ANCHOR.exec(normalized);
   if (inlineSection) return inlineSection.index;
   const inlineField = SECTION_C_INLINE_FIELD_ANCHOR.exec(normalized);
-  return inlineField ? inlineField.index : -1;
+  if (inlineField) return inlineField.index;
+  const lineFallback = SECTION_C_LINE_FALLBACK.exec(normalized);
+  return lineFallback ? lineFallback.index : -1;
 }
 
 function splitInlineNames(raw: string): string[] {
@@ -392,28 +440,38 @@ function splitInlineNames(raw: string): string[] {
   return [cleaned];
 }
 
-/**
- * Extracts distinct client-side technical contacts from CRA Schedule 60 / T661
- * Section C (lines 254, 256, and the 260/261 key individuals table).
- */
-export function clientNamesFromSectionC(text: string): DocumentClientName[] {
+const CONTRACTOR_ORG_HINT =
+  /\b(?:inc|ltd|limited|corp|corporation|llc|llp|lp|ulc|co|company|gmbh|plc|technologies|technology|systems|machining|fabrication|engineering|consulting|solutions|labs|laboratories|group|services|associates|partners|university|institute|college|research|industries|industrial|manufacturing|foundry|studios?|works|software|robotics|biosciences|therapeutics|medical|marine|aerospace|analytics|design|enterprises|ventures)\.?$/i;
+const CONTRACTOR_ORG_PROMPT =
+  /^(?:indicate|list|provide|state|enter|please|specify|describe|if\s+applicable|was\s+any|were\s+any|did\s+any|names?\s+of|business\s+number|bn\b|details\b|external\s+consultant)/i;
+const BN_ONLY = /^\d{6,}(?:\s*[A-Z]{2}\s*\d{4})?$/;
+
+function sectionCLines(text: string): string[] {
   if (!text) return [];
   const normalized = text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
   const start = findSectionCStart(normalized);
   if (start < 0) return [];
-
   const windowText = normalized.slice(start, start + MAX_SECTION_C_WINDOW);
   // PDF pages extracted as a single space-joined line place CRA line numbers
   // inline; split before Section C line markers so the line parser reads both
   // multi-line and single-line PDF layouts uniformly.
   const expanded = windowText.replace(INLINE_CRA_LINE_BREAK, "$1\n");
-  const rawLines = expanded.split("\n");
   const lines: string[] = [];
-  for (const rawLine of rawLines) {
+  for (const rawLine of expanded.split("\n")) {
     const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    lines.push(trimmed);
+    if (trimmed) lines.push(trimmed);
   }
+  return lines;
+}
+
+/**
+ * Extracts distinct client-side technical contacts from CRA Schedule 60 / T661
+ * Section C (lines 254, 256, 260/261 key individuals, and 268/269 external
+ * contractors).
+ */
+export function clientNamesFromSectionC(text: string): DocumentClientName[] {
+  const lines = sectionCLines(text);
+  if (lines.length === 0) return [];
 
   const found = new Map<string, DocumentClientName>();
   const addCandidate = (raw: string) => {
@@ -451,8 +509,9 @@ export function clientNamesFromSectionC(text: string): DocumentClientName[] {
       continue;
     }
 
-    // 2. Line 260 / 261 key individuals table
-    if (LINE_260.test(line)) {
+    // 2. Line 260 / 261 key individuals table, or Line 268 / 269 external contractor table
+    if (LINE_260.test(line) || LINE_268.test(line)) {
+      const isContractorTable = LINE_268.test(line);
       let scanned = 0;
       for (let j = i + 1; j < lines.length && scanned < MAX_TABLE_LINES; j += 1) {
         const row = lines[j]!;
@@ -460,7 +519,10 @@ export function clientNamesFromSectionC(text: string): DocumentClientName[] {
           i = j;
           break;
         }
-        if (ANY_CRA_LINE_NUMBER.test(row) && !/^26[01](?:\b|(?=\s))/.test(row)) {
+        if (
+          ANY_CRA_LINE_NUMBER.test(row) &&
+          !(isContractorTable ? /^26[89](?:\b|(?=\s))/ : /^26[01](?:\b|(?=\s))/).test(row)
+        ) {
           i = j - 1;
           break;
         }
@@ -480,6 +542,86 @@ export function clientNamesFromSectionC(text: string): DocumentClientName[] {
     }
   }
 
+  return [...found.values()];
+}
+
+function parseContractorOrgName(raw: string): string | null {
+  let candidate = normalizeSpaces(raw);
+  if (!candidate || candidate.length > 100 || candidate.includes("?")) return null;
+  if (candidate.includes("@") || /https?:\/\//i.test(candidate)) return null;
+  candidate = candidate.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "").trim();
+  candidate = candidate.replace(/^name\s*[:\-\u2013\u2014]\s*/i, "").trim();
+  // Strip trailing parenthetical BN or contact note ("Acme Machining Ltd. (BN 123456789)")
+  candidate = candidate.replace(/\s*\([^)]{1,60}\)\s*$/, "").trim();
+  // If a cell has "Company - description" or "Company: role", keep the leading entity name
+  const dashIdx = candidate.search(/\s+[-\u2013\u2014]\s+|\s*:\s+/);
+  if (dashIdx > 0) candidate = candidate.slice(0, dashIdx).trim();
+  if (!candidate || candidate.length < 3 || BN_ONLY.test(candidate)) return null;
+  if (CONTRACTOR_ORG_PROMPT.test(candidate) || TABLE_HEADER_LINE.test(candidate) || LABEL_ONLY_LINE.test(candidate)) {
+    return null;
+  }
+  const placeholderKey = candidate
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (!placeholderKey || PLACEHOLDER_EXACT.has(placeholderKey)) return null;
+  const words = candidate.split(/\s+/).filter(Boolean);
+  if (words.length < 2 || words.length > 8) return null;
+  // Exclude plain person names (handled by clientNamesFromSectionC) unless they carry a corporate suffix.
+  if (parseSectionCPersonName(candidate) !== null && !CONTRACTOR_ORG_HINT.test(candidate)) {
+    return null;
+  }
+  if (!CONTRACTOR_ORG_HINT.test(candidate)) return null;
+  return candidate;
+}
+
+/**
+ * Extracts distinct external contractor company / organization names from CRA
+ * T661 Section C Line 268/269 tables so Brain PII scrubbing hides third-party
+ * contractor firm names even if referenced in Section B prose.
+ */
+export function contractorOrgNamesFromSectionC(text: string): string[] {
+  const lines = sectionCLines(text);
+  if (lines.length === 0) return [];
+  const found = new Map<string, string>();
+  const addOrg = (raw: string) => {
+    if (found.size >= MAX_DOCUMENT_CLIENT_NAMES) return;
+    const parsed = parseContractorOrgName(raw);
+    if (!parsed) return;
+    const key = parsed.toLowerCase();
+    if (!found.has(key)) found.set(key, parsed);
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (i > 0 && SECTION_C_STOP.test(line)) break;
+    if (!LINE_268.test(line)) continue;
+    const inlineRemainder = line.replace(INLINE_TABLE_HEADER_PREFIX, "").replace(/^268(?:\s*\/\s*269)?\s*/, "").trim();
+    if (inlineRemainder && !TABLE_HEADER_LINE.test(inlineRemainder)) {
+      addOrg(inlineRemainder.includes("\t") ? (inlineRemainder.split("\t")[0] ?? "") : inlineRemainder);
+    }
+    let scanned = 0;
+    for (let j = i + 1; j < lines.length && scanned < MAX_TABLE_LINES; j += 1) {
+      const row = lines[j]!;
+      if (SECTION_C_STOP.test(row)) {
+        i = j;
+        break;
+      }
+      if (ANY_CRA_LINE_NUMBER.test(row) && !/^26[89](?:\b|(?=\s))/.test(row)) {
+        i = j - 1;
+        break;
+      }
+      scanned += 1;
+      if (TABLE_HEADER_LINE.test(row)) {
+        const remainder = row.replace(INLINE_TABLE_HEADER_PREFIX, "").trim();
+        if (remainder && !TABLE_HEADER_LINE.test(remainder)) {
+          addOrg(remainder.includes("\t") ? (remainder.split("\t")[0] ?? "") : remainder);
+        }
+        continue;
+      }
+      const firstCol = row.includes("\t") ? (row.split("\t")[0] ?? "") : row;
+      addOrg(firstCol);
+    }
+  }
   return [...found.values()];
 }
 

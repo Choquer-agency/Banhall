@@ -158,7 +158,7 @@
   <div data-import-toolbar-end class="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-x-2 gap-y-2">
     <div data-import-legend class="mr-4 flex shrink-0 items-center gap-1.5 text-xs leading-[calc(4/3)] text-ink-muted">
       <AuroraMark size={14} />
-      <span>Filled in by AI</span>
+      <span>Read from file</span>
       <span class="mx-1.5 h-3 w-px shrink-0 bg-line" aria-hidden="true"></span>
       <span>No mark: from the file name or a person</span>
     </div>

@@ -308,7 +308,7 @@ describe("the reviewer check on each imported file", () => {
     await expectWriterCountsByHand(t, "after the initials were freed");
   });
 
-  it("unpacks three and four positional initials groups into writer, reviewer, client, and financial, preserving lowercase reviewerInProgress", async () => {
+  it("unpacks three and four positional initials groups into writer, reviewer, client, and financial, suppressing lowercase reviewerInProgress on T finals while keeping it on R copies", async () => {
     const { t } = await setup();
     const id = await stage(t, `${FY}/To be submitted/01 Cedarline Systems 2026-03-31 T0.DW.pn.KT.FA LabelVision-ColdChain.docx`);
     await markRead(t, id);
@@ -321,10 +321,13 @@ describe("the reviewer check on each imported file", () => {
       pdTitle: "Label Vision-Cold Chain",
       writerInitials: "DW",
       reviewerInitials: "PN",
-      reviewerInProgress: true,
       clientInitials: "KT",
       financialInitials: "FA",
     });
+    expect(row.reviewerInProgress).toBeUndefined();
+    const reviewId = await stage(t, `${FY}/In Review/01 Cedarline Systems 2026-03-31 R1.DW.pn.KT.FA LabelVision-ColdChain.docx`);
+    await markRead(t, reviewId);
+    expect((await getItem(t, reviewId)).reviewerInProgress).toBe(true);
     expect(row.writerId).toBeDefined();
     expect(row.reviewerId).toBeDefined();
     expect(row.checkReasons).not.toContain("no_writer");

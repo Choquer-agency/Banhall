@@ -256,19 +256,21 @@ describe("Import page redesign interactions", () => {
         hasOriginal: true,
         originalUrl: "https://files.test/pd2.pdf",
       });
-      __setQueryDataForArgs("ingestion:sheetFile", { id: "pd3" }, {
+      const PD3_FILE = {
         ...FINAL_PDS[2],
-        sheetTab: "review",
+        sheetTab: "review" as const,
         companyKey: "cedarline systems",
         clientName: "Cedarline Systems",
         path: "Cedarline Systems/2025/03 Sensor pipeline.pdf",
         addedAt: MAR_31_2025,
-        addedVia: "onedrive_sync",
-        approveBlock: { reason: "no_industry", detail: "Pick an industry for this company." },
+        addedVia: "onedrive_sync" as const,
+        approveBlock: { reason: "no_industry" as const, detail: "Pick an industry for this company." },
+        company: null,
         hasText: true,
         hasOriginal: true,
         originalUrl: "https://files.test/pd3.pdf",
-      });
+      };
+      __setQueryDataForArgs("ingestion:sheetFile", { id: "pd3" }, PD3_FILE);
       __setMutationHandler("ingestion:sheetFileText", (args) => {
         const { id } = args as { id: string };
         const body = id === "pd1" ? "Extracted text for Route planning engine." : "Extracted text for Yard map solver.";
@@ -334,6 +336,16 @@ describe("Import page redesign interactions", () => {
       expect(approveBtn.hasAttribute("disabled")).toBe(true);
       expect(approveBtn.getAttribute("aria-describedby")).toBe(reasonEl.id);
       await expect.poll(() => text(reasonEl)).toContain("Pick an industry for this company.");
+      // New company missing industry offers inline picker; existing company links to its company page.
+      expect(one("[data-import-panel-industry-edit]")).not.toBeNull();
+      expect(one("[data-import-panel-company-page-link]")).toBeNull();
+      __setQueryDataForArgs("ingestion:sheetFile", { id: "pd3" }, {
+        ...PD3_FILE,
+        company: { via: "name", id: "client_1", name: "Cedarline Systems" },
+      });
+      await expect.poll(() => one("[data-import-panel-company-page-link]")).not.toBeNull();
+      expect(one("[data-import-panel-industry-edit]")).toBeNull();
+      expect(one("[data-import-panel-company-page-link]")!.getAttribute("href")).toContain("/companies/");
 
       // Previous returns to pd2
       await userEvent.click(one("[data-import-file-panel-prev]")!);

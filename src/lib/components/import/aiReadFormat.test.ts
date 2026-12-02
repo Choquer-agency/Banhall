@@ -232,3 +232,78 @@ describe("formatFolderPath", () => {
     expect(formatFolderPath(null)).toBe("");
   });
 });
+
+describe("T661 202/204/206 metadata table formatting", () => {
+  it("collapses a valid 3-cell T661 202/204/206 block and handles a blank 204 completion date without shifting the science code", () => {
+    const fullTable = [
+      "202",
+      "Project start date (yyyy-mm-dd)",
+      "204",
+      "Completion or expected completion date (yyyy-mm-dd)",
+      "206",
+      "Field of science or technology code",
+      "2025-01-01",
+      "2025-12-31",
+      "2.07.06",
+    ].join("\n");
+    const fullBlocks = formatAiReadDocument(fullTable, { category: "final_pd" }).blocks;
+    expect(fullBlocks).toEqual([
+      {
+        kind: "metadata",
+        rows: [
+          { label: "Project start date", value: "2025-01-01" },
+          { label: "Completion date", value: "2025-12-31" },
+          { label: "Field of science or technology code", value: "2.07.06" },
+        ],
+      },
+    ]);
+
+    const blankCompletion = [
+      "202",
+      "Project start date (yyyy-mm-dd)",
+      "204",
+      "Completion or expected completion date (yyyy-mm-dd)",
+      "206",
+      "Field of science or technology code",
+      "2025-01-01",
+      "2.07.06",
+      "208",
+      "Project claim history",
+    ].join("\n");
+    const blankBlocks = formatAiReadDocument(blankCompletion, { category: "final_pd" }).blocks;
+    const meta = blankBlocks.find((b) => b.kind === "metadata");
+    expect(meta).toEqual({
+      kind: "metadata",
+      rows: [
+        { label: "Project start date", value: "2025-01-01" },
+        { label: "Field of science or technology code", value: "2.07.06" },
+      ],
+    });
+    // Subsequent text ("208" / "Project claim history") is not swallowed into a metadata value
+    // and survives in the remaining formatted blocks.
+    expect(JSON.stringify(meta)).not.toContain("208");
+    expect(JSON.stringify(meta)).not.toContain("Project claim history");
+    const nonMetaText = JSON.stringify(blankBlocks.filter((b) => b.kind !== "metadata"));
+    expect(nonMetaText).toContain("208");
+    expect(nonMetaText).toContain("Project claim history");
+  });
+
+  it("does not turn honorific or CamelCase Section C contact names into headings", () => {
+    const raw = [
+      "Section C - Additional project information",
+      "",
+      "Sean MacKenzie",
+      "",
+      "Lead developer with 10 years of GPU pipeline experience.",
+      "",
+      "Dr. Sma Zobayed",
+      "",
+      "Chief scientist leading tissue culture trials.",
+    ].join("\n");
+    const headings = formatAiReadDocument(raw, { category: "final_pd" })
+      .blocks.filter((b) => b.kind === "heading")
+      .map((b) => b.text);
+    expect(headings).not.toContain("Sean MacKenzie");
+    expect(headings).not.toContain("Dr. Sma Zobayed");
+  });
+});

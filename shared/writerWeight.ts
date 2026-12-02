@@ -1,16 +1,14 @@
 /**
- * Writer weights (2026-11-18, extended 2026-11-23): how much a writer's
+ * Writer weights (2026-11-18, amended 2026-12-01): how much a writer's
  * imported final PDs count when the AI looks for past examples in the Brain.
  *
  * Resolution priority:
- * 1. An explicit custom weight set by an Admin (`pdWriters.tier`, 0 to 1)
- * 2. The default weight of the person's PD staff role (`pdWriters.staffRole`):
- *    - Technical Manager: 0.8
- *    - Technical Writer: 0.5
- *    - Junior Technical Writer: 0.2
- *    - Financial: unweighted (falls back to DEFAULT_WRITER_WEIGHT if ever used)
- * 3. DEFAULT_WRITER_WEIGHT (0.7) when neither a custom weight nor a technical
- *    staff role is set.
+ * 1. An explicit custom weight set by an Owner/Developer Admin (`pdWriters.tier`, 0 to 1)
+ * 2. DEFAULT_WRITER_WEIGHT (0.7) when no explicit weight is assigned.
+ *
+ * Staff roles (`technical_manager`, `technical_writer`, `junior_technical_writer`,
+ * `financial`) are descriptive labels only and carry no role-based default weight
+ * (all `null` / unassigned).
  *
  * Only imported PDs follow writer weights: nominations, writer feedback and
  * curated imports keep the weight they were stored with.
@@ -35,11 +33,11 @@ export const WRITER_STAFF_ROLE_LABELS: Record<WriterStaffRole, string> = {
   financial: "Financial",
 };
 
-/** Default quality weight for each technical PD staff role; Financial is unweighted (null). */
+/** Staff roles carry no role-based default weight (owner, 2026-12-01): all unassigned (null). */
 export const WRITER_STAFF_ROLE_DEFAULT_WEIGHTS: Record<WriterStaffRole, number | null> = {
-  technical_manager: 0.8,
-  technical_writer: 0.5,
-  junior_technical_writer: 0.2,
+  technical_manager: null,
+  technical_writer: null,
+  junior_technical_writer: null,
   financial: null,
 };
 

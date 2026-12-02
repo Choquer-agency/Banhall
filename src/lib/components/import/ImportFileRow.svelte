@@ -521,7 +521,7 @@
   {#if cells.scienceCode?.kind === "code"}
     <!-- Codes line up whether or not the mark is there (ao5). -->
     {#if cells.scienceCode.fromDocument}
-      <AuroraMark size={14} label="Filled in by AI" />
+      <AuroraMark size={14} label="Read from file" />
     {:else}
       <span class="size-[0.875rem] shrink-0" aria-hidden="true"></span>
     {/if}

@@ -50,14 +50,15 @@ const SECTIONS: ReadonlyArray<{
     title: "Technological uncertainty",
     heading: "(?:scientific\\s+or\\s+)?technological\\s+uncertaint(?:y|ies)",
     question:
-      "what\\s+scientific\\s+or\\s+technological\\s+uncertaint(?:y|ies)\\s+did\\s+you\\s+attempt\\s+to\\s+overcome",
+      "what\\s+scientific\\s+or\\s+technological\\s+uncertaint(?:y|ies)\\s+did\\s+you\\s+attempt\\s+to\\s+overcome(?:[^\\n?]*\\??)(?:\\s*\\(maximum\\s+\\d+\\s+(?:lines|words)\\))?",
   },
   {
     section: "s244",
     number: "244",
     title: "Work performed",
     heading: "(?:work\\s+performed|work\\s+done)",
-    question: "what\\s+work\\s+did\\s+you\\s+perform",
+    question:
+      "what\\s+work\\s+did\\s+you\\s+perform(?:[^\\n?]*\\??)(?:\\s*\\(maximum\\s+\\d+\\s+(?:lines|words)\\))?",
   },
   {
     section: "s246",
@@ -65,9 +66,44 @@ const SECTIONS: ReadonlyArray<{
     title: "Technological advancement",
     heading: "(?:scientific\\s+or\\s+)?technological\\s+advancements?",
     question:
-      "what\\s+scientific\\s+or\\s+technological\\s+advancements?\\s+did\\s+you\\s+achieve",
+      "what\\s+scientific\\s+or\\s+technological\\s+advancements?\\s+did\\s+you\\s+achieve(?:[^\\n?]*\\??)(?:\\s*\\(maximum\\s+\\d+\\s+(?:lines|words)\\))?",
   },
 ];
+
+/**
+ * Case-insensitive heading boundaries after Line 246 where Section C,
+ * Part 2 (continued), Section D, Part 3, or "Line 250..399" start.
+ */
+const SECTION_B_END_HEADING = new RegExp(
+  [
+    // Inline or line-start "Section C" (e.g. "Part 2 Section C - Project information", "SECTION C")
+    String.raw`(?:^|\n)[^\n]{0,80}\bsection\s+c\b`,
+    // Line-start headings that close Section B
+    String.raw`(?:^|\n)[ \t|*#]*(?:part\s+2\s*[-\u2013\u2014]?\s*project\s+information\s*\(continued\)|part\s+3\b|section\s+d\b|who\s+prepared\s+the\s+responses\s+for\s+section\s+b\b|additional\s+project\s+information\b|key\s+individuals\b)`,
+    // Explicit "Line 250..399" at start of a line
+    String.raw`(?:^|\n)[ \t|*#]*line\s+(?:2[5-9]\d|3\d\d)\b`,
+  ].join("|"),
+  "i"
+);
+
+/**
+ * Case-sensitive boundary for bare CRA line numbers 250-399 alone on a line,
+ * followed by table/label punctuation, or followed by a capitalized English
+ * prompt word (avoiding false cuts on prose measurements like "250 ms" or
+ * "300 MHz").
+ */
+const SECTION_B_END_CRA_LINE =
+  /(?:^|\n)[ \t|*#]*(?:2[5-9]\d|3\d\d)(?:[ \t|*#]*(?=\n|$)|[ \t]*[:.)\-\t|]|[ \t]+[A-Z][a-z]{2,}\b)/;
+
+function findSectionBEndOffset(tail: string): number | null {
+  const h = SECTION_B_END_HEADING.exec(tail);
+  const c = SECTION_B_END_CRA_LINE.exec(tail);
+  if (h && c) return Math.min(h.index, c.index);
+  return h?.index ?? c?.index ?? null;
+}
+
+/** T661 horizontal character ruler ("12345678901234567890...") and vertical margin counter ("01020304...4950"). */
+const T661_RULER_LINE = /^[ \t]*(?:(?:1234567890){2,}\d*|(?:0102030405)\d{20,})[ \t]*$/;
 
 /** `matched` is where the pattern matched; `start` may sit earlier, on its Markdown marks. */
 type Candidate = { start: number; matched: number; bodyStart: number; score: number };
@@ -168,7 +204,14 @@ export function detectPdSections(
     floor = pick.bodyStart;
   }
   return found.map((section, index) => {
-    const end = found[index + 1]?.start ?? text.length;
+    let end = found[index + 1]?.start ?? text.length;
+    if (index === found.length - 1) {
+      const tail = text.slice(section.bodyStart);
+      const afterB = findSectionBEndOffset(tail);
+      if (afterB !== null) {
+        end = Math.min(end, section.bodyStart + afterB);
+      }
+    }
     const withEnd: DetectedPdSection = { ...section, end };
     if (pageOffsets && pageOffsets.length > 0) {
       withEnd.pageStart = pageForOffset(section.start, pageOffsets);
@@ -176,6 +219,44 @@ export function detectPdSections(
     }
     return withEnd;
   });
+}
+
+/** Strips CRA T661 character rulers ("1234567890...") and vertical line-number columns ("01020304..."). */
+export function stripT661FormRulers(text: string): string {
+  return text
+    .split(/\r\n|\r|\n/)
+    .filter((line) => !T661_RULER_LINE.test(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Extracts clean CRA Section B narrative prose (Lines 242, 244, 246) for Brain
+ * copies, stripping Section A cover boilerplate, form rulers, and Section C
+ * personnel/contractor tables. Returns null when fewer than two Section B
+ * sections are found (so non-standard PDs fall back to full scrubbed text).
+ */
+export function extractSectionBForBrain(
+  text: string,
+  options: { projectTitle?: string; scienceCode?: string } = {}
+): string | null {
+  const sections = detectPdSections(text);
+  if (sections.length < 2) return null;
+  const parts: string[] = [];
+  const headerLines: string[] = [];
+  if (options.projectTitle?.trim()) headerLines.push(`Project title: ${options.projectTitle.trim()}`);
+  if (options.scienceCode?.trim()) headerLines.push(`Field of science or technology code: ${options.scienceCode.trim()}`);
+  if (headerLines.length > 0) parts.push(headerLines.join("\n"));
+
+  let nonEmptySections = 0;
+  for (const section of sections) {
+    const body = stripT661FormRulers(detectedSectionText(text, section));
+    if (!body) continue;
+    nonEmptySections += 1;
+    parts.push(`Line ${section.number} - ${section.title}\n\n${body}`);
+  }
+  return nonEmptySections >= 2 ? parts.join("\n\n") : null;
 }
 
 /** The Section's own text, without its heading. */

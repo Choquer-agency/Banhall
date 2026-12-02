@@ -73,7 +73,24 @@ export type Classified = {
    */
   initialsGroups?: string[];
   pdTitle?: string;
+  /** `${companyKey}::${fiscalYear}::${pdNumber}` when all three exist, linking W/R/T/S versions of one PD. */
+  versionChainKey?: string;
 };
+
+/** Extensions that can carry a scheme-named PD file name. */
+const PD_PARSE_EXTENSIONS = new Set(["docx", "doc", "pdf"]);
+
+/** True when a folder name represents a submission stage (excludes "Unsubmitted" / "Not submitted"). */
+function isSubmitFolder(segment: string): boolean {
+  const name = stageFolderName(segment);
+  if (/\b(?:unsubmitted|not submitted)\b/.test(name)) return false;
+  return startsWord(name, "submit") || /\bresubmit/.test(name);
+}
+
+/** Strip a stray trailing period on a filename-derived client name ("Segra International Corp." -> "Segra International Corp"). */
+function cleanFilenameClientName(name: string): string {
+  return name.replace(/\.+$/, "").trim();
+}
 
 /** The stage a folder name marks. */
 type FolderStage = "submit" | "review" | "draft";
@@ -101,7 +118,10 @@ const STAGE_FOLDER_RULES: ReadonlyArray<{
   stage: FolderStage;
   test: (name: string) => boolean;
 }> = [
-  { stage: "submit", test: (name) => startsWord(name, "submit") },
+  {
+    stage: "submit",
+    test: (name) => !/\b(?:unsubmitted|not submitted)\b/.test(name) && startsWord(name, "submit"),
+  },
   { stage: "review", test: (name) => startsWord(name, "review") },
   {
     stage: "draft",
@@ -205,22 +225,57 @@ export function classify(
   categoryOverride?: Classified["category"]
 ): Classified {
   const segments = relPath.split("/").filter(Boolean);
-  const clientName = segments[0];
-  const fiscalYearLabel = segments[1];
-  const fiscalYear = fiscalYearOfLabel(fiscalYearLabel);
   const lower = segments.map((s) => s.toLowerCase());
-  const parent = lower[lower.length - 1] ?? "";
+  const parent = segments[segments.length - 1] ?? "";
   const ext = extensionOf(fileName);
+  const isAudio = lower.includes("audio");
 
-  const parsedForSubmitPdf =
-    parent.includes("submit") && ext === "pdf" ? parsePdFilename(fileName) : null;
+  // Always inspect scheme-named PD filenames for Word/PDF files outside Audio
+  // so T0/S0 final equivalence, R/W draft separation, and flat/loose drops
+  // preserve every filename signal (2026-12-01 amendment).
+  const parsed =
+    (!isAudio || (categoryOverride !== undefined && PD_NAME_CATEGORIES.has(categoryOverride))) &&
+    PD_PARSE_EXTENSIONS.has(ext)
+      ? parsePdFilename(fileName)
+      : null;
+  const fromNameDate = nameFiscalYearEnd(parsed);
+
+  let clientName: string | undefined = segments[0];
+  let fiscalYearLabel: string | undefined = segments[1];
+  let fiscalYear = fiscalYearOfLabel(fiscalYearLabel);
+
+  // Flat folder ("Sample PDs for scraper/<file>") or loose file ("<file>") with
+  // no `<Client>/<Fiscal year>` folder hierarchy: read client and fiscal year
+  // directly from the scheme-named PD filename.
+  if (fiscalYear === undefined && parsed?.clientName) {
+    const cleanedNameClient = cleanFilenameClientName(parsed.clientName);
+    if (
+      !clientName ||
+      dashboardCompanyKey(clientName) !== dashboardCompanyKey(cleanedNameClient)
+    ) {
+      clientName = cleanedNameClient;
+    }
+    if (fromNameDate) {
+      fiscalYear = fromNameDate.year;
+      fiscalYearLabel = parsed.fiscalYearEnd;
+    }
+  }
+
   let docKind: Classified["docKind"] = "supporting";
-  if (lower.includes("audio")) {
+  let versionCategory: IngestionCategory | undefined;
+  if (isAudio) {
     docKind = "transcript";
-  } else if (
-    parent.includes("submit") &&
-    (ext === "docx" || ext === "doc" || parsedForSubmitPdf?.versionCode === "S")
-  ) {
+  } else if (parsed?.versionCode === "T" || parsed?.versionCode === "S") {
+    // T0 and S0 are the same final PD state (both Word and PDF).
+    docKind = "pd";
+    versionCategory = "final_pd";
+  } else if (parsed?.versionCode === "R") {
+    docKind = "supporting";
+    versionCategory = "review_copy";
+  } else if (parsed?.versionCode === "W") {
+    docKind = "supporting";
+    versionCategory = "draft";
+  } else if (isSubmitFolder(parent) && (ext === "docx" || ext === "doc")) {
     docKind = "pd";
   } else if (!clientName || !fiscalYearLabel) {
     docKind = "unknown";
@@ -232,11 +287,13 @@ export function classify(
     docKind,
     nearestStage: nearestStage(segments),
   };
-  // A category a person set wins, and the file name is read for it: a PD
-  // named by the scheme but kept in a supporting folder still gives its
-  // number, version and initials once a person makes it a final PD.
+  // A category a person set wins; otherwise a scheme version code (T/S/R/W)
+  // decides before falling back to folder-based stage rules.
   const category =
-    categoryOverride ?? CATEGORY_RULES.find((rule) => rule.when(facts))?.category ?? "supporting";
+    categoryOverride ??
+    versionCategory ??
+    CATEGORY_RULES.find((rule) => rule.when(facts))?.category ??
+    "supporting";
 
   const companyKey = clientName === undefined ? undefined : dashboardCompanyKey(clientName);
   const classified: Classified = {
@@ -249,29 +306,32 @@ export function classify(
   };
   if (companyKey !== undefined) classified.companyKey = companyKey;
 
-  const parsed = PD_NAME_CATEGORIES.has(category) ? (parsedForSubmitPdf ?? parsePdFilename(fileName)) : null;
-
   if (fiscalYear !== undefined) {
     const end = readLabelFiscalYearEnd(fiscalYearLabel, fiscalYear);
     classified.fiscalYearEnd = end.fiscalYearEnd;
     classified.fiscalYearEndAssumed = end.assumed;
-    // A final PD's name carries the fiscal year end ("… 2025-03-31 …"). Use
-    // it when the label left the day out, if it is in the label's year (and
-    // in the label's month, when the label names one).
-    const fromName = category === "final_pd" ? nameFiscalYearEnd(parsed) : undefined;
+    // A scheme PD's filename date ("... 2025-03-31 ...") fills in the exact
+    // year-end day when the folder label omitted it, for all PD categories.
     if (
+      PD_NAME_CATEGORIES.has(category) &&
       end.assumed &&
-      fromName &&
-      fromName.year === fiscalYear &&
-      (end.month === undefined || end.month === fromName.month)
+      fromNameDate &&
+      fromNameDate.year === fiscalYear &&
+      (end.month === undefined || end.month === fromNameDate.month)
     ) {
-      classified.fiscalYearEnd = Date.UTC(fromName.year, fromName.month, fromName.day);
+      classified.fiscalYearEnd = Date.UTC(fromNameDate.year, fromNameDate.month, fromNameDate.day);
       classified.fiscalYearEndAssumed = false;
     }
+  } else if (PD_NAME_CATEGORIES.has(category) && fromNameDate) {
+    classified.fiscalYear = fromNameDate.year;
+    classified.fiscalYearLabel = parsed?.fiscalYearEnd;
+    classified.fiscalYearEnd = Date.UTC(fromNameDate.year, fromNameDate.month, fromNameDate.day);
+    classified.fiscalYearEndAssumed = false;
+    classified.pairGroupKey = pairGroupKeyFor(companyKey, fromNameDate.year);
   }
 
-  // A final PD's name is read whenever it parses. A review copy's or draft's
-  // only when it also carries a version token ("R2.DW"), which marks a PD.
+  // Keep parsed PD scheme fields on all PD categories (and on any file with a
+  // parsed version token so labels are never lost).
   if (parsed && (category === "final_pd" || parsed.versionCode !== undefined)) {
     if (parsed.projectNumber !== undefined) classified.pdNumber = parsed.projectNumber;
     if (parsed.versionCode !== undefined) classified.versionCode = parsed.versionCode;
@@ -284,7 +344,22 @@ export function classify(
     if (parsed.initialsGroups !== undefined) classified.initialsGroups = parsed.initialsGroups;
     if (parsed.title !== undefined) classified.pdTitle = parsed.title;
   }
+  const chainKey = versionChainKeyFor(classified.companyKey, classified.fiscalYear, classified.pdNumber);
+  if (chainKey !== undefined) classified.versionChainKey = chainKey;
   return classified;
+}
+
+/** Grouping key linking W/R/T/S versions of one PD across categories, or undefined when incomplete. */
+export function versionChainKeyFor(
+  companyKey?: string,
+  fiscalYear?: number,
+  pdNumber?: string
+): string | undefined {
+  const raw = pdNumber?.trim().toLowerCase();
+  if (!companyKey || fiscalYear === undefined || !raw) return undefined;
+  // Normalize leading zeros ("01" -> "1", "01a" -> "1a") so typed and parsed numbers stay in one chain.
+  const normalizedNum = raw.replace(/^0+(?=\d)/, "");
+  return `${companyKey}::${fiscalYear}::${normalizedNum}`;
 }
 
 /** The labels stored on an ingestionItems row, worked out from its path. */
@@ -304,6 +379,7 @@ export type IngestionLabels = Pick<
   | "financialInitials"
   | "initialsGroups"
   | "pdTitle"
+  | "versionChainKey"
 >;
 
 /**
@@ -358,6 +434,7 @@ export function labelsOf(c: Classified): IngestionLabels {
     financialInitials: c.financialInitials,
     initialsGroups: c.initialsGroups,
     pdTitle: c.pdTitle,
+    versionChainKey: c.versionChainKey,
   };
 }
 
@@ -481,7 +558,7 @@ export function isJunkPath(path: string): boolean {
   const name = segments[segments.length - 1] ?? "";
   if (JUNK_FILE_NAMES.has(name.toLowerCase())) return true;
   if (name.startsWith("~$")) return true;
-  return segments.some((segment) => segment.startsWith("."));
+  return segments.some((segment) => segment.startsWith(".") || segment.toLowerCase() === "__macosx");
 }
 
 /** The fields an uploaded file is staged with (upsertDiscoveredItem's arguments). */

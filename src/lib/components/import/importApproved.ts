@@ -101,7 +101,7 @@ export function sentBackDetails(result: SendBackResult): string {
 
 /** Said in the file view above the details an Admin can change. */
 export const APPROVED_EDIT_NOTE =
-  "Changing these never changes the file itself. To move it to another company, kind or fiscal year, send it back to review.";
+  "Changing these never changes the file itself. To move it to another company, category or fiscal year, send it back to review.";
 
 /** The toast once one detail is saved: "Writer changed", "Marked as reviewed by CRA". */
 export function editedText(field: ApprovedEditField, craReviewed?: boolean): string {

@@ -36,15 +36,53 @@ const CODE_TAIL = 10;
  * long the line is.
  */
 const NOT_A_CODE_BEFORE =
-  /(?:^|[^a-z])(?:version|ver|v|revision|rev|release|build|firmware|fw|section|sec|step|figure|fig|table|clause)\.?\s{0,8}[:#-]?\s{0,8}$|§\s{0,8}$/i;
+  /(?:^|[^a-z])(?:version|ver|v|revision|rev|release|build|firmware|fw|section|sec|step|figure|fig|table|clause|under|see(?:\s+code)?)\.?\s{0,8}[:#-]?\s{0,8}$|§\s{0,8}$/i;
 /** Longer than any match of NOT_A_CODE_BEFORE, so a window this long sees all of it. */
 const BEFORE_WINDOW = 32;
 
-/** The next line may hold the code when it is this short. */
+/**
+ * The next line may hold the code when it is short (60 chars for plain labels,
+ * or up to 140 chars for official CRA descriptions like "2.07.06 Marine
+ * engineering, sea vessels, and ocean engineering" where the label after the
+ * code starts capitalized/punctuated rather than a lowercase prose verb).
+ */
 const NEXT_LINE_MAX = 60;
+const NEXT_LINE_LABEL_MAX = 140;
+/** How many intervening table cells (dates, box numbers, helper lines) to skip after a Line 206 header. */
+const MAX_TABLE_SKIP_LINES = 5;
 
 /** A line that starts with a code-shaped token, after optional punctuation. */
-const CODE_FIRST = /^[\s\p{P}]*?(?<![\w.])(\d\.\d{2}\.\d{2})(?![\w]|\.\d)/u;
+const CODE_FIRST = /^[\s\p{P}]*?(?<![\w.])(\d\.\d{2}\.\d{2})(?![\w]|\.\d)(.*)$/u;
+
+/** Short table cells sitting between "206 Field of science..." and the code in CRA's 3-column Section A table. */
+const SKIPPABLE_TABLE_CELL =
+  /^(?:\d{4}(?:[-/]\d{2}(?:[-/]\d{2})?)?|n\/?a|tbd|20[02468]|project\s+start\s+date|completion\s+or\s+expected\s+completion\s+date|\([^)]{1,40}\))$/i;
+
+/** A Markdown table row holding the 3-column Section A values ("| 2025-01 | 2026-12 | 2.07.06 Marine ... |"). */
+const MARKDOWN_ROW_CODE = /\|[^|]*?(?<![\w.])(\d\.\d{2}\.\d{2})(?![\w]|\.\d)[^|]*\|/;
+
+function codeFromTableValueLine(trimmed: string): CraScienceCode | undefined {
+  if (trimmed.length <= NEXT_LINE_LABEL_MAX) {
+    const match = CODE_FIRST.exec(trimmed);
+    if (match) {
+      const code = match[1]!;
+      const tail = (match[2] ?? "").replace(/^[\s:\-\u2013\u2014]+/, "");
+      if (isCraScienceCode(code)) {
+        // Long prose sentences like "2.02.01 builds of the controller firmware..."
+        // start with a lowercase word after the code; official CRA descriptions
+        // either stay short or begin with an uppercase label.
+        if (trimmed.length <= NEXT_LINE_MAX || tail === "" || /^\p{Lu}/u.test(tail)) {
+          return code;
+        }
+      }
+    }
+  }
+  if (trimmed.startsWith("|") && trimmed.length <= 220) {
+    const md = MARKDOWN_ROW_CODE.exec(trimmed)?.[1];
+    if (md && isCraScienceCode(md)) return md;
+  }
+  return undefined;
+}
 
 /**
  * The real codes that start on `line` at `from` or later and before `to`,
@@ -85,21 +123,27 @@ function codesBetween(line: string, from: number, to: number): CraScienceCode[] 
  */
 export function scienceCodeFromText(text: string): CraScienceCode | undefined {
   const found = new Set<CraScienceCode>();
-  let afterFieldLine = false;
+  let lookahead = 0;
   for (const line of text.split(/\r\n|\r|\n/)) {
     const trimmed = line.trim();
     if (trimmed === "") continue;
-    if (afterFieldLine && trimmed.length <= NEXT_LINE_MAX) {
-      const first = CODE_FIRST.exec(trimmed)?.[1];
-      if (first !== undefined && isCraScienceCode(first)) found.add(first);
+    if (lookahead > 0) {
+      const valueCode = codeFromTableValueLine(trimmed);
+      if (valueCode !== undefined) {
+        found.add(valueCode);
+        lookahead = 0;
+      } else if (SKIPPABLE_TABLE_CELL.test(trimmed) || /^\|[\s|:-]+\|$/.test(trimmed)) {
+        lookahead -= 1;
+      } else {
+        lookahead = 0;
+      }
     }
-    afterFieldLine = false;
     for (const field of line.matchAll(FIELD_WORDS)) {
-      afterFieldLine = true;
+      lookahead = MAX_TABLE_SKIP_LINES;
       const end = field.index + field[0].length;
       for (const code of codesBetween(line, end, end + FIELD_REACH)) found.add(code);
     }
-    if (afterFieldLine && NOT_A_CODE_BEFORE.test(trimmed.slice(-BEFORE_WINDOW))) afterFieldLine = false;
+    if (lookahead > 0 && NOT_A_CODE_BEFORE.test(trimmed.slice(-BEFORE_WINDOW))) lookahead = 0;
     if (found.size > 1) return undefined;
   }
   return found.size === 1 ? [...found][0] : undefined;

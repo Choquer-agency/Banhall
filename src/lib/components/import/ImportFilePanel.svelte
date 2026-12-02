@@ -21,6 +21,7 @@
   import { Dialog } from "bits-ui";
   import type { FunctionArgs } from "convex/server";
   import { tick, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { useAction, useMutation, useQuery } from "convex-svelte";
   import { toast } from "svelte-sonner";
   import {
@@ -50,6 +51,7 @@
   import { deleteFiles, IMPORT_TOAST, matchWriter, moveUndo, putBackFiles } from "./importActions";
   import ImportApprovedDetails from "./ImportApprovedDetails.svelte";
   import ImportCompanyList from "./ImportCompanyList.svelte";
+  import ImportIndustryList from "./ImportIndustryList.svelte";
   import ImportInitialsSlots from "./ImportInitialsSlots.svelte";
   import ImportPdNumberList from "./ImportPdNumberList.svelte";
   import ImportPickerPopover from "./ImportPickerPopover.svelte";
@@ -72,11 +74,12 @@
     type MovePatch,
   } from "./importEdit";
   import { CATEGORY_NAMES, checkLines, FILE_VIEW_MAX_CHARS, textNote } from "./importFileView";
-  import { fileCells, isBeingRead, yearEndDate, type SheetFileRow, type SheetTab } from "./importFormat";
+  import { fileCells, isBeingRead, NO_COMPANY_KEY, yearEndDate, type SheetFileRow, type SheetTab } from "./importFormat";
   import {
     detectFileKind,
     fileTypeLabel,
     formatFileSize,
+    inspectDocxRevisions,
     originalCaption,
     renderDocxPreview,
     renderEmailPreview,
@@ -98,6 +101,7 @@
     fileIds = [],
     onSelectFile,
     onRemoved,
+    onSentBack,
     onClose,
   }: {
     /** The file shown; null closes the panel. */
@@ -108,6 +112,8 @@
     onSelectFile?: (id: SheetFileRow["_id"]) => void;
     /** Called after approving, deleting, or putting back the current file. */
     onRemoved?: (id: SheetFileRow["_id"]) => void;
+    /** Called after sending an approved file back to review. */
+    onSentBack?: (id: SheetFileRow["_id"]) => void;
     onClose: () => void;
   } = $props();
 
@@ -115,11 +121,12 @@
   const approveReasonId = `${uid}-approve-reason`;
 
   const fileQ = useQuery(api.ingestion.sheetFile, () => (id ? { id } : "skip"));
-  const file = $derived(id && fileQ.data ? fileQ.data : null);
+  const file = $derived(id && fileQ.data && fileQ.data._id === id ? fileQ.data : null);
   const cells = $derived(file ? fileCells(file) : null);
   const readText = useAction(api.ingestion.sheetFileText);
 
   const setLabels = useMutation(api.ingestion.setSheetLabels);
+  const setNewCompanyIndustry = useMutation(api.ingestion.setNewCompanyIndustry);
   const removeItems = useMutation(api.ingestion.removeItems);
   const restoreItems = useMutation(api.ingestion.restoreItems);
   const matchInitials = useMutation(api.ingestion.matchWriterInitials);
@@ -181,14 +188,18 @@
     | { status: "loading" }
     | { status: "too_large"; kind: "pdf" | "docx" | "spreadsheet" | "email" | "text" }
     | { status: "ready"; kind: "pdf"; pageCount: number; drawn: number }
-    | { status: "ready"; kind: "docx"; html: string }
+    | { status: "ready"; kind: "docx"; html: string; trackChangeCount: number; commentCount: number }
     | { status: "ready"; kind: "spreadsheet"; sheet: SheetPreview }
     | { status: "ready"; kind: "email"; email: EmailPreview }
     | { status: "ready"; kind: "text"; text: string }
     | { status: "error"; message: string };
   let original = $state<OriginalState>({ status: "idle" });
   let pdfHost = $state<HTMLDivElement | null>(null);
+  let docPane = $state<HTMLDivElement | null>(null);
+  let labelPane = $state<HTMLElement | null>(null);
   let downloading = $state(false);
+  let savingIndustry = $state(false);
+  const keptDraftOnly = new SvelteSet<string>();
 
   // Each open of the panel, or of another file, is a new generation so
   // in-flight fetches from an earlier file or earlier open are ignored.
@@ -226,6 +237,8 @@
       loading = false;
       textError = null;
       original = { status: "idle" };
+      if (docPane) docPane.scrollTop = 0;
+      if (labelPane) labelPane.scrollTop = 0;
       if (!target) {
         viewMode = "ai";
         moreDetailsOpen = false;
@@ -312,8 +325,19 @@
           const result = await renderPdfPages(buffer, host, () => !signal.aborted);
           if (!signal.aborted) original = { status: "ready", kind: "pdf", ...result };
         } else if (kind === "docx") {
-          const html = await renderDocxPreview(buffer);
-          if (!signal.aborted) original = { status: "ready", kind: "docx", html };
+          const [html, revisions] = await Promise.all([
+            renderDocxPreview(buffer),
+            inspectDocxRevisions(buffer),
+          ]);
+          if (!signal.aborted) {
+            original = {
+              status: "ready",
+              kind: "docx",
+              html,
+              trackChangeCount: revisions.trackChangeCount,
+              commentCount: revisions.commentCount,
+            };
+          }
         } else if (kind === "spreadsheet") {
           const sheet = await renderSpreadsheetPreview(buffer);
           if (!signal.aborted) original = { status: "ready", kind: "spreadsheet", sheet };
@@ -357,9 +381,36 @@
         !(companyMissingInline && line === "Needs a company") &&
         !(yearMissingInline && line === "Needs a fiscal year") &&
         !(writerMissingInline && line === "Needs a writer") &&
-        !(codeMissingInline && line === "Needs a science code")
+        !(codeMissingInline && line === "Needs a science code") &&
+        !(file?.checkReasons.includes("draft_in_final") && line.startsWith("Draft or review version in Final PDs"))
     )
   );
+  const needsIndustryInline = $derived(
+    Boolean(file && isReview && !approved && file.approveBlock?.reason === "no_industry" && file.companyKey !== NO_COMPANY_KEY)
+  );
+  const showDraftInFinalCallout = $derived(
+    Boolean(file && isReview && !approved && file.checkReasons.includes("draft_in_final"))
+  );
+  const showOrphanDraftCallout = $derived(
+    Boolean(
+      file &&
+        isReview &&
+        !approved &&
+        file.versionChain?.isOrphanDraft &&
+        !keptDraftOnly.has(file._id)
+    )
+  );
+  const revisionBannerText = $derived.by(() => {
+    const docxTrack = original.status === "ready" && original.kind === "docx" ? original.trackChangeCount : 0;
+    const docxComments = original.status === "ready" && original.kind === "docx" ? original.commentCount : 0;
+    const trackCount = Math.max(file?.trackChangeCount ?? 0, docxTrack);
+    const commentCount = Math.max(file?.commentCount ?? 0, docxComments);
+    if (trackCount <= 0 && commentCount <= 0) return null;
+    const parts: string[] = [];
+    if (trackCount > 0) parts.push(`${trackCount} tracked ${trackCount === 1 ? "change" : "changes"}`);
+    if (commentCount > 0) parts.push(`${commentCount} ${commentCount === 1 ? "comment" : "comments"}`);
+    return `This Word file contains ${parts.join(" and ")}. Download to view them in Word.`;
+  });
   const approveBlockReason = $derived.by(() => {
     if (!file || !isReview) return null;
     if (file.approveBlock) {
@@ -501,6 +552,19 @@
     void oneFile(() => setCraReviewed({ ids: [file._id], reviewed: next }), "The change could not be saved.").then((done) => {
       if (done) toast(next ? "Marked as reviewed by CRA" : `Cleared "${CRA_REVIEWED}"`, IMPORT_TOAST);
     });
+  }
+
+  async function pickCompanyIndustry(slug: string) {
+    if (!file || file.companyKey === NO_COMPANY_KEY || savingIndustry) return;
+    savingIndustry = true;
+    try {
+      await setNewCompanyIndustry({ companyKey: file.companyKey, industry: slug });
+      toast("Industry saved", IMPORT_TOAST);
+    } catch (error) {
+      toast.error(userErrorMessage(error, "The industry could not be saved."), IMPORT_TOAST);
+    } finally {
+      savingIndustry = false;
+    }
   }
 
   async function handleDownload(event: MouseEvent) {
@@ -722,7 +786,15 @@
               {/if}
             </div>
 
-            <div class="min-h-0 flex-1 overflow-y-auto px-6 pb-8">
+            <div bind:this={docPane} class="min-h-0 flex-1 overflow-y-auto px-6 pb-8">
+              {#if revisionBannerText && (viewMode === "original" || fileKind === "docx")}
+                <div
+                  data-import-file-panel-revisions
+                  class={`mx-auto mb-3 w-full max-w-[39rem] rounded-lg border border-import-pick-line/60 bg-warning-surface/80 px-3.5 py-2 text-xs leading-[1.45] ${AMBER}`}
+                >
+                  {revisionBannerText}
+                </div>
+              {/if}
               {#if viewMode === "ai"}
                 <article class="mx-auto w-full max-w-[39rem] rounded-xl border border-line-soft bg-surface px-10 py-9 shadow-pd-thumb">
                   {#if textError}
@@ -974,6 +1046,7 @@
 
           <!-- Right Labels pane (Paper Files 7 & Files 8, node 5Z7U-0) -->
           <aside
+            bind:this={labelPane}
             class="flex w-full shrink-0 flex-col border-t border-line-soft bg-surface px-6 py-5 md:w-[22.5rem] md:overflow-y-auto md:border-t-0 md:border-l"
             aria-label="File labels and details"
           >
@@ -982,10 +1055,120 @@
               {#if hasAiFilledField}
                 <span class="inline-flex items-center gap-1.5 text-[0.8125rem] leading-[1.35] text-ink-muted">
                   <AuroraMark size={13} />
-                  <span>Filled in by AI</span>
+                  <span>Read from file</span>
                 </span>
               {/if}
             </div>
+
+            {#if showDraftInFinalCallout}
+              <div
+                data-import-file-panel-draft-in-final
+                class="mb-4 flex flex-col gap-2 rounded-lg border border-import-pick-line/60 bg-warning-surface/80 px-3 py-2.5"
+              >
+                <p class={`text-xs leading-[1.45] font-medium ${AMBER}`}>
+                  Draft or review version ({file.versionCode}{file.versionNumber ?? ""}) is in Final PDs
+                </p>
+                <p class="text-xs leading-[1.45] text-ink-secondary">
+                  Only finalized PDs should go to the Brain. Move this back or confirm it as the Final PD.
+                </p>
+                <div class="flex flex-wrap gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    data-import-panel-demote-draft
+                    onclick={() => void move({ category: file.versionCode === "W" ? "draft" : "review_copy" })}
+                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors duration-150 ease-out hover:bg-gray-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
+                  >{file.versionCode === "W" ? "Move to Drafts" : "Move to Review copies"}</button>
+                  <button
+                    type="button"
+                    data-import-panel-confirm-promoted-final
+                    onclick={() => void change({ promotedFromDraft: true })}
+                    class="inline-flex h-7 items-center rounded-md bg-action-primary px-2.5 text-xs leading-[calc(4/3)] font-medium text-action-primary-foreground transition-colors duration-150 ease-out hover:bg-action-primary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
+                  >Keep as Final PD</button>
+                </div>
+              </div>
+            {/if}
+
+            {#if showOrphanDraftCallout}
+              <div
+                data-import-file-panel-orphan-draft
+                class="mb-4 flex flex-col gap-2 rounded-lg border border-line bg-gray-50 px-3 py-2.5"
+              >
+                <p class="text-xs leading-[1.45] font-medium text-ink">No final copy (T0 or S0) found for this PD</p>
+                <p class="text-xs leading-[1.45] text-ink-muted">
+                  Review copies and drafts stay out of the Brain unless promoted.
+                </p>
+                <div class="flex flex-wrap gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    data-import-panel-promote-orphan
+                    onclick={() => void change({ category: "final_pd", promotedFromDraft: true })}
+                    class="inline-flex h-7 items-center rounded-md bg-action-primary px-2.5 text-xs leading-[calc(4/3)] font-medium text-action-primary-foreground transition-colors duration-150 ease-out hover:bg-action-primary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
+                  >Use as Final PD</button>
+                  <button
+                    type="button"
+                    data-import-panel-keep-draft
+                    onclick={() => {
+                      keptDraftOnly.add(file._id);
+                      toast("Kept as draft only - excluded from the Brain", IMPORT_TOAST);
+                    }}
+                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors duration-150 ease-out hover:bg-gray-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
+                  >Keep as draft</button>
+                  <button
+                    type="button"
+                    data-import-panel-delete-orphan
+                    disabled={acting || !can.remove}
+                    onclick={() => void handleDelete()}
+                    class="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-danger-ink-muted transition-colors duration-150 ease-out hover:bg-danger-surface disabled:opacity-45 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
+                  >Delete</button>
+                </div>
+              </div>
+            {:else if file.versionChain?.sameTextAsFinal && file.versionChain.finalName}
+              <p
+                data-import-file-panel-same-as-final
+                class={`mb-4 rounded-lg border border-line-soft bg-gray-50 px-3 py-2 ${SHEET_SMALL} text-ink-muted`}
+              >
+                Exact same text as final copy {file.versionChain.finalName}.
+              </p>
+            {/if}
+
+            {#if needsIndustryInline}
+              <div
+                data-import-file-panel-industry-pick
+                class={`mb-4 flex flex-col gap-2 ${AMBER_STRIP}`}
+              >
+                <p class={`text-xs leading-[1.45] font-medium ${AMBER}`}>Company needs an industry before approving this final PD</p>
+                {#if file.company != null}
+                  <p class="text-xs leading-[1.45] text-ink-secondary">
+                    This company is already in Banhall. Set its industry on its company page, then approve here.
+                  </p>
+                  <a
+                    href={companiesPath(resolve("/"), file.companyKey)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-import-panel-company-page-link
+                    class="inline-flex h-7 w-fit items-center rounded-md border border-line bg-surface px-2.5 text-xs leading-[calc(4/3)] font-medium text-ink transition-colors duration-150 ease-out hover:bg-primary-wash focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fir motion-reduce:transition-none"
+                  >Open company page</a>
+                {:else}
+                  <ImportPickerPopover label="Industry" align="end">
+                    {#snippet trigger({ props })}
+                      <button {...props} type="button" disabled={savingIndustry} data-import-panel-industry-edit class={PICK_CONTROL}>
+                        <span class="truncate">{savingIndustry ? "Saving..." : "Pick an industry"}</span>
+                        <CaretDownIcon size={PICK_CARET_SIZE} aria-hidden="true" class="shrink-0" />
+                      </button>
+                    {/snippet}
+                    {#snippet content({ close })}
+                      <ImportIndustryList
+                        current={null}
+                        onPick={(slug) => {
+                          close();
+                          void pickCompanyIndustry(slug);
+                        }}
+                      />
+                    {/snippet}
+                  </ImportPickerPopover>
+                {/if}
+              </div>
+            {/if}
 
             {#if extraChecks.length > 0}
               <ul
@@ -1206,7 +1389,7 @@
                           {:else if cells.scienceCode?.kind === "code"}
                             <button {...props} type="button" data-import-panel-code-edit class={PANEL_PICKER}>
                               {#if cells.scienceCode.fromDocument}
-                                <AuroraMark size={13} label="Filled in by AI" />
+                                <AuroraMark size={13} label="Read from file" />
                               {/if}
                               <span class="truncate">{[cells.scienceCode.code, cells.scienceCode.title].filter(Boolean).join(" ")}</span>
                               <CaretDownIcon size={PICK_CARET_SIZE} aria-hidden="true" class="shrink-0 text-ink-muted" />
@@ -1270,7 +1453,7 @@
             </dl>
 
             {#if approved}
-              <ImportApprovedDetails {file} onSentBack={onClose} />
+              <ImportApprovedDetails {file} onSentBack={() => (onSentBack ? onSentBack(file._id) : onClose())} />
             {/if}
 
             <!-- Provenance section (File, Added, Folder, Size) -->
@@ -1539,6 +1722,7 @@
     color: var(--color-ink-secondary);
     font-size: 0.8125rem;
     line-height: 1.6;
+    overflow-x: auto;
   }
 
   .docx-preview :global(h1),

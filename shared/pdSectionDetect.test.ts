@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   detectPdSections,
   detectedSectionText,
+  extractSectionBForBrain,
   pageForOffset,
   pageRangeLabel,
   sectionsFoundLabel,
@@ -171,5 +172,76 @@ describe("detectPdSections on Word Markdown (2026-10-26)", () => {
   it("finds a section after an empty one in Markdown", () => {
     const text = ["## Line 242 Technological uncertainty", "## Line 244 Work performed", "Work.", "## Line 246 Technological advancement", "Advance."].join("\n\n");
     expect(detectPdSections(text).map((s) => s.section)).toEqual(["s242", "s244", "s246"]);
+  });
+});
+
+describe("extractSectionBForBrain", () => {
+  it("strips (Maximum N words), T661 rulers, inline Part 2 Section C, CRA lines 250-399, Key individuals, and Part 3", () => {
+    const t661 = [
+      "Name of Claimant: Acme Corp.",
+      "Section B - Project descriptions",
+      "242 What scientific or technological uncertainties did you attempt to overcome? (Maximum 350 words)",
+      "123456789012345678901234567890123456789012345678901234567890",
+      "010203040506070809101112131415161718192021222324252627282930",
+      "The system faced thermal drift above 250 ms pulse widths and 300 MHz clocks.",
+      "244 What work did you perform in the tax year to overcome the scientific or technological uncertainties described in line 242? (Maximum 700 words)",
+      "Engineers ran 42 iterative benches on custom fixtures.",
+      "246 What scientific or technological advancements did you achieve or attempt to achieve as a result of the work described in line 244? (Maximum 350 words)",
+      "Achieved stable operation across the full operating envelope.",
+      "Part 2 Section C - Project information",
+      "254 Name Jane Contractor",
+      "268 Acme Machining Ltd.",
+    ].join("\n");
+
+    const extracted = extractSectionBForBrain(t661, {
+      projectTitle: "Thermal Drift Compensation",
+      scienceCode: "2.02.09",
+    });
+    expect(extracted).not.toBeNull();
+    expect(extracted).toContain("Project title: Thermal Drift Compensation");
+    expect(extracted).toContain("Field of science or technology code: 2.02.09");
+    expect(extracted).toContain("250 ms pulse widths and 300 MHz clocks");
+    expect(extracted).toContain("Achieved stable operation across the full operating envelope.");
+    expect(extracted).not.toContain("Maximum 350 words");
+    expect(extracted).not.toContain("12345678901234567890");
+    expect(extracted).not.toContain("01020304050607080910");
+    expect(extracted).not.toContain("Section C");
+    expect(extracted).not.toContain("Jane Contractor");
+    expect(extracted).not.toContain("Acme Machining");
+  });
+
+  it("stops Section B at bare CRA lines 250-399, Key individuals, and Part 3 without a Section C heading", () => {
+    const noHeading = [
+      "Line 242 Technological uncertainty",
+      "Uncertainty body.",
+      "Line 244 Work performed",
+      "Work body.",
+      "Line 246 Technological advancement",
+      "Advancement body.",
+      "250 Who prepared the responses for Section B?",
+      "Part 3 - Calculation of SR&ED expenditures",
+      "300 Salary 120000",
+    ].join("\n");
+    const out1 = extractSectionBForBrain(noHeading);
+    expect(out1).toContain("Advancement body.");
+    expect(out1).not.toContain("Who prepared");
+    expect(out1).not.toContain("Part 3");
+    expect(out1).not.toContain("120000");
+
+    const keyIndiv = [
+      "Line 242 Technological uncertainty",
+      "Uncertainty body.",
+      "Line 244 Work performed",
+      "Work body.",
+      "Line 246 Technological advancement",
+      "Advancement body.",
+      "Key individuals",
+      "253 Employee",
+      "254 Name Taylor Reid",
+    ].join("\n");
+    const out2 = extractSectionBForBrain(keyIndiv);
+    expect(out2).toContain("Advancement body.");
+    expect(out2).not.toContain("Key individuals");
+    expect(out2).not.toContain("Taylor Reid");
   });
 });

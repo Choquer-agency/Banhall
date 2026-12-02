@@ -183,7 +183,9 @@
   let deleting = $state(false);
   const deletableCount = $derived(Math.max(0, band.total - band.beingRead));
   // Hide unfiltered group delete while "To check" or "New" hides sibling rows in this company.
-  const canDeleteBand = $derived(tab === "review" && !onlyToCheck && !onlyNew && deletableCount > 0);
+  // When every file in this band is New (e.g. immediately after uploading), all rows are visible.
+  const allVisibleInBand = $derived(!onlyToCheck && (!onlyNew || (band.newFiles ?? 0) === band.total));
+  const canDeleteBand = $derived(tab === "review" && allVisibleInBand && deletableCount > 0);
 
   async function deleteBand() {
     if (deleting) return;
@@ -211,6 +213,26 @@
       ? newCompanyNote(name, shownIndustry ? industryLabel(shownIndustry) : null, (band.categories.final_pd?.total ?? 0) > 0)
       : null
   );
+  const approveBreakdown = $derived.by(() => {
+    const LABELS: Array<[ImportCategory, string, string]> = [
+      ["final_pd", "Final PD (Brain check)", "Final PDs (Brain check)"],
+      ["review_copy", "Review copy", "Review copies"],
+      ["draft", "Draft", "Drafts"],
+      ["transcript", "Transcript", "Transcripts"],
+      ["supporting", "Supporting file", "Supporting files"],
+      ["company_file", "Company file", "Company files"],
+    ];
+    const parts: string[] = [];
+    for (const [cat, one, many] of LABELS) {
+      const counts = band.categories[cat];
+      if (!counts) continue;
+      const readyInCat = Math.max(0, counts.total - counts.needsCheck);
+      if (readyInCat > 0) {
+        parts.push(`${readyInCat.toLocaleString("en-US")} ${readyInCat === 1 ? one : many}`);
+      }
+    }
+    return parts.join(", ");
+  });
 
   async function approveReady() {
     if (approving) return;
@@ -429,6 +451,9 @@
                   class={`${POPOVER_CARD} w-[20rem] max-w-[calc(100vw-1.5rem)] p-3`}
                 >
                   <p class="text-[0.8125rem] leading-[calc(18/13)] font-medium text-ink">{approveCompanyTitle(band.ready, name)}</p>
+                  {#if approveBreakdown}
+                    <p data-import-approve-breakdown class={`mt-1 ${SHEET_SMALL} text-ink-secondary`}>{approveBreakdown}</p>
+                  {/if}
                   <ul class={`mt-1.5 flex flex-col gap-1 ${SHEET_SMALL} text-ink-muted`}>
                     {#each APPROVE_NOTES as line (line)}<li>{line}</li>{/each}
                     {#if newNote}<li data-import-approve-new-company class={!shownIndustry && (band.categories.final_pd?.total ?? 0) > 0 ? AMBER : ""}>{newNote}</li>{/if}

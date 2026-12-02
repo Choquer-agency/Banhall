@@ -77,7 +77,8 @@ describe("AddPastWriterDialog writer weight visibility", () => {
     await userEvent.click(roleInput);
     await expect.poll(() => document.querySelectorAll('[role="option"]').length).toBeGreaterThan(1);
     const optionsText = [...document.querySelectorAll('[role="option"]')].map((el) => text(el)).join(" | ");
-    expect(optionsText).toContain("default weight");
+    expect(optionsText).toContain("Technical Manager");
+    expect(optionsText).not.toContain("default weight");
     await userEvent.keyboard("{Escape}");
 
     await userEvent.fill(one("[data-past-writer-name-input]")!, "Nadia Patel");

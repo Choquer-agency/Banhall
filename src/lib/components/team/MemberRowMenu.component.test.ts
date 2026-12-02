@@ -83,13 +83,14 @@ describe("MemberRowMenu", () => {
     expect(document.querySelector('[data-staff-role-choice="financial"]')?.textContent ?? "").not.toContain("No weight");
   });
 
-  it("shows PD role default weights when the viewer can set weights", async () => {
+  it("never shows role default weights because staff roles carry no default weight", async () => {
     const onChangeStaffRole = vi.fn();
     await render(MemberRowMenu, props({ onChangeStaffRole, onSetWeight: vi.fn() }));
     await open();
     await page.getByRole("menuitem", { name: "PD role" }).hover();
     await expect.poll(() => document.querySelectorAll("[data-staff-role-choice]").length).toBe(4);
-    expect(document.querySelector('[data-staff-role-choice="technical_manager"]')?.textContent ?? "").toContain("0.8");
-    expect(document.querySelector('[data-staff-role-choice="financial"]')?.textContent ?? "").toContain("No weight");
+    expect(document.querySelector('[data-staff-role-choice="technical_manager"]')?.textContent ?? "").toContain("Technical Manager");
+    expect(document.querySelector('[data-staff-role-choice="technical_manager"]')?.textContent ?? "").not.toContain("0.8");
+    expect(document.querySelector('[data-staff-role-choice="financial"]')?.textContent ?? "").not.toContain("No weight");
   });
 });

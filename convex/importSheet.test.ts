@@ -303,9 +303,10 @@ describe("a move with unchanged bytes", () => {
   it("changes docKind with the category, and repairs pairing in the same group", async () => {
     const t = convexTest(schema, modules);
     const { pd, transcript } = await pairedPd(t);
+    const draftName = "04 CedarlineSystems 2025-03-31 W1.DW.PN ColdChainSensorDrift.docx";
     await t.mutation(
       internal.ingestion.upsertDiscoveredItem,
-      discoveredArgs(`${CEDARLINE_FY}/Drafts/${PD_NAME}`, { driveItemId: "pd" })
+      discoveredArgs(`${CEDARLINE_FY}/Drafts/${draftName}`, { driveItemId: "pd" })
     );
     const moved = await getItem(t, pd);
     expect(moved).toMatchObject({
@@ -326,9 +327,10 @@ describe("a move with unchanged bytes", () => {
     const { pd } = await pairedPd(t);
     // A person filed it under another company.
     await t.run((ctx) => ctx.db.patch(pd, { clientName: "Northgate Labs", editedLabels: ["company"] }));
+    const draftName = "04 CedarlineSystems 2025-03-31 W1.DW.PN ColdChainSensorDrift.docx";
     await t.mutation(
       internal.ingestion.upsertDiscoveredItem,
-      discoveredArgs(`Halden Foods/2024 - Dec 31/Drafts/${PD_NAME}`, { driveItemId: "pd" })
+      discoveredArgs(`Halden Foods/2024 - Dec 31/Drafts/${draftName}`, { driveItemId: "pd" })
     );
     const moved = await getItem(t, pd);
     expect(moved).toMatchObject({
@@ -513,6 +515,9 @@ function checkReasonsByHand(row: Doc<"ingestionItems">): string[] {
     reasons.push("no_fiscal_year");
   }
   if (row.category === "final_pd") {
+    if ((row.versionCode === "W" || row.versionCode === "R") && row.promotedFromDraft !== true) {
+      reasons.push("draft_in_final");
+    }
     // No science code.
     if (!row.scienceCode) reasons.push("no_science_code");
     // No writer's name: initials (two or three letters) a person has not
@@ -1498,8 +1503,8 @@ const PAGE = { numItems: 50, cursor: null };
 async function seedSheet(t: T) {
   const ids = {
     pd4: await stage(t, `${CEDARLINE_FY}/To be submitted/${PD_NAME}`),
-    pd12: await stage(t, `${CEDARLINE_FY}/To be submitted/12 CedarlineSystems 2025-03-31 R1.DW Valves.docx`),
-    pd4r: await stage(t, `${CEDARLINE_FY}/Submitted/04 CedarlineSystems 2025-03-31 R3.DW ColdChain.docx`),
+    pd12: await stage(t, `${CEDARLINE_FY}/To be submitted/12 CedarlineSystems 2025-03-31 T1.DW Valves.docx`),
+    pd4r: await stage(t, `${CEDARLINE_FY}/Submitted/04 CedarlineSystems 2025-03-31 T0.DW ColdChain.docx`),
     // A final PD with nothing in its name: no writer, so it needs a check.
     pdBare: await stage(t, `${CEDARLINE_FY}/To be submitted/pd.docx`),
     halden: await stage(t, "Halden Foods/2025 - Jun 30/Drafts/plan.docx"),
@@ -2304,13 +2309,20 @@ describe("setSheetLabels", () => {
     await admin.mutation(api.ingestion.setSheetLabels, { ids: [set], patch: { category: "final_pd", scienceCode: "1.02.01" } });
 
     await admin.mutation(api.ingestion.setSheetLabels, { ids: [copy, reading, set], patch: { category: "final_pd" } });
+    // Moving an R2 review copy into final_pd without promotedFromDraft flags draft_in_final
+    // while still reading its science code from preview; confirming promotedFromDraft clears it.
     expect(await getItem(t, copy)).toMatchObject({
       category: "final_pd",
       docKind: "pd",
       scienceCode: "2.02.09",
       scienceCodeSource: "document",
-      // Its initials already gave it a writer (2026-11-16): nothing is left to check.
       writerName: "DW",
+      checkReasons: ["draft_in_final"],
+    });
+    await admin.mutation(api.ingestion.setSheetLabels, { ids: [copy], patch: { promotedFromDraft: true } });
+    expect(await getItem(t, copy)).toMatchObject({
+      category: "final_pd",
+      promotedFromDraft: true,
       checkReasons: [],
     });
     expect((await getItem(t, reading)).scienceCode).toBeUndefined();
@@ -2808,10 +2820,10 @@ describe("pairing by company key and fiscal year", () => {
 describe("Greptile review of the labels layer (2026-11-17)", () => {
   it("reads the file name of a scheme-named PD once a person makes it a final PD", async () => {
     const { t, admin } = await setup();
-    const id = await stage(t, `${CEDARLINE_FY}/Background/${PD_NAME}`, { driveItemId: "kept-aside" });
+    const id = await stage(t, `${CEDARLINE_FY}/WIP/Technical/Audio/${PD_NAME}`, { driveItemId: "kept-aside" });
     await markRead(t, id);
     const before = await getItem(t, id);
-    expect(before).toMatchObject({ category: "supporting" });
+    expect(before).toMatchObject({ category: "transcript" });
     expect(before.pdNumber).toBeUndefined();
     expect(before.writerInitials).toBeUndefined();
 
@@ -2831,14 +2843,15 @@ describe("Greptile review of the labels layer (2026-11-17)", () => {
     // A later sync of the same file keeps the person's category and the labels it gives.
     await t.mutation(
       internal.ingestion.upsertDiscoveredItem,
-      discoveredArgs(`${CEDARLINE_FY}/Background/${PD_NAME}`, { driveItemId: "kept-aside" })
+      discoveredArgs(`${CEDARLINE_FY}/WIP/Technical/Audio/${PD_NAME}`, { driveItemId: "kept-aside" })
     );
     expect(await getItem(t, id)).toMatchObject({ category: "final_pd", pdNumber: "4", writerInitials: "DW" });
   });
 
   it("reads the science code from the preview when a move makes a read draft a final PD", async () => {
     const t = convexTest(schema, modules);
-    const id = await stage(t, `${CEDARLINE_FY}/Drafts/${PD_NAME}`, { driveItemId: "moving" });
+    const draftName = "04 CedarlineSystems 2025-03-31 W1.DW.PN ColdChainSensorDrift.docx";
+    const id = await stage(t, `${CEDARLINE_FY}/Drafts/${draftName}`, { driveItemId: "moving" });
     await markRead(t, id, "Field of science or technology: 2.02.09");
     expect((await getItem(t, id)).scienceCode).toBeUndefined();
 
@@ -2880,7 +2893,10 @@ describe("the science code read from a final PD's text", () => {
 
   it("stores nothing for other categories or a code that is not real", async () => {
     const t = convexTest(schema, modules);
-    const draft = await stage(t, `${CEDARLINE_FY}/Drafts/${PD_NAME}`);
+    const draft = await stage(
+      t,
+      `${CEDARLINE_FY}/Drafts/04 CedarlineSystems 2025-03-31 W1.DW.PN ColdChainSensorDrift.docx`
+    );
     await processWith(t, draft, "2.02.09");
     expect((await getItem(t, draft)).scienceCode).toBeUndefined();
     const pd = await stage(t, `${CEDARLINE_FY}/To be submitted/${PD_NAME}`);
@@ -3585,7 +3601,7 @@ describe("files checked again when the facts change", () => {
     const so = (await writerOf(t, open))!;
     const sam = await addMember(t, "Sam", "Okafor", { initials: "SK" });
     const past = await admin.query(api.users.listPastWriters, {});
-    expect(past).toEqual([{ _id: so._id, name: null, initials: "SO", label: "SO", nameFromDocument: false, fileCount: 2, reviewCount: 0, canDelete: false, invitePending: false, staffRole: null, isActive: false, sameInitialsAs: null }]);
+    expect(past).toEqual([{ _id: so._id, name: null, initials: "SO", label: "SO", nameFromDocument: false, fileCount: 2, pdCount: 2, reviewCount: 0, canDelete: false, invitePending: false, staffRole: null, isActive: false, sameInitialsAs: null }]);
 
     await expect(admin.mutation(api.users.linkPastWriter, { writerId: so._id, userId: sam })).resolves.toEqual({ label: "Sam Okafor" });
     for (const id of [open, approved]) expect(await shownWriter(admin, id)).toEqual({ name: "Sam Okafor", hasLogin: true });
@@ -4005,8 +4021,16 @@ describe("moving to writers (2026-11-16)", () => {
  * the whole text (writerNamesFromText), the preview is only the start.
  * `folder` is the stage folder under the fiscal year.
  */
-async function readPd(t: T, initials: string, n: number, text: string, folder = "To be submitted", fy = CEDARLINE_FY) {
-  const name = `${String(n).padStart(2, "0")} CedarlineSystems 2025-03-31 T1.${initials} Project${n}.docx`;
+async function readPd(
+  t: T,
+  initials: string,
+  n: number,
+  text: string,
+  folder = "To be submitted",
+  fy = CEDARLINE_FY,
+  versionToken = folder === "Drafts" ? "W1" : folder === "In Review" ? "R1" : "T1"
+) {
+  const name = `${String(n).padStart(2, "0")} CedarlineSystems 2025-03-31 ${versionToken}.${initials} Project${n}.docx`;
   const id = await stage(t, `${fy}/${folder}/${name}`, { driveItemId: `${initials}-${n}-${folder}` });
   const storageId = await t.run((ctx) => ctx.storage.store(new Blob(["bytes"])));
   const textStorageId = await t.run((ctx) => ctx.storage.store(new Blob([text], { type: "text/plain" })));
@@ -4321,7 +4345,7 @@ describe("past writers named from their PDs (2026-11-16)", () => {
     // A file in a supporting folder, read before its names were kept, then
     // moved on the drive into To be submitted: a final PD with initials now.
     const name = "01 CedarlineSystems 2025-03-31 T1.DW Project1.docx";
-    const moved = await readBefore(t, "DW", 1, DANA_PD, `${CEDARLINE_FY}/Financials/${name}`);
+    const moved = await readBefore(t, "DW", 1, DANA_PD, `${CEDARLINE_FY}/Financials/Project1.docx`);
     expect((await getItem(t, moved)).category).toBe("supporting");
     await t.mutation(internal.ingestion.upsertDiscoveredItem, {
       ...discoveredArgs(`${CEDARLINE_FY}/To be submitted/${name}`, { driveItemId: "before-DW-1" }),
@@ -6109,6 +6133,115 @@ describe("removeGroupItems and sheetFile originalUrl", () => {
     expect(allSkipped).toEqual(new Set(readingIds));
     for (const id of [ready1, ready2]) expect((await getItem(t, id)).status).toBe("deleted");
     await expectCountsMatchRecount(t, "after paged removeGroupItems past 105 being-read files");
+  });
+
+  it("audits promote_draft, clears promotedFromDraft when version becomes T/S or category leaves final_pd, and returns sheetFile.company", async () => {
+    const { t, admin } = await setup();
+    const draftPath = `${CEDARLINE_FY}/In Review/01 CedarlineSystems 2025-03-31 R2.DW.PN ValveStudy.docx`;
+    const draftId = await stage(t, draftPath);
+    await markRead(t, draftId);
+
+    // Promote orphan R2 draft to final_pd -> writes promote_draft audit event.
+    await admin.mutation(api.ingestion.setSheetLabels, {
+      ids: [draftId],
+      patch: { category: "final_pd", promotedFromDraft: true },
+    });
+    expect((await getItem(t, draftId)).promotedFromDraft).toBe(true);
+    const events = await admin.query(api.ingestion.importFileEvents, { id: draftId });
+    expect(events.map((e) => e.action)).toContain("promote_draft");
+
+    // Editing version from R to T automatically clears promotedFromDraft so it behaves as a true final.
+    await admin.mutation(api.ingestion.setSheetLabels, {
+      ids: [draftId],
+      patch: { version: { code: "T", number: 0 } },
+    });
+    expect((await getItem(t, draftId)).promotedFromDraft).toBeUndefined();
+
+    // Trying to set promotedFromDraft on a T0 final is ignored.
+    await admin.mutation(api.ingestion.setSheetLabels, {
+      ids: [draftId],
+      patch: { category: "final_pd", promotedFromDraft: true },
+    });
+    expect((await getItem(t, draftId)).promotedFromDraft).toBeUndefined();
+
+    // sheetFile.company is null for a new company and populated once the canonical client exists.
+    expect((await admin.query(api.ingestion.sheetFile, { id: draftId }))?.company).toBeNull();
+    await seedCompanies(t);
+    const knownView = await admin.query(api.ingestion.sheetFile, { id: draftId });
+    expect(knownView?.company).toMatchObject({ via: "name", name: "Cedarline Systems" });
+  });
+
+  it("preserves un-backfilled legacy writer finalPdCount, seeds it via backfillWriterFinalPdCounts, upgrades bare writers in createPastWriter, and retiers unassigned role writers", async () => {
+    const { t, admin } = await setup();
+    // Legacy writer row created before finalPdCount existed (fileCount: 5, finalPdCount: undefined).
+    const legacyWriterId = await t.run((ctx) =>
+      ctx.db.insert("pdWriters", {
+        initials: "LW",
+        name: "Legacy Writer",
+        createdVia: "person",
+        isActive: true,
+        createdAt: 1,
+        fileCount: 5,
+      })
+    );
+    const pdId = await stage(t, `${CEDARLINE_FY}/Submitted/01 CedarlineSystems 2025-03-31 T0.LW.PN LegacyTest.docx`);
+    await markRead(t, pdId);
+    // Incremental move must NOT clobber undefined finalPdCount on a legacy row with existing files to 1.
+    const afterStage = await t.run((ctx) => ctx.db.get(legacyWriterId));
+    expect(afterStage?.fileCount).toBe(6);
+    expect(afterStage?.finalPdCount).toBeUndefined();
+
+    // Backfill seeds the exact live final_pd count (1).
+    let cursor: string | null = null;
+    for (let guard = 0; guard < 20; guard += 1) {
+      const res: { updated: number; done: boolean } = await t.mutation(
+        internal.ingestion.backfillWriterFinalPdCounts,
+        { writerCursor: cursor }
+      );
+      if (res.done) break;
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      break;
+    }
+    expect((await t.run((ctx) => ctx.db.get(legacyWriterId)))?.finalPdCount).toBe(1);
+
+    // createPastWriter upgrades a bare unnamed import writer in place without losing counts.
+    const barePdId = await stage(t, `${CEDARLINE_FY}/Submitted/02 CedarlineSystems 2025-03-31 T0.ZQ.PN BareWriter.docx`);
+    await markRead(t, barePdId);
+    const bareWriterId = (await getItem(t, barePdId)).writerId!;
+    const upgraded = await admin.mutation(api.users.createPastWriter, {
+      name: "Zoe Quinn",
+      initials: "ZQ",
+      staffRole: "technical_writer",
+    });
+    expect(upgraded.writerId).toBe(bareWriterId);
+    const upgradedDoc = await t.run((ctx) => ctx.db.get(bareWriterId));
+    expect(upgradedDoc).toMatchObject({ name: "Zoe Quinn", initials: "ZQ", fileCount: 1, finalPdCount: 1 });
+
+    // retierUnassignedRoleWriters schedules re-tier for writers with staffRole and no custom tier.
+    const retierRes = await t.mutation(internal.ingestion.retierUnassignedRoleWriters, { cursor: null });
+    expect(retierRes.scheduled).toBeGreaterThanOrEqual(1);
+    expect(retierRes.done).toBe(true);
+
+    // Concurrent approval between review and approved backfill steps restarts cleanly without double-counting.
+    const staleTotal = await t.run((ctx) =>
+      ctx.db.query("importFinalPdCounts").withIndex("by_kind_and_key", (q) => q.eq("kind", "total")).first()
+    );
+    // Simulate a review-step tally (1) handed off to approved-step after an approval bumped total.revision.
+    await t.run((ctx) => ctx.db.patch(legacyWriterId, { finalPdCount: undefined }));
+    const restartRes = await t.mutation(internal.ingestion.backfillWriterFinalPdCounts, {
+      writerCursor: null,
+      currentWriterId: legacyWriterId,
+      tab: "approved",
+      itemCursor: null,
+      runningCount: 2,
+      startedFrom: { id: staleTotal!._id, revision: (staleTotal!.revision ?? 0) - 1 },
+      restarts: 0,
+    });
+    expect(restartRes).toEqual({ updated: 0, done: false });
+    // It must NOT write the stale double-counted 2; finishing scheduled restart writes the exact count 1.
+    expect((await t.run((ctx) => ctx.db.get(legacyWriterId)))?.finalPdCount).toBeUndefined();
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect((await t.run((ctx) => ctx.db.get(legacyWriterId)))?.finalPdCount).toBe(1);
   });
 });
 

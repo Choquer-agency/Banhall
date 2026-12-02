@@ -385,6 +385,10 @@ check "root-prefix a rel with a file name where a folder belongs never prints th
 # --- root prefix: the pre-upload check for a root with no anchor -------------
 case_upload_refusal_ok() {
   (expect "corpus folder" "" "$(printf '%s\n' "Client/FY2025/x.docx" "Client/FY2025/PDs/y.pdf" | upload_refusal 'D:\SRED Files')"
+   expect "1-segment flat folder space-separated PD" "" "$(printf '%s\n' "01 3GAMarine 2025-12-31 T0.LR.ES.IM FerryRetrofit.docx" | upload_refusal 'D:\Sample PDs')"
+   expect "1-segment flat folder dash-separated PD" "" "$(printf '%s\n' "01 NorthwindCorp - 2025-08-31 - R0. DW. ProtoplastRegeneration.docx" | upload_refusal 'D:\Sample PDs')"
+   expect "2-segment flat folder space-separated PD" "" "$(printf '%s\n' "Sample PDs/01 3GAMarine 2025-12-31 T0.LR.ES.IM FerryRetrofit.docx" | upload_refusal 'D:\Sample PDs')"
+   expect "2-segment flat folder dash-separated PD" "" "$(printf '%s\n' "Sample PDs/01 NorthwindCorp - 2025-08-31 - R0. DW. ProtoplastRegeneration.docx" | upload_refusal 'D:\Sample PDs')"
    expect "no rels" "" "$(printf '' | upload_refusal 'D:\SRED Files')") | head -1
 }
 check "root-prefix upload_refusal accepts a no-anchor corpus folder whose files have Client and Fiscal-year folders" case_upload_refusal_ok

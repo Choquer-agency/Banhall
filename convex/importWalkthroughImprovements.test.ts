@@ -150,11 +150,11 @@ describe("2026-11-23 walkthrough improvements", () => {
       versionNumber: 0,
       writerInitials: "TL",
       reviewerInitials: "PN",
-      reviewerInProgress: true,
       clientInitials: "CK",
       financialInitials: "FR",
       initialsGroups: ["TL", "PN", "CK", "FR"],
     });
+    expect(pdfRow.reviewerInProgress).toBeUndefined();
     expect(wipRow).toMatchObject({
       category: "draft",
       pdNumber: "25",
@@ -249,7 +249,7 @@ describe("2026-11-23 walkthrough improvements", () => {
     expect(plainAdminAudit?.some((a) => a.action === "reweight")).toBe(false);
   });
 
-  it("applies role-based default weights with custom override precedence, re-tiers Brain copies, and auto-matches pre-entered staff", async () => {
+  it("keeps staffRole defaults unassigned (0.7 fallback) with explicit custom weight precedence, re-tiers Brain copies, and auto-matches pre-entered staff", async () => {
     const { t, admin } = await setup();
     // Pre-enter a non-login current writer before any file is uploaded.
     const { writerId } = await admin.mutation(api.users.createPastWriter, {
@@ -267,18 +267,18 @@ describe("2026-11-23 walkthrough improvements", () => {
     expect(staged?.writerId).toBe(writerId);
     expect(staged?.writerName).toBe("Sam Okafor");
 
-    // Junior technical writer defaults to 0.2 in the Brain.
+    // Staff roles carry no default weight: unassigned writers use global 0.7 in the Brain.
     const brainId = await addToBrainForTest(t, admin, pdId);
     const sourceAfterJunior = await t.run((ctx) => ctx.db.get(brainId));
-    expect(sourceAfterJunior?.writerTier).toBe(0.2);
+    expect(sourceAfterJunior?.writerTier).toBe(0.7);
 
-    // Promoting staffRole to technical_manager re-tiers existing Brain copy to 0.8.
+    // Changing staffRole alone keeps the global 0.7 fallback when no explicit weight is set.
     await admin.mutation(api.users.setWriterStaffRole, { writerId, staffRole: "technical_manager" });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     const sourceAfterManager = await t.run((ctx) => ctx.db.get(brainId));
-    expect(sourceAfterManager?.writerTier).toBe(0.8);
+    expect(sourceAfterManager?.writerTier).toBe(0.7);
 
-    // Explicit custom weight (0.95) overrides staffRole default.
+    // Explicit custom weight (0.95) re-tiers existing Brain copies.
     await admin.mutation(api.users.setWriterWeight, { writerId, weight: 0.95 });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect((await t.run((ctx) => ctx.db.get(brainId)))?.writerTier).toBe(0.95);
@@ -288,12 +288,12 @@ describe("2026-11-23 walkthrough improvements", () => {
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect((await t.run((ctx) => ctx.db.get(brainId)))?.writerTier).toBe(0.95);
 
-    // Clearing the custom weight falls back to technical_writer (0.5).
+    // Clearing the custom weight falls back to the uniform global default (0.7).
     await admin.mutation(api.users.setWriterWeight, { writerId, weight: null });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
-    expect((await t.run((ctx) => ctx.db.get(brainId)))?.writerTier).toBe(0.5);
+    expect((await t.run((ctx) => ctx.db.get(brainId)))?.writerTier).toBe(0.7);
 
-    // Financial staff role falls back to global default (0.7).
+    // Financial staff role also uses global default (0.7).
     await admin.mutation(api.users.setWriterStaffRole, { writerId, staffRole: "financial" });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect((await t.run((ctx) => ctx.db.get(brainId)))?.writerTier).toBe(0.7);
@@ -302,7 +302,7 @@ describe("2026-11-23 walkthrough improvements", () => {
 
   it("reassigns initials slots on an Import file, re-resolves writer/reviewer, and preserves manual slots on re-read", async () => {
     const { t, admin } = await setup();
-    const path = "Cedarline Systems/2025 - Mar 31/To be submitted/04 CedarlineSystems 2025-03-31 T1.TL.pn.CK ColdChain.docx";
+    const path = "Cedarline Systems/2025 - Mar 31/In Review/04 CedarlineSystems 2025-03-31 R1.TL.pn.CK ColdChain.docx";
     const id = await stageFile(t, path);
 
     const before = (await t.run((ctx) => ctx.db.get(id)))!;
@@ -336,7 +336,7 @@ describe("2026-11-23 walkthrough improvements", () => {
     const sheet = await admin.query(api.ingestion.sheetFiles, {
       tab: "review",
       companyKey: "cedarline systems",
-      category: "final_pd",
+      category: "review_copy",
       onlyToCheck: false,
       paginationOpts: { numItems: 10, cursor: null },
     });
@@ -350,7 +350,7 @@ describe("2026-11-23 walkthrough improvements", () => {
     expect(sheetRow?.reviewerInProgress).toBeUndefined();
 
     // Re-running upsertDiscoveredItem (e.g. from a sync re-read) preserves the manual slots.
-    const meta = classify("Cedarline Systems/2025 - Mar 31/To be submitted", "04 CedarlineSystems 2025-03-31 T1.TL.pn.CK ColdChain.docx");
+    const meta = classify("Cedarline Systems/2025 - Mar 31/In Review", "04 CedarlineSystems 2025-03-31 R1.TL.pn.CK ColdChain.docx");
     await t.mutation(internal.ingestion.upsertDiscoveredItem, {
       driveItemId: `drive-${path}`,
       path,

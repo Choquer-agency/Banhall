@@ -322,6 +322,8 @@ describe("selecting files on the Import page", () => {
       { tab: "review", text: "halden foods" },
       { files: [], companies: [{ companyKey: "halden foods", displayName: "Halden Foods", total: 98, needsCheck: 0 }] }
     );
+    __setQueryDataForArgs("ingestion:searchCanonicalClients", { text: "" }, []);
+    __setQueryDataForArgs("ingestion:searchCanonicalClients", { text: "halden foods" }, []);
     __setPaginatedRowsForArgs("ingestion:sheetFiles", filesArgs("supporting"), SUPPORTING.slice(0, 3));
     await mount();
     await selectOn();
@@ -464,6 +466,8 @@ describe("selecting files on the Import page", () => {
       { tab: "review", text: "halden foods" },
       { files: [], companies: [{ companyKey: "halden foods", displayName: "Halden Foods", total: 98, needsCheck: 0 }] }
     );
+    __setQueryDataForArgs("ingestion:searchCanonicalClients", { text: "" }, []);
+    __setQueryDataForArgs("ingestion:searchCanonicalClients", { text: "halden foods" }, []);
     await mount();
     await selectOn();
     await openCedarline();

@@ -81,13 +81,17 @@ const FISCAL_YEAR_END = /^(\d{4})-(\d{2})-(\d{2})$/;
 // Version letter (either case: W, R, T, S), version number (or capital "O"
 // typed for zero, e.g. "TO.DW.PN.KT"), then one to six positional initials
 // groups (writer, technical reviewer, client, financial, plus optional
-// co-writers or additional client reviewers).
-const REVISION = /^([WwRrSsTt])(\d+|O)((?:\.[A-Za-z]{2,3}){1,6})$/;
+// co-writers or additional client reviewers). An optional trailing dot
+// ("R1.ES.EC.") is tolerated as a punctuation slip.
+const REVISION = /^([WwRrSsTt])(\d+|O)((?:\.[A-Za-z]{2,3}){1,6})\.?$/;
 // Writers occasionally type a stray space after the version dot
-// ("T0. DW.PN.KT"). Collapse it before extension stripping so trailing initials
-// are not mistaken for an extension.
+// ("T0. DW.PN.KT", "R1. ES.EC."). Collapse it before extension stripping so
+// trailing initials are not mistaken for an extension.
 const SPACED_VERSION_DOT =
-  /(?<=\s)([WwRrSsTt])(\d+|O)\.\s+(?=(?:[A-Za-z]{2,3}(?:\.[A-Za-z]{2,3}){1,5}|[A-Z]{2,3})(?=\s|\.[A-Za-z0-9]{1,8}$|$))/g;
+  /(?<=\s)([WwRrSsTt])(\d+|O)\.\s+(?=(?:[A-Za-z]{2,3}(?:\.[A-Za-z]{2,3}){1,5}|[A-Z]{2,3})\.?(?=\s|\.[A-Za-z0-9]{1,8}$|$))/g;
+// Standalone dash separators writers sometimes put between client, date,
+// version and title ("01 SegraInternationalCorp - 2025-08-31 - R0. ES. ...").
+const FIELD_SEPARATOR = /^[-\u2013\u2014]$/;
 /** The most words a client part may have before the date or version. */
 const MAX_CLIENT_WORDS = 6;
 // A version with no initials ("T1", "W0"). Read only as the last token, right
@@ -213,6 +217,9 @@ export function parsePdFilename(fileName: string): ParsedPdFilename | null {
   let inParen = false;
   while (index < tokens.length && index <= MAX_CLIENT_WORDS && !anchorAt(index)) {
     const token = tokens[index];
+    if (!inParen && FIELD_SEPARATOR.test(token) && anchorAt(index + 1)) {
+      break;
+    }
     if (inParen) {
       if (CLIENT_PAREN_CLOSE.test(token)) {
         inParen = false;
@@ -228,14 +235,18 @@ export function parsePdFilename(fileName: string): ParsedPdFilename | null {
     }
     index += 1;
   }
+  const clientEnd = index;
+  if (index < tokens.length && FIELD_SEPARATOR.test(tokens[index]) && anchorAt(index + 1)) {
+    index += 1;
+  }
   // No client words, unclosed DBA parenthesis, or no date/version right after: not a scheme name.
-  if (index === 1 || inParen || !anchorAt(index)) return null;
+  if (clientEnd === 1 || inParen || !anchorAt(index)) return null;
 
   const parsed: ParsedPdFilename = {};
   if (number <= MAX_PROJECT_NUMBER) {
     parsed.projectNumber = `${number}${numberMatch[2] ?? ""}`;
   }
-  parsed.clientName = tokens.slice(1, index).map(splitCamelCase).join(" ");
+  parsed.clientName = tokens.slice(1, clientEnd).map(splitCamelCase).join(" ");
 
   const fye = tokens[index] ? FISCAL_YEAR_END.exec(tokens[index]) : null;
   if (fye) {
@@ -246,6 +257,9 @@ export function parsePdFilename(fileName: string): ParsedPdFilename | null {
       parsed.fiscalYearEnd = `${year}-${month}-${day}`;
     }
     index += 1;
+    if (index < tokens.length && FIELD_SEPARATOR.test(tokens[index])) {
+      index += 1;
+    }
   }
   const revision = tokens[index] ? REVISION.exec(tokens[index]) : null;
   if (revision) {
@@ -257,7 +271,14 @@ export function parsePdFilename(fileName: string): ParsedPdFilename | null {
     if (groups[0]) parsed.writerInitials = groups[0];
     if (groups[1]) {
       parsed.reviewerInitials = groups[1];
-      if (rawGroups[1] && rawGroups[1] === rawGroups[1].toLowerCase()) {
+      // Lowercase reviewer initials (e.g. ".mo") mean review edits wait to be
+      // accepted on W/R drafts; T and S are final copies, never in progress.
+      if (
+        parsed.versionCode !== "T" &&
+        parsed.versionCode !== "S" &&
+        rawGroups[1] &&
+        rawGroups[1] === rawGroups[1].toLowerCase()
+      ) {
         parsed.reviewerInProgress = true;
       }
     }
@@ -267,8 +288,11 @@ export function parsePdFilename(fileName: string): ParsedPdFilename | null {
       parsed.initialsGroups = groups;
     }
     index += 1;
+    if (index < tokens.length && FIELD_SEPARATOR.test(tokens[index])) {
+      index += 1;
+    }
   } else {
-    // "… 2025-12-31 T1.doc": a version with no initials, with nothing after
+    // "... 2025-12-31 T1.doc": a version with no initials, with nothing after
     // it but the extension. Anywhere else a bare "T1" stays title text.
     const bare = tokens[index] ? bareVersionAt(index) : null;
     if (bare) {

@@ -110,3 +110,41 @@ describe("PDFs", () => {
     host.remove();
   });
 });
+
+describe("Import originalPreview DOCX tracked moves", () => {
+  it("renders moved-in <w:moveTo> paragraphs and omits <w:moveFrom> in browser HTML preview", async () => {
+    const JSZip = (await import("jszip")).default;
+    const { renderDocxPreview } = await import("../../import/originalPreview");
+    const zip = new JSZip();
+    zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+        <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+        <Default Extension="xml" ContentType="application/xml"/>
+        <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      </Types>`
+    );
+    zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+      </Relationships>`
+    );
+    zip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p><w:moveFrom w:id="1" w:author="Alex"><w:r><w:t>Moved out text</w:t></w:r></w:moveFrom></w:p>
+          <w:p><w:moveTo w:id="2" w:author="Alex"><w:r><w:t>Moved in paragraph survives</w:t></w:r></w:moveTo></w:p>
+        </w:body>
+      </w:document>`
+    );
+    const buf = await zip.generateAsync({ type: "arraybuffer" });
+    const html = await renderDocxPreview(buf);
+    expect(html).toContain("Moved in paragraph survives");
+    expect(html).not.toContain("Moved out text");
+  });
+});

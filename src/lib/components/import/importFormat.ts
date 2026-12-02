@@ -215,6 +215,7 @@ const REASON_WORDS: readonly [readonly CheckReason[], string, string][] = [
   [["no_text"], "with no text", "with no text"],
   [["no_company"], "needs a company", "need a company"],
   [["unknown_category"], "needs a category", "need a category"],
+  [["draft_in_final"], "is a draft in Final PDs", "are drafts in Final PDs"],
   [["no_fiscal_year"], "needs a fiscal year", "need a fiscal year"],
   [["no_writer", "unmatched_initials"], "needs a writer", "need a writer"],
   [["no_science_code"], "needs a science code", "need a science code"],
