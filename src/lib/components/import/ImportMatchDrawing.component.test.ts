@@ -241,10 +241,10 @@ describe("the Import page against the drawing (Paper Files 1)", () => {
     expect(bandRow("cedarline systems").getBoundingClientRect().height).toBeCloseTo(board(44), 0);
     expect(color(one('[data-import-section="final_pd"] > [role="row"]')!)).toBe(line);
     expect(color(one('[data-import-file="pd1"]')!)).toBe(lineSoft);
-    // Closed companies sit 10px apart; the one after an open company 20px under its last line.
-    expect(box(bandRow("northgate labs")).top - box(bandRow("halden foods")).bottom).toBeCloseTo(board(10), 0);
+    // Company bands sit flush with no extra gap between closed or open bands.
+    expect(box(bandRow("northgate labs")).top - box(bandRow("halden foods")).bottom).toBeCloseTo(0, 0);
     const sections = one('[data-import-band="cedarline systems"] [data-import-band-sections]')!;
-    expect(box(bandRow("halden foods")).top - box(sections).bottom).toBeCloseTo(board(20), 0);
+    expect(box(bandRow("halden foods")).top - box(sections).bottom).toBeCloseTo(0, 0);
     // The amber words are the drawing's #A8500F, and its pick controls 24px tall.
     const note = one('[data-import-section="final_pd"] [data-import-section-note]')!;
     expect(text(note)).toBe("9 need a writer, 4 need a science code");

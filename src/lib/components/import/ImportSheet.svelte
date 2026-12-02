@@ -245,7 +245,7 @@
         {onlyNew ? NOTHING_NEW_TEXT : onlyToCheck ? NOTHING_TO_CHECK_TEXT : EMPTY_TAB_TEXT[tab]}
       </p>
     {:else if hasMore}
-      <div class="mt-2.5 flex h-[2.75rem] items-center border-y border-gray-300 pl-9">
+      <div class="flex h-[2.75rem] items-center border-y border-gray-300 pl-9">
         <button
           type="button"
           data-import-show-more-companies
@@ -264,7 +264,7 @@
         {/each}
       </div>
     {:else if othersLine}
-      <p data-import-sheet-others class="mt-2.5 flex h-[2.75rem] items-center border-y border-gray-300 pl-9 text-[0.8125rem] leading-[calc(18/13)] text-ink-muted">{othersLine}</p>
+      <p data-import-sheet-others class="flex h-[2.75rem] items-center border-y border-gray-300 pl-9 text-[0.8125rem] leading-[calc(18/13)] text-ink-muted">{othersLine}</p>
     {:else}
       <div data-import-sheet-end class="border-t border-gray-300" aria-hidden="true"></div>
     {/if}
