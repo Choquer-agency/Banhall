@@ -10,8 +10,7 @@
   review tab the status words ("38 being read", "77 ready", "12 to check" in
   amber) in the Science code column, wrapping onto a second line when that
   column is narrow. Closed by default; open, it lists its sections in their
-  fixed order, closed by a line. Bands sit 14px apart, 28px after an open
-  one (the boards' rhythm).
+  fixed order. Bands sit flush with no extra gap between closed or open bands.
 
   A new company's industry is kept by company key (ingestion
   setNewCompanyIndustry), so it holds on every tab until the company is
@@ -281,7 +280,7 @@
   role="rowgroup"
   data-import-band={band.companyKey}
   data-import-band-open={open ? "" : undefined}
-  class={`@container/band [[data-import-band]+&]:mt-2.5 ${open ? "pb-2.5" : ""}`}
+  class="@container/band"
 >
   <div
     role="row"
@@ -557,7 +556,6 @@
           onToggle={() => onToggleSection(section.category)}
         />
       {/each}
-      <div class="border-t border-line" aria-hidden="true"></div>
     </div>
   {/if}
 </div>
