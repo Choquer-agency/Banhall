@@ -43,7 +43,7 @@
     "better-auth": "~1.6.15",
     "bits-ui": "^2.19.5",
     "clsx": "^2.1.1",
-    "convex": "^1.42.1",
+    "convex": "^1.51.2",
     "convex-helpers": "^0.1.120",
     "convex-svelte": "^0.14.0",
     "embla-carousel-svelte": "^8.6.0",
