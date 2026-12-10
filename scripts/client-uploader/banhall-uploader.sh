@@ -913,7 +913,7 @@ send_skips() {
   SKIPS_SENT="$total"
   rm -f "$WORK"/skp.*
   [ -s "$WORK/skips-new.tsv" ] || return 0
-  split -l 200 "$WORK/skips-new.tsv" "$WORK/skp."
+  split -a 4 -l 200 "$WORK/skips-new.tsv" "$WORK/skp."
   for part in "$WORK"/skp.*; do
     [ -f "$part" ] || continue
     req="$WORK/skips.json"; pending="$WORK/skips-sent.pending"
@@ -1270,7 +1270,7 @@ SKIPS_SENT=0
 echo "Asking Banhall which of these it already has..."
 OLD_ROUTE=0
 STATES="$WORK/states.tsv"; : > "$STATES"
-split -l 500 "$META" "$WORK/chunk."
+split -a 4 -l 500 "$META" "$WORK/chunk."
 CHECKED=0
 for chunk in "$WORK"/chunk.*; do
   cut -f1,3,4 "$chunk" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
@@ -1328,7 +1328,7 @@ else
     echo "Sending $PARALLEL at a time. You can stop with Ctrl+C and run this again later to carry on."
   fi
   # Own prefix: a glob that also matched the to-send list would send twice.
-  split -l 25 "$SEND" "$WORK/part."
+  split -a 4 -l 25 "$SEND" "$WORK/part."
   for chunk in "$WORK"/part.*; do
     [ -f "$chunk" ] || continue
     # The chunk's lines as an array, read line by line for bash 3.2.

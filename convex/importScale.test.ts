@@ -603,6 +603,31 @@ describe("fix round 1 (2026-12-10)", () => {
     ]);
   });
 
+  it("drops the changed-after-approval flag when the file goes back to its approved bytes", async () => {
+    const { t } = await setup();
+    vi.stubEnv("INGEST_API_KEY", KEY);
+    const path = "Cedarline Systems/2025 - Mar 31/Drafts/reverted.docx";
+    const v1 = await upload(t, "Cedarline reverted text");
+    await post(t, "/ingestion/stage", { batchKey: "run-1", files: [{ path, size: v1.size, mtime: 5, hash: v1.hash, storageId: v1.storageId }] });
+    const row = (await rowAt(t, `local:${path}`))!;
+    await t.run((ctx) => ctx.db.patch(row._id, { status: "approved" }));
+    const v2 = await upload(t, "Cedarline reverted text, edited");
+    await post(t, "/ingestion/stage", { batchKey: "run-2", files: [{ path, size: v2.size, mtime: 9, hash: v2.hash, storageId: v2.storageId }] });
+    expect((await rowAt(t, `local:${path}`))!.changedAfterApprovalHash).toBe(v2.hash);
+
+    // The file is put back to the bytes it was approved as.
+    const back = await upload(t, "Cedarline reverted text");
+    await post(t, "/ingestion/stage", { batchKey: "run-3", files: [{ path, size: back.size, mtime: 12, hash: back.hash, storageId: back.storageId }] });
+    const after = (await rowAt(t, `local:${path}`))!;
+    expect(after).toMatchObject({ status: "approved", contentHash: v1.hash, lastModifiedAt: 12 });
+    expect(after.changedAfterApprovalHash).toBeUndefined();
+    expect(after.changedAfterApprovalSize).toBeUndefined();
+    expect(after.extractNote).toBeUndefined();
+    expect(await (await post(t, "/ingestion/check", { files: [{ path, size: v1.size, mtime: 12 }] })).json()).toEqual({
+      results: [{ path, state: "here" }],
+    });
+  });
+
   it("keeps the company the admin picked for a loose scheme-named PD whose name gives another company", async () => {
     const { t, admin } = await setup();
     const bytes = await upload(t, "A final PD named for another company");

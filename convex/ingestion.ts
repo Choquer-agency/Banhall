@@ -6359,6 +6359,11 @@ async function upsertDiscovered(
         path: args.path,
         name: args.name,
         lastModifiedAt: args.lastModifiedAt,
+        // The file is back to the bytes it was approved as: drop the
+        // "changed after approval" flag and the changed bytes kept for it.
+        ...(existing.changedAfterApprovalHash !== undefined
+          ? { extractNote: undefined, changedAfterApprovalSize: undefined, changedAfterApprovalHash: undefined }
+          : {}),
         updatedAt: Date.now(),
       });
       noteGroups(after);
@@ -6425,6 +6430,8 @@ async function upsertDiscovered(
     deletedFromStatus: undefined,
     deletedBy: undefined,
     deletedAt: undefined,
+    changedAfterApprovalSize: undefined,
+    changedAfterApprovalHash: undefined,
     updatedAt: Date.now(),
   });
   noteGroups(after);

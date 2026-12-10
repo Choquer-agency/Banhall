@@ -556,8 +556,10 @@ export class ImportUploads {
               callbacks.onFirstAdded?.();
             }
           } else if (outcome === "already_here") {
+            // The server already counts a staging "already here" on the
+            // batch, so only the tab's own count moves (not `here`, which
+            // finishImportBatch adds to the batch).
             this.alreadyHere += 1;
-            here += 1;
             done(ready.entry, ready.hash);
           } else if (outcome === "in_deleted") {
             skip(ready.entry, "in_deleted", ready.hash, undefined, row?.itemId);
