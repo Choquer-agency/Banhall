@@ -186,11 +186,27 @@ async function readMbox(raw: string): Promise<string> {
  * it cannot read: the reading comes back empty with a note (a damaged file,
  * a picture, an unsupported type), so callers store what they have.
  */
+/** The first `count` lines of a text. */
+function firstLines(text: string, count: number): string {
+  let at = -1;
+  for (let line = 0; line < count; line++) {
+    at = text.indexOf("\n", at + 1);
+    if (at === -1) return text;
+  }
+  return text.slice(0, at);
+}
+
 export async function readFileOnServer(
   bytes: Uint8Array,
   fileName: string,
   /** `word: "plain"` keeps mammoth's plain text (the OneDrive import, whose text feeds the Brain). */
-  options: { pdfTimeoutMs?: number; maxChars?: number; word?: "markdown" | "plain" } = {}
+  options: {
+    pdfTimeoutMs?: number;
+    maxChars?: number;
+    word?: "markdown" | "plain";
+    /** Rows read from each sheet of a spreadsheet (the Import's row cap); all when absent. */
+    spreadsheetMaxRows?: number;
+  } = {}
 ): Promise<ServerReading> {
   const ext = getFileExtension(fileName);
   // The browser's cap unless the caller keeps more (the OneDrive import).
@@ -223,9 +239,12 @@ export async function readFileOnServer(
         return await readPdf(bytes, options.pdfTimeoutMs ?? SERVER_PDF_TIMEOUT_MS, options.maxChars ?? MAX_CONTENT_CHARS);
       case "xlsx":
       case "xls":
-        return reading("xlsx", spreadsheetText(bytes));
+        return reading("xlsx", spreadsheetText(bytes, undefined, options.spreadsheetMaxRows));
       case "csv":
-        return reading("xlsx", cap(utf8(bytes)));
+        return reading(
+          "xlsx",
+          cap(options.spreadsheetMaxRows ? firstLines(utf8(bytes), options.spreadsheetMaxRows) : utf8(bytes))
+        );
       case "msg":
         return reading("msg", cap(await readMsg(bytes)));
       case "eml":

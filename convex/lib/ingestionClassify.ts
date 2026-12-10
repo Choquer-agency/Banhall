@@ -11,10 +11,44 @@ import {
   type PdVersionCode,
 } from "../../shared/pdFilename";
 
-// File types worth staging. Everything else (xlsx, images, …) is skipped —
-// Michael deprioritized drawings/spreadsheets for the Brain corpus.
-export const INGEST_EXTENSIONS = new Set(["docx", "doc", "pdf", "txt", "vtt"]);
+// File types worth staging. Everything else (images, drawings, ...) is
+// skipped. Spreadsheets (2026-12-10, Import at real scale) come in as
+// supporting files and are read with a row cap (SPREADSHEET_MAX_ROWS); they
+// are never a final PD, a draft or a review copy.
+export const SPREADSHEET_EXTENSIONS: ReadonlySet<string> = new Set(["xlsx", "xls", "csv"]);
+export const INGEST_EXTENSIONS: ReadonlySet<string> = new Set([
+  "docx",
+  "doc",
+  "pdf",
+  "txt",
+  "vtt",
+  ...SPREADSHEET_EXTENSIONS,
+]);
+/**
+ * The size limit for a file sent in its request body (the uploader's old
+ * /ingestion/upload route) and for any type not in LARGE_FILE_EXTENSIONS.
+ */
 export const MAX_FILE_BYTES = 15 * 1024 * 1024;
+/**
+ * The size limit for a PDF or a spreadsheet sent through an upload URL (the
+ * Import page and the uploader's /ingestion/upload-url route): their bytes
+ * go straight to storage, never through a function's memory.
+ */
+export const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
+/** Types that may use MAX_LARGE_FILE_BYTES through an upload URL. */
+export const LARGE_FILE_EXTENSIONS: ReadonlySet<string> = new Set(["pdf", ...SPREADSHEET_EXTENSIONS]);
+/** Rows per sheet the server reads from an imported spreadsheet. */
+export const SPREADSHEET_MAX_ROWS = 5_000;
+
+/**
+ * The largest file of this name a route takes: "upload_url" for bytes sent
+ * through an upload URL, "body" for bytes sent in the request itself.
+ */
+export function maxFileBytesFor(fileName: string, route: "upload_url" | "body"): number {
+  return route === "upload_url" && LARGE_FILE_EXTENSIONS.has(extensionOf(fileName))
+    ? MAX_LARGE_FILE_BYTES
+    : MAX_FILE_BYTES;
+}
 
 export function extensionOf(name: string): string {
   const dot = name.lastIndexOf(".");
@@ -116,6 +150,7 @@ function startsWord(name: string, word: string): boolean {
  */
 const STAGE_FOLDER_RULES: ReadonlyArray<{
   stage: FolderStage;
+  workInProgress?: boolean;
   test: (name: string) => boolean;
 }> = [
   {
@@ -123,12 +158,22 @@ const STAGE_FOLDER_RULES: ReadonlyArray<{
     test: (name) => !/\b(?:unsubmitted|not submitted)\b/.test(name) && startsWord(name, "submit"),
   },
   { stage: "review", test: (name) => startsWord(name, "review") },
-  {
-    stage: "draft",
-    test: (name) =>
-      startsWord(name, "draft") || /\bwork in progress\b/.test(name) || /\bwip\b/.test(name),
-  },
+  { stage: "draft", test: (name) => startsWord(name, "draft") },
+  // A work-in-progress folder holds drafts, but also invoices and tax
+  // returns: only a Word or text file under it is a draft (nearestStage).
+  { stage: "draft", workInProgress: true, test: (name) => /\bwork in progress\b/.test(name) || /\bwip\b/.test(name) },
 ];
+
+/**
+ * Folders of money papers (2026-12-10): "Financial Info", "Invoices", "Tax
+ * returns", "Payroll". A file under one is a supporting file, never a draft
+ * or a review copy, whatever folder holds that folder.
+ */
+function isFinancialFolder(name: string): boolean {
+  return ["financ", "invoice", "tax", "accounting", "payroll", "receipt", "expense", "bank statement"].some(
+    (word) => startsWord(name, word)
+  );
+}
 
 /** Facts about a path that the category rules read. */
 type PathFacts = {
@@ -176,12 +221,22 @@ function stageFolderName(segment: string): string {
     .trim();
 }
 
-/** Walk the folders below the fiscal year folder, nearest to the file first. */
-function nearestStage(segments: string[]): FolderStage | undefined {
+/**
+ * Walk the folders below the fiscal year folder, nearest to the file first.
+ * A spreadsheet has no stage (it is never a PD). A folder of money papers
+ * stops the walk with no stage. A PDF under a work-in-progress folder
+ * ("WIP/Financial Info", "WIP") is an invoice or a return far more often
+ * than a draft, so that folder gives it no stage; a "Drafts" folder still does.
+ */
+function nearestStage(segments: string[], ext: string): FolderStage | undefined {
+  if (SPREADSHEET_EXTENSIONS.has(ext)) return undefined;
   for (let i = segments.length - 1; i >= 2; i--) {
     const name = stageFolderName(segments[i]);
+    if (isFinancialFolder(name)) return undefined;
     const rule = STAGE_FOLDER_RULES.find((r) => r.test(name));
-    if (rule) return rule.stage;
+    if (!rule) continue;
+    if (rule.workInProgress && ext === "pdf") return undefined;
+    return rule.stage;
   }
   return undefined;
 }
@@ -285,7 +340,7 @@ export function classify(
     clientName,
     fiscalYear,
     docKind,
-    nearestStage: nearestStage(segments),
+    nearestStage: nearestStage(segments, ext),
   };
   // A category a person set wins; otherwise a scheme version code (T/S/R/W)
   // decides before falling back to folder-based stage rules.
@@ -624,4 +679,83 @@ export function sanitizeRelPath(raw: string): string | null {
     .join("/");
   if (!cleaned || cleaned.length > 1024) return null;
   return cleaned;
+}
+
+/** Words a fiscal year folder name may hold besides its year and date. */
+const FISCAL_YEAR_FOLDER_WORDS =
+  /\b(?:fye?|fiscal|financial|year|years|end|ending|ended|yr|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/g;
+
+/**
+ * True when a folder name is a fiscal year and nothing else: "2026 - Jul
+ * 31", "2026-07-31", "FY2026", "FYE June 2025", "2025". A company name with
+ * a year in it ("Northgate Labs 2025") is not one.
+ */
+export function isFiscalYearFolderName(segment: string): boolean {
+  const text = segment.toLowerCase();
+  if (!/(?:^|[^0-9])(?:19|20)\d{2}(?![0-9])/.test(text)) return false;
+  const rest = text
+    .replace(/(?:19|20)\d{2}/g, " ")
+    .replace(/\d{1,2}(?:st|nd|rd|th)?/g, " ")
+    .replace(FISCAL_YEAR_FOLDER_WORDS, " ")
+    .replace(/[^a-z]+/g, " ")
+    .trim();
+  return rest === "";
+}
+
+/**
+ * What the Import page knows about a file that its path may not say: the
+ * company the admin picked, the fiscal year and the category. Each one wins
+ * over the path.
+ */
+export type ImportContext = {
+  companyName?: string;
+  fiscalYearLabel?: string;
+  category?: IngestionCategory;
+};
+
+/** A name used as one folder of a path: no slashes, trimmed, bounded. */
+function folderName(raw: string | undefined): string | undefined {
+  const cleaned = raw?.replace(/[\\/]+/g, " - ").replace(/\s+/g, " ").trim().slice(0, 200);
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : undefined;
+}
+
+/**
+ * The path a file is classified and stored under, given what the page knows
+ * (2026-12-10). With a company: a path that already starts with that company
+ * (or with a folder above a fiscal year folder, the company under another
+ * spelling) has that folder replaced by the company; any other path, a loose
+ * file or one that starts at a fiscal year folder ("2026 - Jul 31/x.docx"),
+ * goes inside the company, so its fiscal year folder stays its year and
+ * never becomes a company. With a fiscal year too: the path's fiscal year
+ * folder is replaced by it, or it is put in under the company. A fiscal year
+ * with no company applies only to a path that has a company folder.
+ * Null when nothing safe remains (sanitizeRelPath).
+ */
+export function contextPath(relPath: string, context: ImportContext | undefined): string | null {
+  const segments = relPath.split("/").filter(Boolean);
+  const company = folderName(context?.companyName);
+  const year = folderName(context?.fiscalYearLabel);
+  if (!company && !year) return sanitizeRelPath(relPath);
+  const file = segments.pop();
+  if (!file) return null;
+  let folders = segments;
+  if (company) {
+    const first = folders[0];
+    const startsWithCompany =
+      first !== undefined &&
+      !isFiscalYearFolderName(first) &&
+      (dashboardCompanyKey(first) === dashboardCompanyKey(company) ||
+        (folders[1] !== undefined && isFiscalYearFolderName(folders[1])));
+    folders = [company, ...(startsWithCompany ? folders.slice(1) : folders)];
+  } else if (folders.length === 0) {
+    return sanitizeRelPath(relPath);
+  }
+  if (year) {
+    const [owner, next, ...below] = folders;
+    folders =
+      next !== undefined && isFiscalYearFolderName(next)
+        ? [owner, year, ...below]
+        : [owner, year, ...folders.slice(1)];
+  }
+  return sanitizeRelPath([...folders, file].join("/"));
 }

@@ -35,17 +35,20 @@ import { getCurrentUserOrNull } from "./lib/auth";
 import { domainError } from "./lib/contracts";
 import { graphConfiguration } from "./lib/providerConfig";
 import { chatDisplayName } from "./lib/chatAuthors";
-import { FRESH_UPLOAD_MS, isStorageReferenced, uploadClaimFor } from "./lib/storage";
+import { deleteStorageIfUnreferenced, FRESH_UPLOAD_MS, isStorageReferenced, uploadClaimFor } from "./lib/storage";
 import {
+  contextPath,
   extensionOf,
   INGEST_EXTENSIONS,
   isJunkPath,
   labelsForItemPath,
-  MAX_FILE_BYTES,
+  maxFileBytesFor,
   sanitizeRelPath,
   uploadUpsertFields,
+  type ImportContext,
   type IngestionCategory,
 } from "./lib/ingestionClassify";
+import { parsePdFilename } from "../shared/pdFilename";
 import {
   changedFields,
   definedFields,
@@ -4426,9 +4429,7 @@ export const restoreItems = mutation({
       }
       const { after } = await patchItem(ctx, item, putBackFields(item));
       if (after.status === "fetched") {
-        await ctx.scheduler.runAfter(reads * PUT_BACK_READ_SPACING_MS, internal.ingestionSync.extractUploadedItem, {
-          itemId: id,
-        });
+        await scheduleRead(ctx, id, reads * PUT_BACK_READ_SPACING_MS);
         reads += 1;
       }
       groups.add(after.pairGroupKey);
@@ -6068,8 +6069,80 @@ const NEW_FOR_MS = 24 * 60 * 60_000;
 /** New flags one clearExpiredNew run clears before it schedules the next. */
 const NEW_CLEAR_BATCH = 100;
 
-/** Where a file arrived from, for upsertDiscovered. */
-type Arrival = { batchId?: Id<"importBatches">; now: number; resumeMissingBytes?: boolean };
+/**
+ * Where a file arrived from, for upsertDiscovered. `storageId` (2026-12-10):
+ * its bytes are already stored, so a row that needs reading is written as
+ * "fetched" with them in the same write and its read is scheduled
+ * `readDelayMs` from now. `category`: the category the page knows, which
+ * wins over the path unless a person already set one on the row.
+ */
+type Arrival = {
+  batchId?: Id<"importBatches">;
+  now: number;
+  resumeMissingBytes?: boolean;
+  storageId?: Id<"_storage">;
+  readDelayMs?: number;
+  category?: IngestionCategory;
+};
+
+/**
+ * The labels a row keeps through pathFieldsFor, with the page's category
+ * added as one a person set (the admin picked it), unless a person already
+ * set the row's category.
+ */
+function keptWithCategory(
+  existing: Doc<"ingestionItems"> | null,
+  category: IngestionCategory | undefined
+): Pick<IngestionItemFields, "editedLabels" | "category"> | Doc<"ingestionItems"> | null {
+  if (!category || existing?.editedLabels?.includes("category")) return existing;
+  return {
+    ...(existing ?? {}),
+    category,
+    editedLabels: mergeEditedLabels(existing?.editedLabels, ["category"]),
+  };
+}
+
+/** The editedLabels a write stores when the page's category was applied. */
+function contextLabels(
+  kept: Pick<IngestionItemFields, "editedLabels"> | null,
+  category: IngestionCategory | undefined
+): Partial<IngestionItemFields> {
+  return category && kept?.editedLabels ? { editedLabels: kept.editedLabels } : {};
+}
+
+/**
+ * The stored original and text of a row whose bytes were replaced, deleted
+ * once no row holds them (2026-12-10). Called after the patch that let go of
+ * them, in the same mutation. Bytes another row reuses (a file with the
+ * same bytes elsewhere) stay.
+ */
+async function releaseReplacedBlobs(ctx: MutationCtx, before: Doc<"ingestionItems">, after: Doc<"ingestionItems">) {
+  for (const id of [before.storageId, before.textStorageId]) {
+    if (!id || id === after.storageId || id === after.textStorageId) continue;
+    // Already gone (deleted by hand, or never stored): nothing to release.
+    if (await ctx.db.system.get("_storage", id)) await deleteStorageIfUnreferenced(ctx, id);
+  }
+}
+
+/**
+ * Hands a "fetched" file to reading and keeps the scheduled job on the row,
+ * so the stuck-read sweep can tell a read that ended without a result.
+ */
+async function scheduleRead(ctx: MutationCtx, itemId: Id<"ingestionItems">, delayMs: number) {
+  const jobId = await ctx.scheduler.runAfter(Math.max(0, delayMs), internal.ingestionSync.extractUploadedItem, {
+    itemId,
+  });
+  await ctx.db.patch(itemId, { readJobId: jobId });
+}
+
+/** The fields of a row that needs reading: "fetched" with its stored bytes, or "discovered" to fetch them. */
+function toReadFields(
+  arrival: Arrival
+): { status: "fetched" | "discovered" } & Pick<Partial<IngestionItemFields>, "storageId" | "readRetriedAt"> {
+  return arrival.storageId
+    ? { status: "fetched", storageId: arrival.storageId, readRetriedAt: undefined }
+    : { status: "discovered" };
+}
 
 type BatchChange = Partial<Record<"added" | "alreadyHere" | "read" | "couldNotRead", number>>;
 
@@ -6152,15 +6225,21 @@ async function upsertDiscovered(
     .query("ingestionItems")
     .withIndex("by_driveItemId", (q) => q.eq("driveItemId", args.driveItemId))
     .unique();
-  const fromPath = pathFieldsFor(args.path, args.name, existing);
+  const kept = existing?.status === "approved" ? existing : keptWithCategory(existing, arrival.category);
+  const fromPath = pathFieldsFor(args.path, args.name, kept);
+  const labels = existing?.status === "approved" ? {} : contextLabels(kept, arrival.category);
   if (!existing) {
-    return await insertItem(ctx, {
+    // One write: a file whose bytes are stored is "fetched" from the start.
+    const id = await insertItem(ctx, {
       ...args,
       ...fromPath,
+      ...labels,
       ...(await arrivalFields(ctx, null, arrival)),
-      status: "discovered",
+      ...toReadFields(arrival),
       updatedAt: Date.now(),
     });
+    if (arrival.storageId) await scheduleRead(ctx, id, arrival.readDelayMs ?? 0);
+    return id;
   }
   const noteGroups = (after: Doc<"ingestionItems">) => {
     for (const key of pairGroupsTouched(existing, after)) groups.add(key);
@@ -6177,13 +6256,18 @@ async function upsertDiscovered(
       const { after } = await patchItem(ctx, existing, {
         ...args,
         ...fromPath,
+        ...labels,
         ...documentCodeCleared(existing),
         ...(await arrivalFields(ctx, existing, arrival)),
-        status: "discovered",
+        ...toReadFields(arrival),
         error: undefined,
         updatedAt: Date.now(),
       });
       noteGroups(after);
+      if (arrival.storageId) {
+        await releaseReplacedBlobs(ctx, existing, after);
+        await scheduleRead(ctx, existing._id, arrival.readDelayMs ?? 0);
+      }
       return existing._id;
     }
     if (existing.status === "approved") {
@@ -6211,6 +6295,7 @@ async function upsertDiscovered(
       path: args.path,
       name: args.name,
       ...fromPath,
+      ...labels,
       lastModifiedAt: args.lastModifiedAt,
       updatedAt: Date.now(),
     };
@@ -6242,10 +6327,11 @@ async function upsertDiscovered(
   const { after } = await patchItem(ctx, existing, {
     ...args,
     ...fromPath,
+    ...labels,
     ...documentCodeCleared(existing),
     ...(await arrivalFields(ctx, existing, arrival)),
-    status: "discovered",
     storageId: undefined,
+    ...toReadFields(arrival),
     text: undefined,
     textLength: undefined,
     textStorageId: undefined,
@@ -6259,6 +6345,9 @@ async function upsertDiscovered(
     updatedAt: Date.now(),
   });
   noteGroups(after);
+  // The earlier bytes and their text are no longer this file's (2026-12-10).
+  await releaseReplacedBlobs(ctx, existing, after);
+  if (arrival.storageId) await scheduleRead(ctx, existing._id, arrival.readDelayMs ?? 0);
   return existing._id;
 }
 
@@ -6399,9 +6488,7 @@ async function attachStored(
   });
   // Only an old row the write settled can have moved group.
   for (const key of pairGroupsTouched(item, after)) groups.add(key);
-  await ctx.scheduler.runAfter(Math.max(0, delayMs), internal.ingestionSync.extractUploadedItem, {
-    itemId: item._id,
-  });
+  await scheduleRead(ctx, item._id, delayMs);
   return true;
 }
 
@@ -6543,11 +6630,14 @@ export const markItemProcessed = internalMutation({
       // the file exists and chase a readable copy; it just can't be approved.
       status: "pending_review",
       error: undefined,
+      readJobId: undefined,
+      readRetriedAt: undefined,
       updatedAt: Date.now(),
     });
-    // The extraction recomputes the group it read; only an old row the
-    // write settled can have moved to another.
-    await recomputeGroups(ctx, pairGroupsTouched(current, after), ONE_ROW);
+    // 2026-12-10: the group is rechecked once after a short quiet spell,
+    // shared by every read that finishes in it meanwhile, instead of each
+    // read re-reading the whole group (and conflicting with the others).
+    await schedulePairRecheck(ctx, [after.pairGroupKey, current.pairGroupKey]);
     return null;
   },
 });
@@ -6572,16 +6662,80 @@ export const markItemFailed = internalMutation({
     if (args.expectedStorageId !== undefined && item.storageId !== args.expectedStorageId) {
       return null;
     }
-    const { after } = await patchItem(ctx, item, {
-      ...(await finishBatchRead(ctx, item, true)),
-      status: "failed",
-      pairStatus: undefined,
-      error: args.error.slice(0, 500),
-      updatedAt: Date.now(),
-    });
-    // Failure changes the group's live membership: a failed lone PD must
-    // surface the transcript's missing_pd gap, and vice versa.
-    await recomputeGroups(ctx, [after.pairGroupKey, item.pairGroupKey], ONE_ROW);
+    await failRead(ctx, item, args.error);
+    return null;
+  },
+});
+
+/** Marks an in-flight file as not readable, with why; its batch counts it as done. */
+async function failRead(ctx: MutationCtx, item: Doc<"ingestionItems">, error: string) {
+  const { after } = await patchItem(ctx, item, {
+    ...(await finishBatchRead(ctx, item, true)),
+    status: "failed",
+    pairStatus: undefined,
+    error: error.slice(0, 500),
+    readJobId: undefined,
+    readRetriedAt: undefined,
+    updatedAt: Date.now(),
+  });
+  // Failure changes the group's live membership: a failed lone PD must
+  // surface the transcript's missing_pd gap, and vice versa.
+  await recomputeGroups(ctx, [after.pairGroupKey, item.pairGroupKey], ONE_ROW);
+}
+
+// ─── Reads that stopped (2026-12-10, Import at real scale) ─────────────────
+// A read can end without a result: the action ran out of time or memory, or
+// a deploy restarted it, so no catch block marked the file. Such a file
+// stayed "fetched" (being read) for ever. The sweep sends it back to be read
+// once, then marks it failed with the reason "reading stopped", so its batch
+// settles and the admin sees why.
+
+/** The error a file gets when its read stopped twice. */
+export const READING_STOPPED = "reading stopped";
+/** A "fetched" file with no read job on record is stuck after this long. */
+const READ_STUCK_NO_JOB_MS = 2 * 60 * 60_000;
+/** A "fetched" file is looked at by the sweep only after this long. */
+const READ_STUCK_MIN_MS = 10 * 60_000;
+/** Files one sweep run looks at. */
+const READ_SWEEP_ROWS = 200;
+/** Files one sweep run sends back or fails, before it schedules itself again. */
+const READ_SWEEP_FIXES = 25;
+
+/** True when a "fetched" file's read is over (or never was) and gave no result. */
+async function readStopped(ctx: MutationCtx, item: Doc<"ingestionItems">, now: number): Promise<boolean> {
+  if (!item.readJobId) return now - item.updatedAt > READ_STUCK_NO_JOB_MS;
+  const job = await ctx.db.system.get("_scheduled_functions", item.readJobId);
+  if (!job) return true;
+  return job.state.kind !== "pending" && job.state.kind !== "inProgress";
+}
+
+/**
+ * The stuck-read sweep (crons.ts, every 15 minutes): a "fetched" file whose
+ * read ended without a result is sent back to be read once, and failed
+ * with READING_STOPPED the next time.
+ */
+export const reapStuckReads = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const now = Date.now();
+    const rows = await ctx.db
+      .query("ingestionItems")
+      .withIndex("by_status_and_updatedAt", (q) => q.eq("status", "fetched").lt("updatedAt", now - READ_STUCK_MIN_MS))
+      .take(READ_SWEEP_ROWS);
+    let fixed = 0;
+    for (const item of rows) {
+      if (fixed >= READ_SWEEP_FIXES) break;
+      if (!(await readStopped(ctx, item, now))) continue;
+      fixed += 1;
+      if (item.readRetriedAt === undefined && item.storageId) {
+        await ctx.db.patch(item._id, { readRetriedAt: now, updatedAt: now });
+        await scheduleRead(ctx, item._id, fixed * STAGED_PDF_SPACING_MS);
+      } else {
+        await failRead(ctx, item, READING_STOPPED);
+      }
+    }
+    if (fixed >= READ_SWEEP_FIXES) await ctx.scheduler.runAfter(0, internal.ingestion.reapStuckReads, {});
     return null;
   },
 });
@@ -6597,14 +6751,20 @@ export const markItemFailed = internalMutation({
 // same whichever way it arrives. Files only ever land in Import, for an
 // admin to review: nothing here reaches the Brain, a company or a project.
 
-/** Hashes one importFilesHere call may ask about. */
-const HASH_CHECK_MAX = 200;
+/** Files one importFilesHere call may ask about. */
+const HERE_CHECK_MAX = 500;
 /** Files one stageImportFiles call may stage. */
-const STAGE_FILES_MAX = 10;
+const STAGE_FILES_MAX = 50;
+/** Upload URLs one generateImportUploadUrls call gives. */
+const UPLOAD_URLS_MAX = 25;
+/** Skips one recordImportSkips call records. */
+const SKIPS_MAX = 200;
 /** Files one page batch may send. */
 const PAGE_BATCH_MAX_FILES = 20_000;
 /** PDFs staged together are read this far apart, like a put back's (PUT_BACK_READ_SPACING_MS). */
 const STAGED_PDF_SPACING_MS = 2_000;
+/** Rows with the same bytes looked at when reusing stored bytes. */
+const SAME_BYTES_ROWS_READ = 10;
 
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 
@@ -6628,45 +6788,90 @@ export const generateUploadUrl = mutation({
   },
 });
 
+/** A count argument that must be a whole number from 1 to `max`. */
+function wholeCount(value: number, max: number, what: string): number {
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    domainError("INVALID_INPUT", `Ask for 1 to ${max} ${what} at once.`);
+  }
+  return value;
+}
+
 /**
- * Which of these files (by the SHA-256 hex of their bytes) are already in
- * Import, on any tab, so the page skips them without sending them. A file
- * that could not be read is not "already here": sending it again reads it
- * again, as the uploader's does. Null for anyone but an admin.
+ * Upload URLs for the Import page (2026-12-10): up to 25 at once, so the
+ * browser sends several files side by side. Admin only.
  */
-export const importFilesHere = query({
-  args: { hashes: v.array(v.string()) },
-  returns: v.union(v.null(), v.array(v.string())),
+export const generateImportUploadUrls = mutation({
+  args: { count: v.number() },
+  returns: v.array(v.string()),
   handler: async (ctx, args) => {
-    if ((await adminOrNull(ctx)) === null) return null;
-    if (args.hashes.length > HASH_CHECK_MAX) {
-      domainError("INVALID_INPUT", `Ask about at most ${HASH_CHECK_MAX} files at once.`);
-    }
-    const here: string[] = [];
-    for (const hash of new Set(args.hashes.map((value) => value.toLowerCase()))) {
-      if (!SHA256_HEX.test(hash)) continue;
-      const rows = await ctx.db
-        .query("ingestionItems")
-        .withIndex("by_contentHash", (q) => q.eq("contentHash", hash))
-        .take(10);
-      if (
-        rows.some(
-          (row) =>
-            row.status !== "failed" &&
-            row.status !== "deleted" &&
-            row.status !== "rejected" &&
-            !(row.driveItemId.startsWith("local:") && row.status === "discovered" && !row.storageId)
-        )
-      ) {
-        here.push(hash);
-      }
-    }
-    return here;
+    await assertAdmin(ctx);
+    const count = wholeCount(args.count, UPLOAD_URLS_MAX, "upload links");
+    const urls: string[] = [];
+    for (let i = 0; i < count; i++) urls.push(await ctx.storage.generateUploadUrl());
+    return urls;
   },
 });
 
+/**
+ * A stored original holding these bytes (SHA-256 hex) and this size, or
+ * null. Checked against the stored file's own hash, so a row's claim is
+ * never trusted: Graph rows keep another kind of hash.
+ */
+async function storedBytesFor(
+  ctx: QueryCtx | MutationCtx,
+  hash: string,
+  size?: number
+): Promise<{ storageId: Id<"_storage">; size: number } | null> {
+  const rows = await ctx.db
+    .query("ingestionItems")
+    .withIndex("by_contentHash", (q) => q.eq("contentHash", hash))
+    .take(SAME_BYTES_ROWS_READ);
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row.storageId || seen.has(row.storageId)) continue;
+    seen.add(row.storageId);
+    const stored = await ctx.db.system.get("_storage", row.storageId);
+    if (!stored || storedSha256Hex(stored.sha256) !== hash) continue;
+    if (size !== undefined && stored.size !== size) continue;
+    return { storageId: row.storageId, size: stored.size };
+  }
+  return null;
+}
+
+/** True for a row that still waits for its bytes: an upload that never finished. */
+function waitsForBytes(row: Doc<"ingestionItems">): boolean {
+  return row.status === "discovered" && !row.storageId;
+}
+
+/** True for a row on the Deleted tab: deleted, or turned down (rejected). */
+function onDeletedTab(row: Doc<"ingestionItems">): boolean {
+  return row.status === "deleted" || row.status === "rejected";
+}
+
 /** Hash characters a page file's own key adds to its path (pageItemKey). */
 const PAGE_KEY_HASH_CHARS = 12;
+
+/** The keys a page file with this path may be staged under, plain key first. */
+function pageKeys(relPath: string, hash: string): string[] {
+  const plain = `local:${relPath}`;
+  return [plain, `${plain}#${hash.slice(0, PAGE_KEY_HASH_CHARS)}`, `${plain}#${hash}`];
+}
+
+/**
+ * The row this path and these bytes are already staged as on the page, or
+ * null. Walks pageItemKey's keys in order and stops at the first free one.
+ */
+async function pageRowFor(ctx: QueryCtx | MutationCtx, relPath: string, hash: string) {
+  for (const key of pageKeys(relPath, hash)) {
+    const row = await ctx.db
+      .query("ingestionItems")
+      .withIndex("by_driveItemId", (q) => q.eq("driveItemId", key))
+      .unique();
+    if (!row) return null;
+    if (row.contentHash === hash) return row;
+  }
+  return null;
+}
 
 /**
  * The key a file added on the Import page is staged under (2026-11-12). On
@@ -6682,8 +6887,7 @@ const PAGE_KEY_HASH_CHARS = 12;
  * Null when each key is held by other bytes (in practice never).
  */
 async function pageItemKey(ctx: MutationCtx, relPath: string, hash: string): Promise<string | null> {
-  const plain = `local:${relPath}`;
-  for (const key of [plain, `${plain}#${hash.slice(0, PAGE_KEY_HASH_CHARS)}`, `${plain}#${hash}`]) {
+  for (const key of pageKeys(relPath, hash)) {
     const row = await ctx.db
       .query("ingestionItems")
       .withIndex("by_driveItemId", (q) => q.eq("driveItemId", key))
@@ -6692,6 +6896,60 @@ async function pageItemKey(ctx: MutationCtx, relPath: string, hash: string): Pro
   }
   return null;
 }
+
+const hereStateValidator = v.union(
+  v.literal("here"),
+  v.literal("bytes_known"),
+  v.literal("new"),
+  v.literal("in_deleted")
+);
+
+/**
+ * What the page should do with each file before it sends any bytes
+ * (2026-12-10). A file is "here" only when a row on To review or Approved
+ * (or one being read) has the same path and the same bytes: skip it.
+ * "in_deleted": a deleted or turned-down row has this path and these
+ * bytes; the page offers Put back instead of sending it. "bytes_known": no
+ * row has this path with these bytes, but a stored original with these
+ * bytes exists, so the page stages it with no upload and the server reuses
+ * those bytes. "new": send it. A file that could not be read is not here:
+ * staging it again reads it again. At most 500 files. Admin only.
+ */
+export const importFilesHere = query({
+  args: { files: v.array(v.object({ path: v.string(), hash: v.string(), size: v.number() })) },
+  returns: v.array(
+    v.object({ path: v.string(), state: hereStateValidator, itemId: v.optional(v.id("ingestionItems")) })
+  ),
+  handler: async (ctx, args) => {
+    await assertAdmin(ctx);
+    if (args.files.length > HERE_CHECK_MAX) {
+      domainError("INVALID_INPUT", `Ask about at most ${HERE_CHECK_MAX} files at once.`);
+    }
+    const known = new Map<string, boolean>();
+    const results: Array<{ path: string; state: Infer<typeof hereStateValidator>; itemId?: Id<"ingestionItems"> }> = [];
+    for (const file of args.files) {
+      const relPath = sanitizeRelPath(file.path);
+      const hash = file.hash.toLowerCase();
+      if (!relPath || !SHA256_HEX.test(hash)) {
+        results.push({ path: file.path, state: "new" });
+        continue;
+      }
+      const row = await pageRowFor(ctx, relPath, hash);
+      if (row && onDeletedTab(row)) {
+        results.push({ path: file.path, state: "in_deleted", itemId: row._id });
+        continue;
+      }
+      if (row && row.status !== "failed" && !waitsForBytes(row)) {
+        results.push({ path: file.path, state: "here", itemId: row._id });
+        continue;
+      }
+      const knownKey = `${hash}:${file.size}`;
+      if (!known.has(knownKey)) known.set(knownKey, (await storedBytesFor(ctx, hash, file.size)) !== null);
+      results.push({ path: file.path, state: known.get(knownKey) ? "bytes_known" : "new" });
+    }
+    return results;
+  },
+});
 
 /** The page's batch, refused unless it is the caller's own. */
 async function ownPageBatch(
@@ -6739,22 +6997,140 @@ export const startImportBatch = mutation({
 
 const stageOutcomeValidator = v.object({
   path: v.string(),
-  outcome: v.union(v.literal("added"), v.literal("already_here"), v.literal("refused")),
+  outcome: v.union(v.literal("staged"), v.literal("already_here"), v.literal("in_deleted"), v.literal("refused")),
   reason: v.optional(v.string()),
+  itemId: v.optional(v.id("ingestionItems")),
+});
+type StageOutcome = Infer<typeof stageOutcomeValidator>;
+
+const importContextValidator = v.object({
+  companyName: v.optional(v.string()),
+  fiscalYearLabel: v.optional(v.string()),
+  category: v.optional(ingestionCategoryValidator),
 });
 
+/** One file to stage, from the page or the uploader. */
+type StageFile = {
+  path: string;
+  lastModifiedAt: number;
+  hash: string;
+  storageId?: Id<"_storage">;
+  context?: ImportContext;
+};
+
 /**
- * Stages up to 10 files the browser uploaded into the caller's batch. The
- * server trusts nothing the browser says. First the stored file must be
- * this batch's own upload: there, uploaded within the hour and since the
- * batch started, held by no row and claimed by nobody else. A file that
- * fails that check is refused and never deleted, whatever else is wrong
- * with it. Then each path is cleaned, its type, size and junk rules are the
- * upload route's, and the bytes' SHA-256 must be the one claimed; a file
- * refused there has its upload deleted. A file whose path and bytes are
- * already here is skipped and its upload deleted. A different file with a
- * path a row already has gets a row of its own (pageItemKey). Each file
- * says what happened to it.
+ * Who is staging: the page (the admin's own batch, keys from pageItemKey)
+ * or the desktop uploader (its run's batch, keyed "local:<path>").
+ */
+type StageSource =
+  | { via: "page"; admin: Id<"users">; batch: Doc<"importBatches"> }
+  | { via: "uploader"; batchId: Id<"importBatches"> };
+
+/** What one staging call did, for the batch's counters and pairing. */
+type StageTally = { added: number; alreadyHere: number; pdfs: number; groups: Set<string> };
+
+/**
+ * Stages one file (2026-12-10; the page's and the uploader's staging are
+ * this one function). The server trusts nothing the caller says.
+ *
+ * With a storageId the stored file must first be this caller's own upload:
+ * there, uploaded within the hour (and since the page's batch started), held
+ * by no row and claimed by nobody else. One that fails that check is refused
+ * and never deleted. Without a storageId the bytes must already be stored
+ * (importFilesHere said "bytes_known"): those bytes are reused, never copied.
+ * Then the path is cleaned and checked, its type, size and junk rules
+ * applied and the bytes' SHA-256 must be the one claimed; a refused upload
+ * of the caller's own is deleted. The page's context (company, fiscal year,
+ * category) wins over the path. Same path and same bytes on To review or
+ * Approved: already here. Same path and same bytes on the Deleted tab:
+ * in_deleted, and the row is left as it is (Put back brings it back).
+ * Anything else is written once as "fetched" with its bytes, and its read
+ * is scheduled.
+ */
+async function stageOne(ctx: MutationCtx, source: StageSource, file: StageFile, tally: StageTally): Promise<StageOutcome> {
+  const now = Date.now();
+  const hash = file.hash.toLowerCase();
+  const refused = (reason: string): StageOutcome => ({ path: file.path, outcome: "refused", reason });
+  let stored: { size: number; sha256?: string };
+  let storageId: Id<"_storage">;
+  let ownUpload: boolean;
+  if (file.storageId) {
+    const meta = await ctx.db.system.get("_storage", file.storageId);
+    if (!meta || now - meta._creationTime > FRESH_UPLOAD_MS) return refused("missing");
+    // The browser uploads a batch's files after it starts the batch.
+    if (source.via === "page" && meta._creationTime < source.batch.startedAt) return refused("not_this_batch");
+    const claim = await uploadClaimFor(ctx, file.storageId);
+    const claimedByOther = claim && (source.via === "uploader" || claim.userId !== source.admin);
+    if (claimedByOther || (await isStorageReferenced(ctx, file.storageId))) return refused("in_use");
+    stored = meta;
+    storageId = file.storageId;
+    ownUpload = true;
+  } else {
+    if (!SHA256_HEX.test(hash)) return refused("hash");
+    const reuse = await storedBytesFor(ctx, hash);
+    if (!reuse) return refused("bytes_missing");
+    stored = { size: reuse.size };
+    storageId = reuse.storageId;
+    ownUpload = false;
+  }
+  // From here a refused upload of the caller's own is deleted.
+  const refuse = async (reason: string): Promise<StageOutcome> => {
+    if (ownUpload) await ctx.storage.delete(storageId);
+    return refused(reason);
+  };
+  const relPath = sanitizeRelPath(file.path);
+  if (!relPath) return await refuse("path");
+  if (source.via === "uploader" && !uploaderPathShape(relPath)) return await refuse("path");
+  if (isJunkPath(relPath)) return await refuse("junk");
+  const name = relPath.split("/").pop()!;
+  if (!INGEST_EXTENSIONS.has(extensionOf(name))) return await refuse("type");
+  if (!SHA256_HEX.test(hash)) return await refuse("hash");
+  if (stored.size === 0) return await refuse("empty");
+  if (stored.size > maxFileBytesFor(name, "upload_url")) return await refuse("size");
+  if (stored.sha256 !== undefined && storedSha256Hex(stored.sha256) !== hash) return await refuse("hash");
+  const effectivePath = contextPath(relPath, file.context);
+  if (!effectivePath) return await refuse("path");
+  const key = source.via === "page" ? await pageItemKey(ctx, relPath, hash) : `local:${relPath}`;
+  if (key === null) return await refuse("path_taken");
+  const existing = await ctx.db
+    .query("ingestionItems")
+    .withIndex("by_driveItemId", (q) => q.eq("driveItemId", key))
+    .unique();
+  // Same path, same bytes, deleted or turned down: never brought back
+  // silently, and never reported as already here.
+  if (existing && existing.contentHash === hash && onDeletedTab(existing)) {
+    if (ownUpload) await ctx.storage.delete(storageId);
+    return { path: file.path, outcome: "in_deleted", itemId: existing._id };
+  }
+  const fields = {
+    ...uploadUpsertFields(effectivePath, stored.size, file.lastModifiedAt, hash),
+    driveItemId: key,
+  };
+  const readDelayMs = extensionOf(name) === "pdf" ? tally.pdfs * STAGED_PDF_SPACING_MS : 0;
+  const batchId = source.via === "page" ? source.batch._id : source.batchId;
+  const id = await upsertDiscovered(ctx, fields, tally.groups, {
+    batchId,
+    now,
+    resumeMissingBytes: true,
+    storageId,
+    readDelayMs,
+    category: file.context?.category,
+  });
+  if (id === null) {
+    // Same path, same bytes: already here. The upload is not needed.
+    if (ownUpload) await ctx.storage.delete(storageId);
+    tally.alreadyHere += 1;
+    return { path: file.path, outcome: "already_here", ...(existing ? { itemId: existing._id } : {}) };
+  }
+  if (extensionOf(name) === "pdf") tally.pdfs += 1;
+  tally.added += 1;
+  return { path: file.path, outcome: "staged", itemId: id };
+}
+
+/**
+ * Stages up to 50 files the page uploaded (or whose bytes are already
+ * stored) into the caller's batch, each through stageOne. Each file says
+ * what happened to it. Admin only.
  */
 export const stageImportFiles = mutation({
   args: {
@@ -6762,9 +7138,12 @@ export const stageImportFiles = mutation({
     files: v.array(
       v.object({
         path: v.string(),
-        storageId: v.id("_storage"),
-        contentHash: v.string(),
+        name: v.string(),
+        size: v.number(),
         lastModifiedAt: v.number(),
+        hash: v.string(),
+        storageId: v.optional(v.id("_storage")),
+        context: v.optional(importContextValidator),
       })
     ),
   },
@@ -6775,93 +7154,286 @@ export const stageImportFiles = mutation({
     if (args.files.length > STAGE_FILES_MAX) {
       domainError("INVALID_INPUT", `Stage at most ${STAGE_FILES_MAX} files at once.`);
     }
-    const now = Date.now();
-    const groups = new Set<string>();
-    const outcomes: Array<Infer<typeof stageOutcomeValidator>> = [];
-    let added = 0;
-    let alreadyHere = 0;
-    let pdfs = 0;
-    for (const file of args.files) {
-      // Refused, and the stored file left alone: it may not be this batch's.
-      const refuseKeeping = (reason: string) => outcomes.push({ path: file.path, outcome: "refused", reason });
-      const stored = await ctx.db.system.get("_storage", file.storageId);
-      if (!stored || now - stored._creationTime > FRESH_UPLOAD_MS) {
-        refuseKeeping("missing");
-        continue;
-      }
-      // The browser uploads a batch's files after it starts the batch.
-      if (stored._creationTime < batch.startedAt) {
-        refuseKeeping("not_this_batch");
-        continue;
-      }
-      const claim = await uploadClaimFor(ctx, file.storageId);
-      if ((claim && claim.userId !== admin) || (await isStorageReferenced(ctx, file.storageId))) {
-        refuseKeeping("in_use");
-        continue;
-      }
-      // From here the stored file is this batch's own upload: a refused one is deleted.
-      const refuse = async (reason: string) => {
-        await ctx.storage.delete(file.storageId);
-        outcomes.push({ path: file.path, outcome: "refused", reason });
-      };
-      const relPath = sanitizeRelPath(file.path);
-      const hash = file.contentHash.toLowerCase();
-      if (!relPath) {
-        await refuse("path");
-        continue;
-      }
-      if (isJunkPath(relPath)) {
-        await refuse("junk");
-        continue;
-      }
-      const name = relPath.split("/").pop()!;
-      if (!INGEST_EXTENSIONS.has(extensionOf(name))) {
-        await refuse("type");
-        continue;
-      }
-      if (!SHA256_HEX.test(hash)) {
-        await refuse("hash");
-        continue;
-      }
-      if (stored.size === 0) {
-        await refuse("empty");
-        continue;
-      }
-      if (stored.size > MAX_FILE_BYTES) {
-        await refuse("size");
-        continue;
-      }
-      if (storedSha256Hex(stored.sha256) !== hash) {
-        await refuse("hash");
-        continue;
-      }
-      const key = await pageItemKey(ctx, relPath, hash);
-      if (key === null) {
-        await refuse("path_taken");
-        continue;
-      }
-      const fields = { ...uploadUpsertFields(relPath, stored.size, file.lastModifiedAt, hash), driveItemId: key };
-      const id = await upsertDiscovered(ctx, fields, groups, {
-        batchId: args.batchId,
-        now,
-        resumeMissingBytes: true,
-      });
-      if (id === null) {
-        // Same path, same bytes: already here. The upload is not needed.
-        await ctx.storage.delete(file.storageId);
-        alreadyHere += 1;
-        outcomes.push({ path: relPath, outcome: "already_here" });
-        continue;
-      }
-      const delay = extensionOf(name) === "pdf" ? pdfs++ * STAGED_PDF_SPACING_MS : 0;
-      await attachStored(ctx, await ctx.db.get(id), file.storageId, delay, groups);
-      added += 1;
-      outcomes.push({ path: relPath, outcome: "added" });
-    }
-    await changeBatch(ctx, args.batchId, { added, alreadyHere }, now, true);
-    // Up to ten files: schedule every pair group they touched.
-    await recomputeGroups(ctx, groups, MANY_ROWS);
+    const tally: StageTally = { added: 0, alreadyHere: 0, pdfs: 0, groups: new Set() };
+    const source: StageSource = { via: "page", admin: admin as Id<"users">, batch };
+    const outcomes: StageOutcome[] = [];
+    for (const file of args.files) outcomes.push(await stageOne(ctx, source, file, tally));
+    await changeBatch(ctx, args.batchId, { added: tally.added, alreadyHere: tally.alreadyHere }, Date.now(), true);
+    // Many files: schedule every pair group they touched.
+    await recomputeGroups(ctx, tally.groups, MANY_ROWS);
     return outcomes;
+  },
+});
+
+/** The uploader's path rule (its old route's): a client folder and more, or a scheme-named PD on its own. */
+function uploaderPathShape(relPath: string): boolean {
+  const segments = relPath.split("/");
+  return segments.length >= 2 || parsePdFilename(segments[0]!) !== null;
+}
+
+/**
+ * The uploader's batch for a run (2026-12-10): the batch with its run id
+ * when it sends one (made on first use), else the open quiet-gap batch.
+ */
+async function uploaderRunBatch(ctx: MutationCtx, batchKey: string | undefined, now: number): Promise<Id<"importBatches">> {
+  const key = batchKey?.trim().slice(0, 200);
+  if (!key) return await uploaderBatch(ctx, now);
+  const found = await ctx.db
+    .query("importBatches")
+    .withIndex("by_source_and_batchKey", (q) => q.eq("source", "uploader").eq("batchKey", key))
+    .first();
+  if (found) return found._id;
+  return await ctx.db.insert("importBatches", {
+    source: "uploader",
+    batchKey: key,
+    startedAt: now,
+    lastFileAt: now,
+    added: 0,
+    alreadyHere: 0,
+    failed: 0,
+    read: 0,
+    couldNotRead: 0,
+  });
+}
+
+const uploaderCheckStateValidator = v.union(
+  v.literal("here"),
+  v.literal("changed"),
+  v.literal("new"),
+  v.literal("in_deleted")
+);
+
+/** How far apart two modified times may be and still be the same file (file systems round them). */
+const SAME_MTIME_MS = 2_000;
+
+/**
+ * The uploader's check before it hashes or sends anything (/ingestion/check):
+ * matched by path (its key, "local:<path>"). "here" when the stored row has
+ * the same size and modified time, or the same hash when one is given, and
+ * it was read or is being read; "in_deleted" for the same file on the
+ * Deleted tab; "changed" for anything else at that path (other bytes, a
+ * file that could not be read, an upload that never finished); "new" for a
+ * path with no row.
+ */
+export const uploaderCheck = internalQuery({
+  args: { files: v.array(v.object({ path: v.string(), size: v.number(), mtime: v.number(), hash: v.optional(v.string()) })) },
+  returns: v.array(v.object({ path: v.string(), state: uploaderCheckStateValidator })),
+  handler: async (ctx, args) => {
+    const results: Array<{ path: string; state: Infer<typeof uploaderCheckStateValidator> }> = [];
+    for (const file of args.files.slice(0, HERE_CHECK_MAX)) {
+      const relPath = sanitizeRelPath(file.path);
+      const row = relPath
+        ? await ctx.db
+            .query("ingestionItems")
+            .withIndex("by_driveItemId", (q) => q.eq("driveItemId", `local:${relPath}`))
+            .unique()
+        : null;
+      if (!row) {
+        results.push({ path: file.path, state: "new" });
+        continue;
+      }
+      const hash = file.hash?.trim().toLowerCase();
+      const same = hash
+        ? row.contentHash === hash
+        : row.size === file.size && Math.abs(row.lastModifiedAt - file.mtime) < SAME_MTIME_MS;
+      const state = !same
+        ? "changed"
+        : onDeletedTab(row)
+          ? "in_deleted"
+          : row.status === "failed" || waitsForBytes(row)
+            ? "changed"
+            : "here";
+      results.push({ path: file.path, state });
+    }
+    return results;
+  },
+});
+
+/**
+ * The uploader's staging (/ingestion/stage): up to 50 files it uploaded
+ * through upload URLs (or whose bytes are already stored), into its run's
+ * batch, each through stageOne. "already_here" is the route's "unchanged".
+ */
+export const stageUploaderFiles = internalMutation({
+  args: {
+    batchKey: v.optional(v.string()),
+    files: v.array(
+      v.object({
+        path: v.string(),
+        size: v.number(),
+        mtime: v.number(),
+        hash: v.string(),
+        storageId: v.optional(v.string()),
+      })
+    ),
+  },
+  returns: v.array(stageOutcomeValidator),
+  handler: async (ctx, args) => {
+    const now = Date.now();
+    const batchId = await uploaderRunBatch(ctx, args.batchKey, now);
+    const tally: StageTally = { added: 0, alreadyHere: 0, pdfs: 0, groups: new Set() };
+    const outcomes: StageOutcome[] = [];
+    for (const file of args.files.slice(0, STAGE_FILES_MAX)) {
+      const storageId = file.storageId === undefined ? undefined : ctx.db.system.normalizeId("_storage", file.storageId);
+      if (file.storageId !== undefined && storageId === null) {
+        outcomes.push({ path: file.path, outcome: "refused", reason: "missing" });
+        continue;
+      }
+      outcomes.push(
+        await stageOne(
+          ctx,
+          { via: "uploader", batchId },
+          { path: file.path, lastModifiedAt: file.mtime, hash: file.hash, ...(storageId ? { storageId } : {}) },
+          tally
+        )
+      );
+    }
+    await changeBatch(ctx, batchId, { added: tally.added, alreadyHere: tally.alreadyHere }, now, true);
+    await recomputeGroups(ctx, tally.groups, MANY_ROWS);
+    return outcomes;
+  },
+});
+
+const importSkipReasonValidator = v.union(
+  v.literal("file_type"),
+  v.literal("too_large"),
+  v.literal("empty"),
+  v.literal("junk"),
+  v.literal("unreadable"),
+  v.literal("upload_failed"),
+  v.literal("refused"),
+  v.literal("in_deleted"),
+  v.literal("excluded_folder"),
+  v.literal("read_failed")
+);
+
+const importSkipInputValidator = v.object({
+  path: v.string(),
+  size: v.optional(v.number()),
+  reason: importSkipReasonValidator,
+  detail: v.optional(v.string()),
+});
+
+/**
+ * Records files a batch did not take in, with why (2026-12-10), and adds
+ * them to the batch's `skipped`. A path is stored as cleaned (or as sent,
+ * cut short, when nothing safe remains) and only ever shown back to an admin.
+ */
+async function recordSkips(
+  ctx: MutationCtx,
+  batchId: Id<"importBatches">,
+  skips: Array<Infer<typeof importSkipInputValidator>>
+): Promise<number> {
+  const now = Date.now();
+  let recorded = 0;
+  for (const skip of skips.slice(0, SKIPS_MAX)) {
+    const path = sanitizeRelPath(skip.path) ?? (skip.path.trim().slice(0, 1024) || "(no name)");
+    const name = path.split("/").pop() ?? path;
+    const itemKey = `local:${path}`;
+    const item =
+      skip.reason === "in_deleted"
+        ? await ctx.db
+            .query("ingestionItems")
+            .withIndex("by_driveItemId", (q) => q.eq("driveItemId", itemKey))
+            .unique()
+        : null;
+    await ctx.db.insert(
+      "importSkips",
+      definedFields({
+        batchId,
+        path,
+        name,
+        extension: extensionOf(name),
+        size: skip.size !== undefined && Number.isFinite(skip.size) && skip.size >= 0 ? skip.size : undefined,
+        reason: skip.reason,
+        detail: skip.detail?.trim().slice(0, 500) || undefined,
+        itemId: item?._id,
+        createdAt: now,
+      })
+    );
+    recorded += 1;
+  }
+  if (recorded > 0) {
+    const batch = await ctx.db.get(batchId);
+    if (batch) await ctx.db.patch(batchId, { skipped: (batch.skipped ?? 0) + recorded, lastFileAt: Math.max(batch.lastFileAt, now) });
+  }
+  return recorded;
+}
+
+/** Files the page did not take in, with why, for the caller's own batch. At most 200 at once. Admin only. */
+export const recordImportSkips = mutation({
+  args: { batchId: v.id("importBatches"), skips: v.array(importSkipInputValidator) },
+  returns: v.number(),
+  handler: async (ctx, args) => {
+    const admin = await assertAdmin(ctx);
+    await ownPageBatch(ctx, args.batchId, admin);
+    if (args.skips.length > SKIPS_MAX) domainError("INVALID_INPUT", `Record at most ${SKIPS_MAX} skipped files at once.`);
+    return await recordSkips(ctx, args.batchId, args.skips);
+  },
+});
+
+/** The uploader's skipped files (/ingestion/skips), into its run's batch. */
+export const recordUploaderSkips = internalMutation({
+  args: { batchKey: v.optional(v.string()), skips: v.array(importSkipInputValidator) },
+  returns: v.number(),
+  handler: async (ctx, args) => {
+    if (args.skips.length === 0) return 0;
+    const batchId = await uploaderRunBatch(ctx, args.batchKey, Date.now());
+    return await recordSkips(ctx, batchId, args.skips);
+  },
+});
+
+const importSkipRowValidator = v.object({
+  _id: v.id("importSkips"),
+  batchId: v.id("importBatches"),
+  path: v.string(),
+  name: v.string(),
+  extension: v.string(),
+  size: v.optional(v.number()),
+  reason: importSkipReasonValidator,
+  detail: v.optional(v.string()),
+  itemId: v.optional(v.id("ingestionItems")),
+  createdAt: v.number(),
+});
+
+/** The most skipped files one importSkips page returns. */
+const SKIPS_PAGE_MAX = 200;
+
+/**
+ * Files not taken in, newest first: one batch's, or every batch's when no
+ * batch is given. Admin only.
+ */
+export const importSkips = query({
+  args: { batchId: v.optional(v.id("importBatches")), paginationOpts: paginationOptsValidator },
+  returns: paginationResultValidator(importSkipRowValidator),
+  handler: async (ctx, args) => {
+    await assertAdmin(ctx);
+    const opts = boundedPage(args.paginationOpts, SKIPS_PAGE_MAX);
+    const batchId = args.batchId;
+    const result = batchId
+      ? await ctx.db
+          .query("importSkips")
+          .withIndex("by_batchId", (q) => q.eq("batchId", batchId))
+          .order("desc")
+          .paginate(opts)
+      : await ctx.db.query("importSkips").order("desc").paginate(opts);
+    return {
+      ...result,
+      page: result.page.map((row) =>
+        definedFields({
+          _id: row._id,
+          batchId: row.batchId,
+          path: row.path,
+          name: row.name,
+          extension: row.extension,
+          size: row.size,
+          reason: row.reason,
+          detail: row.detail,
+          itemId: row.itemId,
+          createdAt: row.createdAt,
+        })
+      ),
+    };
   },
 });
 
@@ -6933,6 +7505,8 @@ export const importActivity = query({
         read: v.number(),
         couldNotRead: v.number(),
         lastReadAt: v.optional(v.number()),
+        // 2026-12-10: files not taken in (importSkips).
+        skipped: v.number(),
       })
     )
   ),
@@ -6958,6 +7532,7 @@ export const importActivity = query({
           read: batch.read,
           couldNotRead: batch.couldNotRead,
           lastReadAt: batch.lastReadAt,
+          skipped: batch.skipped ?? 0,
         })
       );
     }
@@ -6981,6 +7556,8 @@ const historyRowValidator = v.object({
   alreadyHere: v.union(v.null(), v.number()),
   couldNotRead: v.union(v.null(), v.number()),
   notSent: v.number(),
+  // 2026-12-10: files not taken in, each listed by importSkips.
+  skipped: v.number(),
 });
 type HistoryRow = Infer<typeof historyRowValidator>;
 
@@ -7033,6 +7610,7 @@ async function legacySyncRuns(
       alreadyHere: null,
       couldNotRead: null,
       notSent: 0,
+      skipped: 0,
     });
   }
   const last = page.at(-1);
@@ -7082,6 +7660,7 @@ export const importHistory = query({
         alreadyHere: batch.alreadyHere,
         couldNotRead: batch.couldNotRead,
         notSent: batch.failed,
+        skipped: batch.skipped ?? 0,
       });
     }
     if (!batches.isDone) return { page, isDone: false, continueCursor: HISTORY_BATCHES + batches.continueCursor };
@@ -7719,6 +8298,56 @@ export const rebuildImportFinalPdCounts = internalMutation({
  * Recompute pairing for the given groups: the first two in this mutation,
  * then it schedules itself for the rest, so each run reads at most two groups.
  */
+/** How long after a read its group's recheck waits, so reads finishing together share one. */
+const PAIR_RECHECK_DELAY_MS = 30_000;
+/** A waiting recheck this far past due is taken as lost and scheduled again. */
+const PAIR_RECHECK_LOST_MS = 10 * 60_000;
+
+/**
+ * Schedules one recheck of each group a read touched (2026-12-10), unless
+ * one is already waiting for it.
+ */
+async function schedulePairRecheck(ctx: MutationCtx, groupKeys: Iterable<string>) {
+  const now = Date.now();
+  const due: string[] = [];
+  for (const groupKey of new Set(groupKeys)) {
+    const waiting = await ctx.db
+      .query("importPairRechecks")
+      .withIndex("by_groupKey", (q) => q.eq("groupKey", groupKey))
+      .first();
+    if (waiting && waiting.dueAt > now - PAIR_RECHECK_LOST_MS) continue;
+    if (waiting) await ctx.db.patch(waiting._id, { dueAt: now + PAIR_RECHECK_DELAY_MS });
+    else await ctx.db.insert("importPairRechecks", { groupKey, dueAt: now + PAIR_RECHECK_DELAY_MS });
+    due.push(groupKey);
+  }
+  if (due.length > 0) {
+    await ctx.scheduler.runAfter(PAIR_RECHECK_DELAY_MS, internal.ingestion.recheckPairGroups, { groupKeys: due });
+  }
+}
+
+/**
+ * The recheck schedulePairRecheck waits for: clears each group's waiting
+ * row, then recomputes it (two groups a run, like recomputePairs).
+ */
+export const recheckPairGroups = internalMutation({
+  args: { groupKeys: v.array(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const keys = [...new Set(args.groupKeys)];
+    for (const key of keys.slice(0, PAIR_GROUPS_PER_RUN)) {
+      const waiting = await ctx.db
+        .query("importPairRechecks")
+        .withIndex("by_groupKey", (q) => q.eq("groupKey", key))
+        .take(10);
+      for (const row of waiting) await ctx.db.delete(row._id);
+      await recomputePairGroup(ctx, key);
+    }
+    const rest = keys.slice(PAIR_GROUPS_PER_RUN);
+    if (rest.length > 0) await ctx.scheduler.runAfter(0, internal.ingestion.recheckPairGroups, { groupKeys: rest });
+    return null;
+  },
+});
+
 export const recomputePairs = internalMutation({
   args: { groupKeys: v.array(v.string()) },
   returns: v.null(),

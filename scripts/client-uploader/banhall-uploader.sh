@@ -15,9 +15,14 @@
 # Client/Fiscal year context — and dedupe against full-folder runs — is
 # preserved no matter which folder under Applications is chosen or passed.
 #
-# Uses only tools that ship with macOS: bash 3.2, find, shasum, curl, stat.
-# Configuration comes from uploader-config.json next to this script.
-# The only file written is upload-log.txt next to this script.
+# Uses only tools that ship with macOS: bash 3.2, find, shasum, curl, stat,
+# awk. Configuration comes from uploader-config.json next to this script.
+# The files written are upload-log.txt, skipped-files.csv and
+# upload-done-<server>.txt next to this script (and the remembered root in
+# uploader-config.json).
+#
+# A run asks Banhall first which files it already has (path, size and date
+# only), so a file Banhall has is never read. See "Import at scale" below.
 #
 # Everything above the BANHALL_UPLOADER_LIB_ONLY guard is definitions only, so
 # tests/run-tests.sh can source this file and call the functions directly.
@@ -28,7 +33,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG="$SCRIPT_DIR/uploader-config.json"
 LOG="$SCRIPT_DIR/upload-log.txt"
 
-ALLOWED_EXT=".docx .doc .pdf .txt .vtt"
+ALLOWED_EXT=".docx .doc .pdf .txt .vtt .xlsx .xls .csv"
 # How many "Labels:" rows the scan prints before collapsing the rest into one
 # "(and N more)" line: enough to confirm a pick, short enough for one screen.
 LABEL_ROW_CAP=5
@@ -36,7 +41,7 @@ MAX_BYTES=$((15 * 1024 * 1024))
 TEST_CAP=100
 
 APP_URL=""; KEY=""
-STAGED=0; SKIPPED=0; TOO_LARGE=0; FAILED=0
+STAGED=0; SKIPPED=0; TOO_LARGE=0; FAILED=0; EXCLUDED_COUNT=0; EXCLUDED_HIT=""
 LOG_STARTED=0; LOG_WRITTEN=0
 SCAN_WALKED=0; SCAN_LINK=0; SCAN_TEMP=0; SCAN_DOTFILE=0; SCAN_EXTENSION=0; SCAN_ERRORS=0
 
@@ -55,8 +60,15 @@ json_get() {
 save_root() {
   local esc
   esc="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
-  printf '{\n  "url": "%s",\n  "key": "%s",\n  "root": "%s"\n}\n' \
-    "$APP_URL" "$KEY" "$esc" > "$CONFIG"
+  # The optional settings ride along, so remembering a folder never drops them
+  # (freeUpSpace is a Windows setting; it is kept for a kit shared by both).
+  {
+    printf '{\n  "url": "%s",\n  "key": "%s",\n  "root": "%s"' "$APP_URL" "$KEY" "$esc"
+    [ -z "${EXCLUDE_FOLDERS_RAW:-}" ] || printf ',\n  "excludeFolders": "%s"' "$(json_escape "$EXCLUDE_FOLDERS_RAW")"
+    [ -z "${PARALLEL_RAW:-}" ] || printf ',\n  "parallel": %s' "$PARALLEL_RAW"
+    [ -z "${FREE_UP_SPACE_RAW:-}" ] || printf ',\n  "freeUpSpace": %s' "$FREE_UP_SPACE_RAW"
+    printf '\n}\n'
+  } > "$CONFIG"
 }
 
 # Native macOS folder chooser; falls back to typing a path when no GUI.
@@ -356,7 +368,7 @@ skip_reason() {
 # silently. Walking `-type f -o -type l` and classifying in the loop is what
 # makes every skip countable instead of invisible.
 collect_candidates() {
-  local root="$1" prefix="$2" f rel_local name reason errfile is_link
+  local root="$1" prefix="$2" f rel_local name reason errfile is_link code
   SCAN_WALKED=0; SCAN_LINK=0; SCAN_TEMP=0; SCAN_DOTFILE=0; SCAN_EXTENSION=0; SCAN_ERRORS=0
   : > "$EXTLIST"
   errfile="$(mktemp)"
@@ -376,8 +388,24 @@ collect_candidates() {
       temp) SCAN_TEMP=$((SCAN_TEMP + 1)) ;;
       dotfile) SCAN_DOTFILE=$((SCAN_DOTFILE + 1)) ;;
       extension) SCAN_EXTENSION=$((SCAN_EXTENSION + 1)) ;;
-      *) printf '%s\t%s\n' "$prefix$rel_local" "$f" >> "$FILELIST" ;;
+      *)
+        # Folders left out by name (template, archive, ...): listed, not sent.
+        EXCLUDED_HIT=""
+        [ -z "$EXCLUDE_FOLDERS" ] || find_excluded_folder "$rel_local" "$EXCLUDE_FOLDERS"
+        if [ -n "$EXCLUDED_HIT" ]; then
+          EXCLUDED_COUNT=$((EXCLUDED_COUNT + 1))
+          [ -z "${SKIPLIST:-}" ] || printf '%s\t\texcluded_folder\tfolder: %s\n' "$prefix$rel_local" "$EXCLUDED_HIT" >> "$SKIPLIST"
+        else
+          printf '%s\t%s\n' "$prefix$rel_local" "$f" >> "$FILELIST"
+        fi
+        continue
+        ;;
     esac
+    # Every file left out is listed with its reason when a skip list is kept.
+    if [ -n "${SKIPLIST:-}" ]; then
+      code="junk"; [ "$reason" = "extension" ] && code="file_type"
+      printf '%s\t\t%s\t%s\n' "$prefix$rel_local" "$code" "$reason" >> "$SKIPLIST"
+    fi
   done < <(find "$root" \( -type f -o -type l \) -print 2>"$errfile")
   SCAN_ERRORS="$(wc -l < "$errfile" | tr -d ' ')"
   rm -f "$errfile"
@@ -526,6 +554,346 @@ upload_one() {
   fi
 }
 
+# --- Import at scale ----------------------------------------------------------
+# The same protocol as the Windows uploader: ask Banhall which files it has
+# (/ingestion/check, path + size + date, 500 at a time), send only new or
+# changed files straight to storage through upload URLs (5 at a time), file
+# them (/ingestion/stage, 25 at a time), list every file left out
+# (/ingestion/skips and skipped-files.csv), and remember finished files in
+# upload-done-<server>.txt so a stopped run carries on. A server without
+# /ingestion/check gets the old one-file route (upload_one above).
+
+# Through upload URLs, PDFs and spreadsheets may be up to 50 MB, other types
+# 15 MB; the old route is 15 MB for all and takes the first five types only.
+# These match INGEST_EXTENSIONS, MAX_LARGE_FILE_BYTES and
+# LARGE_FILE_EXTENSIONS in convex/lib/ingestionClassify.ts; the harness fails
+# on drift.
+OLD_ROUTE_EXT=".docx .doc .pdf .txt .vtt"
+LARGE_EXT=".pdf .xlsx .xls .csv"
+LARGE_MAX_BYTES=$((50 * 1024 * 1024))
+PARALLEL=5
+# A folder whose name contains one of these (any case) is left out, unless
+# "excludeFolders" in uploader-config.json says otherwise ("none" = none).
+DEFAULT_EXCLUDE_FOLDERS="template, potential, archive"
+EXCLUDE_FOLDERS="$DEFAULT_EXCLUDE_FOLDERS"
+
+# Size limit in bytes for an extension; $2 is 1 through upload URLs.
+max_bytes_for() {
+  if [ "${2:-1}" = "1" ]; then
+    case " $LARGE_EXT " in *" $1 "*) echo "$LARGE_MAX_BYTES"; return ;; esac
+  fi
+  echo "$MAX_BYTES"
+}
+
+content_type_for() {
+  case "$1" in
+    .pdf) echo "application/pdf" ;;
+    .docx) echo "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ;;
+    .doc) echo "application/msword" ;;
+    .txt) echo "text/plain" ;;
+    .vtt) echo "text/vtt" ;;
+    .xlsx) echo "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ;;
+    .xls) echo "application/vnd.ms-excel" ;;
+    .csv) echo "text/csv" ;;
+    *) echo "application/octet-stream" ;;
+  esac
+}
+
+# The folder below the chosen one (in $1, a path relative to it) whose name
+# contains one of the comma-separated patterns in $2, any case; empty when
+# none. Folder segments only: a file named "archive notes.docx" is kept.
+# Pure bash (no forks): it runs once per file.
+excluded_folder_match() {
+  find_excluded_folder "$1" "$2"
+  printf '%s' "$EXCLUDED_HIT"
+}
+
+# The same, leaving the answer in EXCLUDED_HIT instead of printing it, so the
+# walk can call it once per file without a subshell.
+find_excluded_folder() {
+  local rel="$1" list="$2" dir seg pat hit="" restore_case=""
+  EXCLUDED_HIT=""
+  case "$rel" in */*) dir="${rel%/*}" ;; *) return 0 ;; esac
+  shopt -q nocasematch || { shopt -s nocasematch; restore_case=1; }
+  local IFS='/'
+  for seg in $dir; do
+    [ -n "$seg" ] || continue
+    IFS=','
+    for pat in $list; do
+      pat="${pat#"${pat%%[![:space:]]*}"}"; pat="${pat%"${pat##*[![:space:]]}"}"
+      [ -n "$pat" ] || continue
+      [ "$pat" = "none" ] && continue
+      if [[ "$seg" == *"$pat"* ]]; then hit="$seg"; break 2; fi
+    done
+    IFS='/'
+  done
+  [ -z "$restore_case" ] || shopt -u nocasematch
+  EXCLUDED_HIT="$hit"
+}
+
+# The plain words for a reason code, for skipped-files.csv.
+skip_reason_text() {
+  case "$1" in
+    file_type) echo "This type of file is not taken in" ;;
+    too_large) echo "Too large (over 15 MB, or 50 MB for PDFs and spreadsheets)" ;;
+    empty) echo "The file is empty" ;;
+    junk) echo "A system, temporary or link file" ;;
+    excluded_folder) echo "In a folder that is left out" ;;
+    unreadable) echo "Could not be read on this computer" ;;
+    read_failed) echo "Could not be read" ;;
+    upload_failed) echo "Could not be sent after 4 tries" ;;
+    refused) echo "Banhall refused it" ;;
+    in_deleted) echo "Deleted or rejected earlier in Banhall (it can be put back from Deleted)" ;;
+    *) echo "Not taken in" ;;
+  esac
+}
+
+# A JSON string body: backslashes and quotes escaped, tabs as \t.
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g'
+}
+
+# The JSON in file $1 as one token per line: "S<tab>string" (unescaped),
+# "P<tab>punctuation" for {}[]:, and "V<tab>value" for numbers, true, false
+# and null. Byte-wise (LC_ALL=C) so accented names pass through untouched.
+json_tokens() {
+  LC_ALL=C awk '
+    { buf = buf $0 "\n" }
+    END {
+      n = length(buf); i = 1
+      while (i <= n) {
+        c = substr(buf, i, 1)
+        if (c == "\"") {
+          s = ""; i++
+          while (i <= n) {
+            c = substr(buf, i, 1)
+            if (c == "\\") {
+              d = substr(buf, i + 1, 1)
+              if (d == "n" || d == "t" || d == "r") s = s " "
+              else if (d == "u") s = s "\\u"
+              else if (d != "b" && d != "f") s = s d
+              i += 2; continue
+            }
+            if (c == "\"") break
+            s = s c; i++
+          }
+          i++
+          gsub(/[\t\n\r]/, " ", s)
+          print "S\t" s
+          continue
+        }
+        if (index("{}[]:,", c) > 0) { print "P\t" c; i++; continue }
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") { i++; continue }
+        v = ""
+        while (i <= n) { c = substr(buf, i, 1); if (index(",}] \t\r\n", c) > 0) break; v = v c; i++ }
+        print "V\t" v
+      }
+    }' "$1"
+}
+
+# "path<tab>value" for every object in the JSON file $2 that has a "path",
+# where value is that object's field $1 (empty when absent).
+json_results() {
+  json_tokens "$2" | LC_ALL=C awk -F'\t' -v want="$1" '
+    $1 == "P" && $2 == "{" { p = ""; v = ""; hp = 0; key = ""; ex = 0; next }
+    $1 == "P" && $2 == "}" { if (hp) print p "\t" v; hp = 0; next }
+    $1 == "P" && $2 == ":" { ex = 1; next }
+    $1 == "P" { ex = 0; next }
+    { val = substr($0, 3)
+      if (ex) { if (key == "path") { p = val; hp = 1 } else if (key == want) v = val; ex = 0; key = "" }
+      else key = val }'
+}
+
+# The strings of the "urls" array in the JSON file $1, one per line.
+json_urls() {
+  json_tokens "$1" | LC_ALL=C awk -F'\t' '
+    $1 == "S" && !inarr && substr($0, 3) == "urls" { seen = 1; next }
+    seen && $1 == "P" && $2 == "[" { inarr = 1; seen = 0; next }
+    inarr && $1 == "P" && $2 == "]" { inarr = 0; next }
+    inarr && $1 == "S" { print substr($0, 3) }'
+}
+
+# The answers in $1 ("path<tab>value" lines) lined up with the sent lines in
+# $2 (path in the first column): each sent line gets a tab and its value,
+# matched by path, or by position when a path did not come back exactly as
+# sent and the counts agree.
+join_answers() {
+  LC_ALL=C awk -F'\t' '
+    FILENAME == ARGV[1] { rc++; r[rc] = $2; if (!($1 in m)) m[$1] = $2; next }
+    { sc++; line[sc] = $0; k[sc] = $1 }
+    END { for (i = 1; i <= sc; i++) { v = ""; if (k[i] in m) v = m[k[i]]; else if (rc == sc) v = r[i]; print line[i] "\t" v } }' "$1" "$2"
+}
+
+# The resume log for one server: one file per server URL, the same name the
+# Windows uploader uses.
+resume_log_name() {
+  local lower hex
+  lower="$(printf '%s' "${1%/}" | tr '[:upper:]' '[:lower:]')"
+  hex="$(printf '%s' "$lower" | shasum -a 256 2>/dev/null | cut -c1-10)"
+  [ -n "$hex" ] || hex="$(printf '%s' "$lower" | sha256sum | cut -c1-10)"
+  printf 'upload-done-%s.txt' "$hex"
+}
+
+# One resume-log line: path, size, date, outcome, server (JSON, like Windows).
+resume_line() {
+  printf '{"path":"%s","size":%s,"mtime":%s,"outcome":"%s","server":"%s"}\n' \
+    "$(json_escape "$1")" "$2" "$3" "$4" "$(json_escape "$5")"
+}
+
+# "path<tab>size<tab>mtime" (path JSON-escaped, as written) for every
+# finished file in the resume log $1 for server $2. A torn last line is
+# ignored. Finished: added, here, in_deleted, refused.
+resume_keys() {
+  [ -f "$1" ] || return 0
+  local want
+  want="\"server\":\"$(json_escape "$2")\"}"
+  LC_ALL=C awk -v want="$want" '
+    index($0, "{\"path\":\"") == 1 && substr($0, length($0) - length(want) + 1) == want {
+      rest = substr($0, 10)
+      j = 1; p = ""
+      while (j <= length(rest)) { c = substr(rest, j, 1); if (c == "\\") { p = p c substr(rest, j + 1, 1); j += 2; continue } if (c == "\"") break; p = p c; j++ }
+      tail = substr(rest, j)
+      if (match(tail, /^","size":[0-9]+,"mtime":-?[0-9]+,"outcome":"(added|here|in_deleted|refused)"/)) {
+        split(substr(tail, 1, RLENGTH), parts, /[:,]/)
+        printf "%s\t%s\t%s\n", p, parts[3], parts[5]
+      }
+    }' "$1"
+}
+
+# POST the JSON file $2 to route $1 with the bearer key; the answer goes to
+# file $3. Prints the HTTP status (000 for no answer). Tries 4 times when
+# there is no answer, a timeout, too many requests or a server error other
+# than 503.
+api_post() {
+  local route="$1" req="$2" resp="$3" status attempt
+  for attempt in 0 1 2 3; do
+    status="$(curl -sS -o "$resp" -w '%{http_code}' -X POST "$APP_URL$route" \
+      -H "Authorization: Bearer $KEY" \
+      -H "Content-Type: application/json; charset=utf-8" \
+      --data-binary @"$req" 2>/dev/null)" || status="000"
+    case "$status" in *[!0-9]*|"") status="000" ;; esac
+    case "$status" in
+      000|408|429|500|502|504) [ "$attempt" -lt 3 ] && sleep "${RETRY_UNIT:-1}" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s' "$status"
+}
+
+# Read file $1 for its hash, then post it to upload URL $2. One line to $4:
+# "ok<tab>hash<tab>size<tab>storageId", "unreadable<tab><tab>0<tab>", or
+# "fail<tab>hash<tab>size<tab>HTTP nnn".
+upload_bytes() {
+  local file="$1" url="$2" ctype="$3" out="$4" hash size body status sid
+  hash="$(sha256_of "$file")"
+  if [ -z "$hash" ]; then printf 'unreadable\t\t0\t\n' > "$out"; return 0; fi
+  size="$(file_size "$file")"
+  body="$out.body"
+  status="$(curl -sS -o "$body" -w '%{http_code}' -X POST "$url" \
+    -H "Content-Type: $ctype" --data-binary @"$file" 2>/dev/null)" || status="000"
+  case "$status" in *[!0-9]*|"") status="000" ;; esac
+  sid=""
+  [ "$status" = "200" ] && sid="$(sed -n 's/.*"storageId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$body" | head -1)"
+  rm -f "$body"
+  if [ -n "$sid" ]; then printf 'ok\t%s\t%s\t%s\n' "$hash" "$size" "$sid" > "$out"
+  else printf 'fail\t%s\t%s\tHTTP %s\n' "$hash" "$size" "$status" > "$out"; fi
+}
+
+# "12.3 MB" or "4.56 GB" for a byte count.
+format_mb() {
+  awk -v b="$1" 'BEGIN { if (b >= 1073741824) printf "%.2f GB", b / 1073741824; else printf "%.1f MB", b / 1048576 }'
+}
+
+# The progress line: files done of total, data sent of total, time left at
+# the rate so far (after 5 seconds and 1 MB).
+progress_line() {
+  awk -v df="$1" -v tf="$2" -v db="$3" -v tb="$4" -v el="$5" '
+    function mb(b) { if (b >= 1073741824) return sprintf("%.2f GB", b / 1073741824); return sprintf("%.1f MB", b / 1048576) }
+    BEGIN {
+      line = sprintf("Sent %d of %d files   %s of %s", df, tf, mb(db), mb(tb))
+      if (el >= 5 && db >= 1048576 && tb > db) {
+        s = (tb - db) / (db / el)
+        if (s < 60) left = sprintf("%d s", s + 0.999)
+        else { m = int(s / 60 + 0.999); if (m < 60) left = m " min"; else left = sprintf("%d h %02d min", int(m / 60), m % 60) }
+        line = line "   about " left " left"
+      }
+      print line
+    }'
+}
+
+# One CSV field, quoted.
+csv_field() { printf '"%s"' "$(printf '%s' "$1" | sed 's/"/""/g')"; }
+
+# skipped-files.csv next to this script, rewritten each run.
+write_skip_list() {
+  local csv="$SCRIPT_DIR/skipped-files.csv" rel size code detail
+  if [ ! -s "$SKIPLIST" ]; then rm -f "$csv" 2>/dev/null; return 1; fi
+  {
+    echo "Path,Size (bytes),Why it was not taken in,Reason code,Detail"
+    while IFS=$'\t' read -r rel size code detail; do
+      printf '%s,%s,%s,%s,%s\n' "$(csv_field "$rel")" "$size" "$(csv_field "$(skip_reason_text "$code")")" "$code" "$(csv_field "$detail")"
+    done < "$SKIPLIST"
+  } > "$csv" 2>/dev/null || return 1
+  return 0
+}
+
+# Send the skip-list lines not sent yet to Banhall, 200 at a time. Best
+# effort: skipped-files.csv lists them either way.
+send_skips() {
+  local total from req
+  total="$(wc -l < "$SKIPLIST" | tr -d ' ')"
+  while [ "$SKIPS_SENT" -lt "$total" ]; do
+    from=$((SKIPS_SENT + 1))
+    req="$WORK/skips.json"
+    sed -n "${from},$((from + 199))p" "$SKIPLIST" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+      LC_ALL=C awk -F'\t' -v bk="$BATCH_KEY" '
+        BEGIN { printf "{\"batchKey\":\"%s\",\"skips\":[", bk }
+        { printf "%s{\"path\":\"%s\",\"reason\":\"%s\"", (NR > 1 ? "," : ""), $1, $3
+          if ($2 != "") printf ",\"size\":%s", $2
+          if ($4 != "") printf ",\"detail\":\"%s\"", substr($4, 1, 300)
+          printf "}" }
+        END { print "]}" }' > "$req"
+    api_post /ingestion/skips "$req" "$WORK/skips-resp.json" >/dev/null
+    SKIPS_SENT=$((SKIPS_SENT + 200))
+    [ "$SKIPS_SENT" -le "$total" ] || SKIPS_SENT="$total"
+  done
+}
+
+# Stop a run the server or the network cut short. Finished files are in the
+# resume log already, so the next run carries on from there.
+abort_run() {
+  echo ""
+  case "$1" in
+    key)
+      echo "The access key in uploader-config.json is not valid."
+      echo "It may have been revoked. Contact the dev team for a new kit."
+      log_line "ABORTED	access key rejected	$2" ;;
+    unavailable)
+      echo "The server is not accepting uploads right now (HTTP 503)."
+      echo "Contact the dev team, then run this again."
+      log_line "ABORTED	server unavailable (HTTP 503)" ;;
+    network)
+      echo "Lost the connection to Banhall."
+      echo "Check the internet connection and run this again. Files already sent are skipped."
+      log_line "ABORTED	no connection	$2" ;;
+    *)
+      echo "Banhall answered with an error: $2"
+      echo "Run this again later. Files already sent are skipped. If it keeps happening, contact the dev team."
+      log_line "ABORTED	server error	$2" ;;
+  esac
+  write_skip_list && echo "Files not taken in so far are listed in $SCRIPT_DIR/skipped-files.csv"
+  pause_exit 1
+}
+
+abort_kind() {
+  case "$1" in
+    401|403) echo key ;;
+    503) echo unavailable ;;
+    000) echo network ;;
+    *) echo server ;;
+  esac
+}
+
 # tests/run-tests.sh sources this file to call the functions above. Everything
 # below runs the actual upload.
 if [ "${BANHALL_UPLOADER_LIB_ONLY:-0}" = "1" ]; then
@@ -539,6 +907,18 @@ fi
 APP_URL="$(json_get url)"; APP_URL="${APP_URL%/}"
 KEY="$(json_get key)"
 ROOT="$(json_get root)"
+# Optional settings: "excludeFolders" (a comma list, "none" for none) and
+# "parallel" (files sent at once, 1 to 6, default 5).
+EXCLUDE_FOLDERS_RAW="$(json_get excludeFolders)"
+if grep -q '"excludeFolders"' "$CONFIG"; then EXCLUDE_FOLDERS="$EXCLUDE_FOLDERS_RAW"; fi
+case "$(printf '%s' "$EXCLUDE_FOLDERS" | tr '[:upper:]' '[:lower:]' | tr -d ' ')" in none) EXCLUDE_FOLDERS="" ;; esac
+FREE_UP_SPACE_RAW="$(sed -nE 's/.*"freeUpSpace"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' "$CONFIG" | head -1)"
+PARALLEL_RAW="$(sed -nE 's/.*"parallel"[[:space:]]*:[[:space:]]*"?([0-9]+)"?.*/\1/p' "$CONFIG" | head -1)"
+if [ -n "$PARALLEL_RAW" ]; then
+  PARALLEL="$PARALLEL_RAW"
+  [ "$PARALLEL" -ge 1 ] || PARALLEL=1
+  [ "$PARALLEL" -le 6 ] || PARALLEL=6
+fi
 
 case "$APP_URL" in
   https://*) : ;;
@@ -643,14 +1023,16 @@ echo "Banhall document uploader"
 for r in "${ROOTS[@]}"; do
   echo "  Scanning (read-only): $r"
 done
-echo "  Uploading to:         $APP_URL/ingestion/upload"
+echo "  Sending to:           $APP_URL"
 echo ""
 
 FILELIST="$(mktemp)"
 EXTLIST="$(mktemp)"
 SCANLOG="$(mktemp)"
 SORTED="$(mktemp)"
-trap 'rm -f "$FILELIST" "$EXTLIST" "$SCANLOG" "$SORTED"' EXIT
+SKIPLIST="$(mktemp)"
+WORK="$(mktemp -d)"
+trap 'rm -f "$FILELIST" "$EXTLIST" "$SCANLOG" "$SORTED" "$SKIPLIST"; rm -rf "$WORK"' EXIT
 # The server reads clientName from the first path segment and fiscalYear from
 # the second (`Client/Fiscal year/…`): it rejects a one-segment path; it
 # accepts two but classifies the directory part alone, so the fiscal year is
@@ -692,7 +1074,7 @@ sort -u -t "$(printf '\t')" -k1,1 "$FILELIST" > "$SORTED"
 mv "$SORTED" "$FILELIST"
 COUNT="$(wc -l < "$FILELIST" | tr -d ' ')"
 
-echo "Found $COUNT document(s) (.docx/.doc/.pdf/.txt/.vtt)."
+echo "Found $COUNT document(s) (.docx/.doc/.pdf/.txt/.vtt/.xlsx/.xls/.csv)."
 
 # Show what the server will label the files with before asking for a y: the
 # client and fiscal-year folders with a count, never a document name. The same
@@ -704,6 +1086,10 @@ announce_labels < <(cut -f1 "$FILELIST")
 for r in ${UNANCHORED[@]+"${UNANCHORED[@]}"}; do
   warn_line "No \"Applications\" folder above $r - treating it as the corpus folder (client folders directly inside it)."
 done
+if [ "$EXCLUDED_COUNT" -gt 0 ]; then
+  echo "  Left out: $EXCLUDED_COUNT file(s) in folders whose name contains $EXCLUDE_FOLDERS. To send them, change \"excludeFolders\" in uploader-config.json."
+  log_line "EXCLUDED	$EXCLUDED_COUNT file(s) in folders named like: $EXCLUDE_FOLDERS"
+fi
 
 # A root with no Applications folder above it whose files would arrive
 # without Client and Fiscal-year folders, or that sits above an Applications
@@ -729,19 +1115,56 @@ if [ "$COUNT" -eq 0 ]; then
   pause_exit 0
 fi
 
+# Size and date of every file in one pass (names, sizes and dates only:
+# nothing is opened). META: rel<TAB>full<TAB>size<TAB>mtime in ms.
+META="$WORK/meta.tsv"
+if stat -f '%z' / >/dev/null 2>&1; then STAT_FMT=(-f '%z	%m	%N'); else STAT_FMT=(-c '%s	%Y	%n'); fi
+cut -f2 "$FILELIST" | tr '\n' '\0' | xargs -0 stat "${STAT_FMT[@]}" 2>/dev/null > "$WORK/stat.tsv" || true
+LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { sz[$3] = $1; mt[$3] = $2; next }
+  ($2 in sz) { printf "%s\t%s\t%s\t%s\n", $1, $2, sz[$2], mt[$2] * 1000 }' "$WORK/stat.tsv" "$FILELIST" > "$META"
+
+# Files finished in an earlier run (same path, size and date) are not even
+# asked about again.
+RESUME="$SCRIPT_DIR/$(resume_log_name "$APP_URL")"
+resume_keys "$RESUME" "$APP_URL" > "$WORK/done.tsv"
+cut -f1 "$META" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' > "$WORK/esc.txt"
+paste "$WORK/esc.txt" "$META" | LC_ALL=C awk -F'\t' -v out="$WORK/resumed.txt" '
+  FILENAME == ARGV[1] { done[$1 "\t" $2 "\t" $3] = 1; next }
+  (($1 "\t" $4 "\t" $5) in done) { n++; next }
+  { print $2 "\t" $3 "\t" $4 "\t" $5 }
+  END { print n + 0 > out }' "$WORK/done.tsv" - > "$WORK/meta2.tsv"
+mv "$WORK/meta2.tsv" "$META"
+RESUMED="$(cat "$WORK/resumed.txt")"
+[ "$RESUMED" -eq 0 ] || echo "$RESUMED file(s) were finished in an earlier run and are skipped."
+
+# Empty and too-large files are listed, not sent.
+LC_ALL=C awk -F'\t' -v large="$LARGE_EXT" -v big="$LARGE_MAX_BYTES" -v small="$MAX_BYTES" -v skips="$SKIPLIST" '
+  { name = $1; sub(/.*\//, "", name); ext = ""; if (match(name, /\.[^.]*$/)) ext = tolower(substr(name, RSTART))
+    lim = small; if (index(" " large " ", " " ext " ") > 0) lim = big
+    if ($3 == 0) { printf "%s\t%s\tempty\t\n", $1, $3 >> skips; next }
+    if ($3 > lim) { printf "%s\t%s\ttoo_large\t\n", $1, $3 >> skips; next }
+    print }' "$META" > "$WORK/meta2.tsv"
+mv "$WORK/meta2.tsv" "$META"
+COUNT="$(wc -l < "$META" | tr -d ' ')"
+
+if [ "$COUNT" -eq 0 ]; then
+  echo "Nothing new to send."
+  write_skip_list && echo "Files not taken in are listed in $SCRIPT_DIR/skipped-files.csv"
+  pause_exit 0
+fi
+
 # Big first runs: offer a small test batch so the review queue can be checked
-# before committing to a full historical ingestion. Re-running later uploads
-# the rest — already-sent files are skipped by the server.
+# before committing to a full historical ingestion. Re-running later sends
+# the rest; files already sent are skipped.
 if [ "$COUNT" -gt "$TEST_CAP" ]; then
   read -r -p "Upload ALL $COUNT, or just the first $TEST_CAP as a TEST batch? (a = all / t = test $TEST_CAP / n = cancel) " MODE || MODE=""
-  # Only an explicit answer proceeds — Enter, typos, and closed stdin all
+  # Only an explicit answer proceeds: Enter, typos, and closed stdin all
   # cancel. The dangerous option (everything) must never be the default.
   case "$MODE" in
     a|A|all|ALL) : ;;
     t|T|test|TEST)
-      CAPPED="$(mktemp)"
-      head -n "$TEST_CAP" "$FILELIST" > "$CAPPED"
-      mv "$CAPPED" "$FILELIST"
+      head -n "$TEST_CAP" "$META" > "$WORK/meta2.tsv"
+      mv "$WORK/meta2.tsv" "$META"
       echo "Test mode: uploading the first $TEST_CAP documents. Run again later and choose 'a' for the rest."
       ;;
     *) echo "Cancelled. Nothing was uploaded."; pause_exit 0 ;;
@@ -754,12 +1177,176 @@ else
   esac
 fi
 
-while IFS=$'\t' read -r REL FILE; do
-  upload_one "$REL" "$FILE"
-done < "$FILELIST"
+# One run id for the whole run, so Banhall lists it as one batch.
+BATCH_KEY="uploader-$(date -u +%Y%m%d-%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+log_line "RUN	$BATCH_KEY"
+ADDED=0; HERE=0; SKIPS_SENT=0
 
+# Ask first: which of these does Banhall already have? 500 at a time, by
+# path, size and date. STATES: rel<TAB>full<TAB>size<TAB>mtime<TAB>state.
+echo "Asking Banhall which of these it already has..."
+OLD_ROUTE=0
+STATES="$WORK/states.tsv"; : > "$STATES"
+split -l 500 "$META" "$WORK/chunk."
+CHECKED=0
+for chunk in "$WORK"/chunk.*; do
+  cut -f1,3,4 "$chunk" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+    LC_ALL=C awk -F'\t' 'BEGIN { printf "{\"files\":[" }
+      { printf "%s{\"path\":\"%s\",\"size\":%s,\"mtime\":%s}", (NR > 1 ? "," : ""), $1, $2, $3 }
+      END { print "]}" }' > "$WORK/check.json"
+  status="$(api_post /ingestion/check "$WORK/check.json" "$WORK/check-resp.json")"
+  if [ "$status" = "404" ] && [ "$CHECKED" -eq 0 ]; then OLD_ROUTE=1; break; fi
+  [ "$status" = "200" ] || abort_run "$(abort_kind "$status")" "check: HTTP $status"
+  json_results state "$WORK/check-resp.json" > "$WORK/answers.tsv"
+  join_answers "$WORK/answers.tsv" "$chunk" >> "$STATES"
+  CHECKED=$((CHECKED + $(wc -l < "$chunk" | tr -d ' ')))
+  printf '\r  Checked %s of %s' "$CHECKED" "$COUNT"
+done
+rm -f "$WORK"/chunk.*
 echo ""
-echo "Done. Uploaded: $STAGED   Skipped: $SKIPPED   Too large: $TOO_LARGE   Failed: $FAILED"
+
+if [ "$OLD_ROUTE" -eq 1 ]; then
+  # An older Banhall without the new routes: one file at a time through
+  # /ingestion/upload, which takes the first five types only, up to 15 MB.
+  echo "This Banhall server uses the older upload route: files go one at a time."
+  log_line "MODE	old upload route"
+  while IFS=$'\t' read -r REL FILE _size _mtime; do
+    case " $OLD_ROUTE_EXT " in
+      *" $(ext_of "$REL") "*) upload_one "$REL" "$FILE" </dev/null ;;
+      *) printf '%s\t%s\tfile_type\tthis Banhall server does not take this type yet\n' "$REL" "$_size" >> "$SKIPLIST" ;;
+    esac
+  done < "$META"
+  echo ""
+  echo "Done. Uploaded: $STAGED   Skipped: $SKIPPED   Too large: $TOO_LARGE   Failed: $FAILED"
+  write_skip_list && echo "Files not taken in are listed in $SCRIPT_DIR/skipped-files.csv"
+else
+  SEND="$WORK/to-send.tsv"; : > "$SEND"
+  IN_DELETED=0
+  while IFS=$'\t' read -r REL FILE SIZE MTIME STATE; do
+    case "$STATE" in
+      here)
+        HERE=$((HERE + 1))
+        resume_line "$REL" "$SIZE" "$MTIME" here "$APP_URL" >> "$RESUME" 2>/dev/null ;;
+      in_deleted)
+        IN_DELETED=$((IN_DELETED + 1))
+        printf '%s\t%s\tin_deleted\t\n' "$REL" "$SIZE" >> "$SKIPLIST"
+        resume_line "$REL" "$SIZE" "$MTIME" in_deleted "$APP_URL" >> "$RESUME" 2>/dev/null ;;
+      *) printf '%s\t%s\t%s\t%s\n' "$REL" "$FILE" "$SIZE" "$MTIME" >> "$SEND" ;;
+    esac
+  done < "$STATES"
+  TOTAL_FILES="$(wc -l < "$SEND" | tr -d ' ')"
+  TOTAL_BYTES="$(awk -F'\t' '{ s += $3 } END { printf "%.0f", s + 0 }' "$SEND")"
+  echo "Already in Banhall: $HERE   In Deleted in Banhall: $IN_DELETED   To send: $TOTAL_FILES ($(format_mb "$TOTAL_BYTES"))"
+  log_line "CHECKED	here $HERE	in_deleted $IN_DELETED	to_send $TOTAL_FILES"
+  send_skips
+
+  DONE_FILES=0; DONE_BYTES=0; STARTED=$SECONDS
+  if [ "$TOTAL_FILES" -gt 0 ]; then
+    echo "Sending $PARALLEL at a time. You can stop with Ctrl+C and run this again later to carry on."
+  fi
+  # Own prefix: a glob that also matched the to-send list would send twice.
+  split -l 25 "$SEND" "$WORK/part."
+  for chunk in "$WORK"/part.*; do
+    [ -f "$chunk" ] || continue
+    # The chunk's lines as an array, read line by line for bash 3.2.
+    ROWS=(); while IFS= read -r line; do ROWS[${#ROWS[@]}]="$line"; done < "$chunk"
+    PENDING=""; i=0; while [ "$i" -lt "${#ROWS[@]}" ]; do PENDING="$PENDING $i"; i=$((i + 1)); done
+    : > "$WORK/ok.tsv"
+    for round in 0 1 2 3; do
+      set -- $PENDING
+      [ "$#" -gt 0 ] || break
+      [ "$round" -eq 0 ] || sleep $(( ${RETRY_UNIT:-1} * (1 << (round - 1)) ))
+      printf '{"count":%s}' "$#" > "$WORK/url.json"
+      status="$(api_post /ingestion/upload-url "$WORK/url.json" "$WORK/url-resp.json")"
+      [ "$status" = "200" ] || abort_run "$(abort_kind "$status")" "upload-url: HTTP $status"
+      URLS=(); while IFS= read -r line; do URLS[${#URLS[@]}]="$line"; done < <(json_urls "$WORK/url-resp.json")
+      [ "${#URLS[@]}" -ge "$#" ] || abort_run server "upload-url: too few links"
+      # Read and send up to PARALLEL files at once, each to its own link.
+      j=0; running=0
+      for k in "$@"; do
+        IFS=$'\t' read -r REL FILE SIZE MTIME <<< "${ROWS[$k]}"
+        upload_bytes "$FILE" "${URLS[$j]}" "$(content_type_for "$(ext_of "$REL")")" "$WORK/res.$k" </dev/null &
+        j=$((j + 1)); running=$((running + 1))
+        if [ "$running" -ge "$PARALLEL" ]; then wait; running=0; fi
+      done
+      wait
+      PENDING=""
+      for k in "$@"; do
+        IFS=$'\t' read -r REL FILE SIZE MTIME <<< "${ROWS[$k]}"
+        IFS=$'\t' read -r kind hash rsize sid < "$WORK/res.$k"
+        case "$kind" in
+          ok) printf '%s\t%s\t%s\t%s\t%s\n' "$REL" "$rsize" "$MTIME" "$hash" "$sid" >> "$WORK/ok.tsv" ;;
+          unreadable)
+            printf '%s\t%s\tunreadable\t\n' "$REL" "$SIZE" >> "$SKIPLIST"
+            log_line "NOT_TAKEN	$REL	unreadable"
+            DONE_FILES=$((DONE_FILES + 1)); DONE_BYTES=$((DONE_BYTES + SIZE)) ;;
+          *)
+            if [ "$round" -lt 3 ]; then PENDING="$PENDING $k"
+            else
+              printf '%s\t%s\tupload_failed\t%s\n' "$REL" "$SIZE" "$sid" >> "$SKIPLIST"
+              log_line "NOT_TAKEN	$REL	upload_failed	$sid"
+              DONE_FILES=$((DONE_FILES + 1)); DONE_BYTES=$((DONE_BYTES + SIZE))
+            fi ;;
+        esac
+        rm -f "$WORK/res.$k"
+      done
+    done
+
+    # File what was sent, in one call.
+    if [ -s "$WORK/ok.tsv" ]; then
+      sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$WORK/ok.tsv" |
+        LC_ALL=C awk -F'\t' -v bk="$BATCH_KEY" 'BEGIN { printf "{\"batchKey\":\"%s\",\"files\":[", bk }
+          { printf "%s{\"path\":\"%s\",\"size\":%s,\"mtime\":%s,\"hash\":\"%s\",\"storageId\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2, $3, $4, $5 }
+          END { print "]}" }' > "$WORK/stage.json"
+      status="$(api_post /ingestion/stage "$WORK/stage.json" "$WORK/stage-resp.json")"
+      case "$status" in 401|403|503) abort_run "$(abort_kind "$status")" "stage: HTTP $status" ;; esac
+      if [ "$status" = "200" ]; then
+        json_results outcome "$WORK/stage-resp.json" > "$WORK/outcomes.tsv"
+        json_results reason "$WORK/stage-resp.json" > "$WORK/reasons.tsv"
+        join_answers "$WORK/outcomes.tsv" "$WORK/ok.tsv" > "$WORK/staged1.tsv"
+        join_answers "$WORK/reasons.tsv" "$WORK/ok.tsv" | cut -f6 > "$WORK/staged2.tsv"
+        paste "$WORK/staged1.tsv" "$WORK/staged2.tsv" > "$WORK/staged.tsv"
+      else
+        awk -F'\t' -v s="$status" '{ print $0 "\t\tcould not be filed: HTTP " s }' "$WORK/ok.tsv" > "$WORK/staged.tsv"
+      fi
+      while IFS=$'\t' read -r REL SIZE MTIME _hash _sid OUTCOME REASON; do
+        case "$OUTCOME" in
+          staged)
+            ADDED=$((ADDED + 1)); log_line "STAGED	$REL"
+            resume_line "$REL" "$SIZE" "$MTIME" added "$APP_URL" >> "$RESUME" 2>/dev/null ;;
+          unchanged)
+            HERE=$((HERE + 1)); log_line "HERE	$REL"
+            resume_line "$REL" "$SIZE" "$MTIME" here "$APP_URL" >> "$RESUME" 2>/dev/null ;;
+          in_deleted|refused)
+            printf '%s\t%s\t%s\t%s\n' "$REL" "$SIZE" "$OUTCOME" "$REASON" >> "$SKIPLIST"
+            log_line "NOT_TAKEN	$REL	$OUTCOME	$REASON"
+            resume_line "$REL" "$SIZE" "$MTIME" "$OUTCOME" "$APP_URL" >> "$RESUME" 2>/dev/null ;;
+          *)
+            printf '%s\t%s\tupload_failed\t%s\n' "$REL" "$SIZE" "${REASON:-no answer for this file}" >> "$SKIPLIST"
+            log_line "NOT_TAKEN	$REL	upload_failed	$REASON" ;;
+        esac
+        DONE_FILES=$((DONE_FILES + 1)); DONE_BYTES=$((DONE_BYTES + SIZE))
+      done < "$WORK/staged.tsv"
+    fi
+    printf '\r%-79s' "$(progress_line "$DONE_FILES" "$TOTAL_FILES" "$DONE_BYTES" "$TOTAL_BYTES" "$((SECONDS - STARTED))")"
+    rm -f "$chunk"
+  done
+  [ "$TOTAL_FILES" -eq 0 ] || echo ""
+  send_skips
+
+  NOT_TAKEN="$(wc -l < "$SKIPLIST" | tr -d ' ')"
+  echo ""
+  if write_skip_list; then
+    echo "Done. Added: $ADDED   Already there: $HERE   Not taken in: $NOT_TAKEN (listed in $SCRIPT_DIR/skipped-files.csv)"
+  else
+    echo "Done. Added: $ADDED   Already there: $HERE   Not taken in: $NOT_TAKEN"
+  fi
+  if [ "$NOT_TAKEN" -gt 0 ]; then
+    cut -f3 "$SKIPLIST" | sort | uniq -c | sort -k1,1nr | while read -r n code; do
+      echo "  $(skip_reason_text "$code"): $n"
+    done
+  fi
+fi
 if [ "$LOG_WRITTEN" -eq 1 ]; then
   echo "A log was saved to upload-log.txt next to this script."
 else

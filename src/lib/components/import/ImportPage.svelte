@@ -30,6 +30,15 @@
   out (ImportBrainCheck). A file's name, or Open in its menu, opens the file
   view (ImportFilePanel), held here for every row.
 
+  Import at scale (2026-12-10): a pick is read before anything is sent
+  (importPick.ts). A folder of companies asks which company folders go in;
+  a folder or files below company level ask which company they are from
+  (ImportPickDialog). "Folders" in Add files uses the browser's folder
+  access where it has it, so a stopped run can carry on from the same
+  folder ("Resume the run" on the status line). Files not taken in are
+  listed with their reasons (ImportSkipsDialog), from the status line and
+  from History.
+
   Final PD progress (2026-11-17, a client meeting): above each tab's own
   content, "312 of 1,040 final PDs approved" with a thin bar and the note
   that the total is the final PDs added so far; it opens the breakdown by
@@ -62,7 +71,32 @@
   import { canSelect } from "./importEdit";
   import { IMPORT_TOAST } from "./importActions";
   import { importUploads, type AddCallbacks } from "./importUploads.svelte";
-  import type { IntakeFile } from "./importIntake";
+  import { cleanIntake, leftOutText, sortIntake, type IntakeFile } from "./importIntake";
+  import ImportPickDialog from "./ImportPickDialog.svelte";
+  import ImportSkipsDialog from "./ImportSkipsDialog.svelte";
+  import {
+    canPickFolders,
+    checklistFromSaved,
+    checklistToSaved,
+    mayReadFolder,
+    needsChecklist,
+    needsCompany,
+    pickFolder,
+    planPick,
+    readPick,
+    walkFolderHandle,
+    type ChecklistAnswer,
+    type CompanyAnswer,
+    type FolderHandle,
+    type PickRoot,
+  } from "./importPick";
+  import {
+    generateImportUploadUrlsRef,
+    importFilesHereRef,
+    recordImportSkipsRef,
+    stageImportFilesRef,
+  } from "./importContract";
+  import type { SkipEntry } from "./importSkips";
   import { userErrorMessage } from "$lib/errors";
   import {
     filesFromCompaniesText,
@@ -192,17 +226,19 @@
 
   // ─── Adding files ───────────────────────────────────────────────────────
   const client = useConvexClient();
-  const generateUploadUrl = useMutation(api.ingestion.generateUploadUrl);
+  const uploadUrls = useMutation(generateImportUploadUrlsRef);
   const startBatch = useMutation(api.ingestion.startImportBatch);
-  const stage = useMutation(api.ingestion.stageImportFiles);
+  const stage = useMutation(stageImportFilesRef);
+  const recordSkips = useMutation(recordImportSkipsRef);
   const finish = useMutation(api.ingestion.finishImportBatch);
   const reopen = useMutation(api.ingestion.reopenImportBatch);
   onMount(() => {
     importUploads.connect({
-      filesHere: (hashes) => client.query(api.ingestion.importFilesHere, { hashes }),
+      filesHere: (files) => client.query(importFilesHereRef, { files }),
       startBatch: (args) => startBatch(args),
-      generateUploadUrl: () => generateUploadUrl({}),
+      uploadUrls: (count) => uploadUrls({ count }),
       stage: (args) => stage(args),
+      recordSkips: (args) => recordSkips(args),
       finish: (args) => finish(args),
       reopen: (args) => reopen(args),
       // Looked up at each call, so a test can stand in for the network.
@@ -213,7 +249,6 @@
   // while files are sent after this page unmounts.
 
   const uploadCallbacks: AddCallbacks = {
-    onLeftOut: (text) => toast(text, IMPORT_TOAST),
     // The person's own files are in: show what just arrived.
     onFirstAdded: () => {
       onlyToCheck = false;
@@ -222,13 +257,103 @@
     onError: (error) => toast.error(userErrorMessage(error, "The files could not be added."), IMPORT_TOAST),
   };
 
-  /** Dropped or picked files: To review, the sheet in view, and this tab sends them. */
-  function addFiles(files: IntakeFile[]) {
+  type PickSource = { handle?: FolderHandle | null; folderName?: string | null; resume?: boolean };
+
+  // ─── What a pick is (2026-12-10) ────────────────────────────────────────
+  let pickOpen = $state(false);
+  let pickRoots = $state.raw<PickRoot[]>([]);
+  let pickSource: PickSource = {};
+  /** The next pick carries on the kept run (Resume, where the folder was not kept). */
+  let resumeNext = false;
+
+  /** Dropped or picked files: read the pick, ask what the folders cannot say, then send. */
+  function takeIn(files: IntakeFile[], source: PickSource = {}) {
+    const { files: clean } = cleanIntake(files);
+    if (clean.length === 0) return;
+    const roots = readPick(clean);
+    const folderName = source.folderName ?? (roots.length === 1 && roots[0]!.name ? roots[0]!.name : null);
+    if (source.resume) {
+      const plan = importUploads.saved?.plan;
+      send(roots, checklistFromSaved(plan?.checklist), plan?.answer ?? null, { ...source, folderName });
+      return;
+    }
+    if (needsChecklist(roots) || needsCompany(roots)) {
+      pickSource = { ...source, folderName };
+      pickRoots = roots;
+      pickOpen = true;
+      return;
+    }
+    send(roots, null, null, { ...source, folderName });
+  }
+
+  function send(roots: PickRoot[], checklist: ChecklistAnswer | null, answer: CompanyAnswer | null, source: PickSource) {
+    const { files: planned, excluded } = planPick(roots, checklist, answer);
+    const sorted = sortIntake(planned);
+    const skips: SkipEntry[] = source.resume
+      ? []
+      : [...sorted.skips, ...excluded.map((entry) => ({ path: entry.path, size: entry.file.size, reason: "excluded_folder" as const }))];
+    if (sorted.add.length === 0 && skips.length === 0) return;
+    const left = source.resume ? null : leftOutText(sorted.leftOut);
+    if (left) toast(left, IMPORT_TOAST);
     if (tab !== "review") selectTab("review", false);
     search = "";
     settled = null;
-    void importUploads.add(files, uploadCallbacks);
+    void importUploads.add(
+      {
+        files: sorted.add,
+        skips,
+        plan: { roots: roots.map((root) => ({ name: root.name, kind: root.kind })), checklist: checklistToSaved(checklist), answer },
+        folderName: source.folderName ?? null,
+        handle: source.handle ?? null,
+        resume: source.resume ?? false,
+      },
+      uploadCallbacks
+    );
   }
+
+  /** Dropped or picked files (a drop, Files, or the one-folder input). */
+  function addFiles(files: IntakeFile[]) {
+    const resume = resumeNext;
+    resumeNext = false;
+    takeIn(files, { resume });
+  }
+
+  async function walkAndTakeIn(handle: FolderHandle, resume: boolean) {
+    importUploads.reading(0);
+    let files: IntakeFile[] = [];
+    try {
+      files = await walkFolderHandle(handle, (count) => importUploads.reading(count));
+    } finally {
+      importUploads.reading(null);
+    }
+    takeIn(files, { handle, folderName: handle.name, resume });
+  }
+
+  /** "Folders": the browser's folder access, where it has it. */
+  async function chooseFolders(): Promise<boolean> {
+    if (!canPickFolders()) return false;
+    const resume = resumeNext;
+    resumeNext = false;
+    const handle = await pickFolder();
+    if (handle) await walkAndTakeIn(handle, resume);
+    return true;
+  }
+
+  /** "Resume the run": the kept folder when the browser still lets the page read it, else the same folder picked again. */
+  async function resumeRun() {
+    const saved = importUploads.saved;
+    if (!saved) return;
+    if (saved.handle && (await mayReadFolder(saved.handle))) {
+      await walkAndTakeIn(saved.handle, true);
+      return;
+    }
+    resumeNext = true;
+    toast(`Pick ${saved.folderName ? `"${saved.folderName}"` : "the same folder"} again to carry on.`, IMPORT_TOAST);
+    if (!(await chooseFolders())) document.querySelector<HTMLInputElement>("[data-import-folder-input]")?.click();
+  }
+
+  // ─── Files not taken in (2026-12-10) ────────────────────────────────────
+  let skipsOpen = $state(false);
 
   function selectTab(next: PageTab, focus: boolean) {
     if (next !== tab) selection.setOn(false);
@@ -255,7 +380,7 @@
 <WorkspaceChrome title="Import" count={denied ? null : note} panel="flush" viewAsGate="admin">
   {#snippet actions()}
     {#if !denied && !loading}
-      <ImportHeaderActions onFiles={addFiles} />
+      <ImportHeaderActions onFiles={addFiles} onChooseFolders={chooseFolders} />
     {/if}
   {/snippet}
   {#if denied}
@@ -295,7 +420,11 @@
             onSelectChange={(on) => selection.setOn(on)}
           />
           {#if tab === "review"}
-            <ImportStatusLine onRetry={() => void importUploads.retry(uploadCallbacks)} />
+            <ImportStatusLine
+              onRetry={() => void importUploads.retry(uploadCallbacks)}
+              onSeeSkips={() => (skipsOpen = true)}
+              onResume={() => void resumeRun()}
+            />
           {/if}
           {#if tab === "review" || tab === "approved"}
             <ImportApprovalLine />
@@ -323,6 +452,17 @@
       <ImportSelectionBar {selection} tab={sheetTab} />
     {/if}
     <ImportDropZone anchor={pageRoot} onFiles={addFiles} />
+    <ImportPickDialog
+      bind:open={pickOpen}
+      roots={pickRoots}
+      onDone={({ checklist, answer }) => send(pickRoots, checklist, answer, pickSource)}
+    />
+    <ImportSkipsDialog
+      bind:open={skipsOpen}
+      entries={importUploads.skips}
+      canTryAgain={importUploads.failed.length > 0 && !importUploads.busy}
+      onTryAgain={() => void importUploads.retry(uploadCallbacks)}
+    />
     <ImportFilePanel
       id={openFile}
       fileIds={panelFileIds}

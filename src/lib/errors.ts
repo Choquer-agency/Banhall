@@ -82,6 +82,7 @@ export const HANDLED_REFUSAL_CODES: ReadonlySet<string> = new Set([
 export function isHandledRefusalLog(line: string): boolean {
   const call = /^\[CONVEX [QMA?]\(([^)]*)\)\]/.exec(line);
   if (!call) return false;
+  if (QUIET_FAILURE_FUNCTIONS.has(call[1])) return true;
   const code = userErrorCode(new Error(line));
   if (code === null) return false;
   return HANDLED_REFUSAL_CODES.has(code) || HANDLED_REFUSAL_FUNCTIONS.has(call[1]);
@@ -117,6 +118,22 @@ export const HANDLED_REFUSAL_FUNCTIONS: ReadonlySet<string> = new Set([
   "ingestion:approveItem",
   // Get the uploader dialog explains missing deployment config inline.
   "ingestion:getUploaderConfig",
+]);
+
+/**
+ * Functions whose every failure, with a domain code or not, the caller
+ * shows in its own place (2026-12-10, import at scale). The Import file
+ * view says "The text could not be loaded." in its panel, and the Import
+ * sender lists a file it could not check, send or stage under "Not taken
+ * in" with its reason, so none of them is an app error.
+ */
+export const QUIET_FAILURE_FUNCTIONS: ReadonlySet<string> = new Set([
+  "ingestion:sheetFile",
+  "ingestion:sheetFileText",
+  "ingestion:importFilesHere",
+  "ingestion:generateImportUploadUrls",
+  "ingestion:stageImportFiles",
+  "ingestion:recordImportSkips",
 ]);
 
 /** The `reason` detail a domain error carries (for example "DRAFT_COMPLETE"), if any. */

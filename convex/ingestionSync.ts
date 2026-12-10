@@ -28,6 +28,7 @@ import { requireGraphConfigured, type GraphConfig } from "./lib/providerConfig";
 import {
   INGEST_EXTENSIONS,
   MAX_FILE_BYTES,
+  SPREADSHEET_MAX_ROWS,
   classify,
   extensionOf,
   isJunkPath,
@@ -167,7 +168,11 @@ export async function extractText(
 ): Promise<{ text?: string; note?: string }> {
   // The import keeps up to MAX_TEXT_BYTES, as before the shared reader;
   // finishExtraction cuts it to bytes and notes the cut.
-  const reading = await readFileOnServer(new Uint8Array(bytes), fileName, { maxChars: MAX_TEXT_BYTES, word: "plain" });
+  const reading = await readFileOnServer(new Uint8Array(bytes), fileName, {
+    maxChars: MAX_TEXT_BYTES,
+    word: "plain",
+    spreadsheetMaxRows: SPREADSHEET_MAX_ROWS,
+  });
   if (reading.failed) throw new Error(reading.note ?? "The file could not be read");
   return { text: reading.text, ...(reading.note ? { note: reading.note } : {}) };
 }
@@ -526,10 +531,9 @@ export const extractUploadedItem = internalAction({
       const blob = await ctx.storage.get(item.storageId);
       if (!blob) throw new Error("Stored bytes not found");
       const bytes = await blob.arrayBuffer();
+      // markItemProcessed schedules the group's recheck (shared with the
+      // other reads that finish in it meanwhile).
       await finishExtraction(ctx, item._id, item.storageId, bytes, item.name, item.contentHash);
-      await ctx.runMutation(internal.ingestion.recomputePairs, {
-        groupKeys: [item.pairGroupKey],
-      });
     } catch (err) {
       // markItemFailed recomputes the pair group itself, so a failed
       // extraction still surfaces its gap (e.g. lone-PD missing_transcript).

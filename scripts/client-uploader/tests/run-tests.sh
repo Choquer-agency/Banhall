@@ -81,7 +81,7 @@ mkdir -p "$CORPUS/Client Ünïcode/Fiscal 2024"
 echo f > "$CORPUS/Client Ünïcode/Fiscal 2024/résumé.pdf"
 
 ZERO="$TMP/zero"; mkdir -p "$ZERO"
-echo x > "$ZERO/notes.md"; echo x > "$ZERO/readme.md"; echo x > "$ZERO/data.csv"
+echo x > "$ZERO/notes.md"; echo x > "$ZERO/readme.md"; echo x > "$ZERO/data.json"
 
 EMPTY="$TMP/empty"; mkdir -p "$EMPTY"
 
@@ -135,7 +135,7 @@ case_zero_diagnostics() {
    expect "dotfile" "Skipped - dotfile: 0" "$(echo "$block" | sed -n 4p)"
    expect "extension" "Skipped - extension: 3" "$(echo "$block" | sed -n 5p)"
    expect "errors" "Access errors: 0" "$(echo "$block" | sed -n 6p)"
-   expect "extensions" "Extensions seen: .md (2), .csv (1)" "$(echo "$block" | sed -n 7p)"
+   expect "extensions" "Extensions seen: .md (2), .json (1)" "$(echo "$block" | sed -n 7p)"
    expect "onedrive" "Under OneDrive sync root: no" "$(echo "$block" | sed -n 8p)") | head -1
 }
 check "AC1 zero-result block reports walked, per-reason skips, extensions, OneDrive" case_zero_diagnostics
@@ -635,6 +635,154 @@ case_exec_anchored_stray_not_refused() {
    expect "prompt reached, cancelled on EOF" 1 "$(printf '%s' "$RUN_OUT" | grep -c 'Cancelled\. Nothing was uploaded' | tr -d ' ')") | head -1
 }
 check "executed an anchored root with a stray file directly inside Applications is not refused and reaches the prompt" case_exec_anchored_stray_not_refused
+
+# --- import at scale: file rules match the server ---------------------------
+# The server's list is INGEST_EXTENSIONS in convex/lib/ingestionClassify.ts.
+# These cases fail when the uploader and the server drift apart.
+CLASSIFY="$REPO/convex/lib/ingestionClassify.ts"
+# The ".ext" list of the Set constant $1 in the TypeScript file $2, sorted,
+# with spreads of earlier sets ("...SPREADSHEET_EXTENSIONS") resolved.
+server_set() {
+  awk -v want="$1" '
+    { buf = buf $0 "\n" }
+    END {
+      while (match(buf, /const [A-Z_]+[^=;]*= *new Set\(\[[^]]*\]/)) {
+        chunk = substr(buf, RSTART, RLENGTH); buf = substr(buf, RSTART + RLENGTH)
+        name = chunk; sub(/^const /, "", name); sub(/[^A-Z_].*$/, "", name)
+        body = chunk; sub(/^[^[]*\[/, "", body); sub(/\]$/, "", body)
+        out = ""; n = split(body, parts, ",")
+        for (i = 1; i <= n; i++) {
+          p = parts[i]; gsub(/[ \t\n"]/, "", p)
+          if (p == "") continue
+          if (substr(p, 1, 3) == "...") out = out sets[substr(p, 4)]; else out = out "." tolower(p) "\n"
+        }
+        sets[name] = out
+      }
+      printf "%s", sets[want]
+    }' "$2" | LC_ALL=C sort | tr '\n' ' '
+}
+server_mb() {
+  sed -nE "s/.*[^A-Z_]$1[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*\*[[:space:]]*1024[[:space:]]*\*[[:space:]]*1024.*/\1/p" "$2" | head -1
+}
+case_scale_ext_drift() {
+  expect "extensions" "$(server_set INGEST_EXTENSIONS "$CLASSIFY")" "$(printf '%s\n' $ALLOWED_EXT | LC_ALL=C sort | tr '\n' ' ')"
+}
+check "scale the uploader's file types match INGEST_EXTENSIONS in ingestionClassify.ts" case_scale_ext_drift
+
+# Once the server takes spreadsheets it must also name the 50 MB limit and
+# the types allowed it; both have to match the uploader.
+case_scale_limit_drift() {
+  local small large
+  small="$(server_mb MAX_FILE_BYTES "$CLASSIFY")"
+  [ -n "$small" ] || { echo "MAX_FILE_BYTES not found"; return 0; }
+  [ "$((small * 1024 * 1024))" = "$MAX_BYTES" ] || { echo "MAX_FILE_BYTES is $small MB, the uploader has $MAX_BYTES bytes"; return 0; }
+  case " $(server_set INGEST_EXTENSIONS "$CLASSIFY") " in *" .xlsx "*) ;; *) return 0 ;; esac
+  large="$(server_mb MAX_LARGE_FILE_BYTES "$CLASSIFY")"
+  (expect "MAX_LARGE_FILE_BYTES" "$LARGE_MAX_BYTES" "$((${large:-0} * 1024 * 1024))"
+   expect "LARGE_FILE_EXTENSIONS" "$(server_set LARGE_FILE_EXTENSIONS "$CLASSIFY")" "$(printf '%s\n' $LARGE_EXT | LC_ALL=C sort | tr '\n' ' ')") | head -1
+}
+check "scale the size limits and the 50 MB types match ingestionClassify.ts" case_scale_limit_drift
+
+case_scale_drift_reader() {
+  printf '%s\n' 'export const SPREADSHEET_EXTENSIONS: ReadonlySet<string> = new Set(["xlsx", "xls", "csv"]);' \
+    'export const INGEST_EXTENSIONS: ReadonlySet<string> = new Set([' '  "docx",' '  "pdf",' '  ...SPREADSHEET_EXTENSIONS,' ']);' \
+    'export const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;' > "$TMP/classify-sample.ts"
+  (expect "ingest" ".csv .docx .pdf .xls .xlsx " "$(server_set INGEST_EXTENSIONS "$TMP/classify-sample.ts")"
+   expect "large MB" 50 "$(server_mb MAX_LARGE_FILE_BYTES "$TMP/classify-sample.ts")") | head -1
+}
+check "scale the drift reader resolves spreads in a multi-line Set" case_scale_drift_reader
+
+case_scale_limits() {
+  (expect "pdf through upload URLs" 52428800 "$(max_bytes_for .pdf 1)"
+   expect "csv through upload URLs" 52428800 "$(max_bytes_for .csv 1)"
+   expect "docx through upload URLs" 15728640 "$(max_bytes_for .docx 1)"
+   expect "pdf on the old route" 15728640 "$(max_bytes_for .pdf 0)"
+   expect "old route types" ".docx .doc .pdf .txt .vtt" "$OLD_ROUTE_EXT") | head -1
+}
+check "scale size limits: 50 MB for PDFs and spreadsheets through upload URLs, 15 MB otherwise" case_scale_limits
+
+# --- import at scale: helpers -------------------------------------------------
+case_scale_json_results() {
+  printf '%s' '{"results":[{"path":"Société \"A\"/2026/x.pdf","state":"here"},{"state":"new","path":"B/1/y.pdf"},{"path":"C","outcome":"refused","reason":"Bad, very bad"}]}' > "$TMP/r.json"
+  (expect "first" "$(printf 'Société "A"/2026/x.pdf\there')" "$(json_results state "$TMP/r.json" | sed -n 1p)"
+   expect "key order" "$(printf 'B/1/y.pdf\tnew')" "$(json_results state "$TMP/r.json" | sed -n 2p)"
+   expect "reason with a comma" "$(printf 'C\tBad, very bad')" "$(json_results reason "$TMP/r.json" | sed -n 3p)") | head -1
+}
+check "scale json_results reads path and one field from every answer" case_scale_json_results
+
+case_scale_join_answers() {
+  printf 'b\there\na\tnew\n' > "$TMP/ans.tsv"; printf 'a\tA\nb\tB\n' > "$TMP/sent.tsv"
+  printf 'x\there\ny\tnew\n' > "$TMP/ans2.tsv"
+  printf 'x\there\n' > "$TMP/ans3.tsv"
+  (expect "by path" "$(printf 'a\tA\tnew\nb\tB\there')" "$(join_answers "$TMP/ans.tsv" "$TMP/sent.tsv")"
+   expect "by position" "$(printf 'a\tA\there\nb\tB\tnew')" "$(join_answers "$TMP/ans2.tsv" "$TMP/sent.tsv")"
+   expect "no guess" "$(printf 'a\tA\t\nb\tB\t')" "$(join_answers "$TMP/ans3.tsv" "$TMP/sent.tsv")") | head -1
+}
+check "scale answers are matched by path, then by position when the counts agree" case_scale_join_answers
+
+case_scale_json_urls() {
+  printf '%s' '{"urls":["https://a.convex.cloud/u/1","https://a.convex.cloud/u/2"]}' > "$TMP/u.json"
+  expect "urls" "$(printf 'https://a.convex.cloud/u/1\nhttps://a.convex.cloud/u/2')" "$(json_urls "$TMP/u.json")"
+}
+check "scale json_urls reads the upload links" case_scale_json_urls
+
+case_scale_excluded() {
+  (expect "template" "Client Template" "$(excluded_folder_match "Client Template/2026/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "any case" "ARCHIVE 2019" "$(excluded_folder_match "Halden Foods/ARCHIVE 2019/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "file name only" "" "$(excluded_folder_match "Halden Foods/2026/archive notes.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "engagement letters kept" "" "$(excluded_folder_match "Halden Foods/Engagement letters/l.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "loose file" "" "$(excluded_folder_match "x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "nocasematch restored" 1 "$(shopt -q nocasematch && echo 0 || echo 1)") | head -1
+}
+check "scale left-out folders match folder names below the chosen folder, any case" case_scale_excluded
+
+case_scale_collect_lists_skips() {
+  local dir="$TMP/skips tree"
+  mkdir -p "$dir/Halden Foods/2026/Client Template" "$dir/Halden Foods/2026/Submitted"
+  echo a > "$dir/Halden Foods/2026/Submitted/PD.pdf"
+  echo b > "$dir/Halden Foods/2026/Submitted/photo.png"
+  echo c > "$dir/Halden Foods/2026/Client Template/t.docx"
+  : > "$FILELIST"; SKIPLIST="$TMP/skiplist.tsv"; : > "$SKIPLIST"; EXCLUDED_COUNT=0
+  collect_candidates "$dir" ""
+  local skips
+  skips="$(cut -f1,3 "$SKIPLIST" | LC_ALL=C sort | tr '\t\n' '=;')"
+  SKIPLIST=""
+  (expect "candidate" "Halden Foods/2026/Submitted/PD.pdf" "$(cut -f1 "$FILELIST")"
+   expect "skips" "Halden Foods/2026/Client Template/t.docx=excluded_folder;Halden Foods/2026/Submitted/photo.png=file_type;" "$skips"
+   expect "excluded count" 1 "$EXCLUDED_COUNT") | head -1
+}
+check "scale the walk lists every file it leaves out, with the reason" case_scale_collect_lists_skips
+
+case_scale_resume() {
+  local f="$TMP/done.txt"
+  { resume_line 'Société "A"/x.pdf' 10 20 added https://h
+    resume_line "B/y.pdf" 1 2 upload_failed https://h
+    resume_line "C/z.pdf" 3 4 here https://other
+    printf '%s\n' '{"path":"torn'; } > "$f"
+  (expect "keys" "$(printf 'Société \\"A\\"/x.pdf\t10\t20')" "$(resume_keys "$f" https://h)"
+   expect "same name as Windows" "upload-done-c2db70767e.txt" "$(resume_log_name "https://halden.convex.site/")") | head -1
+}
+check "scale the resume log keeps finished files for one server, named like the Windows one" case_scale_resume
+
+case_scale_progress() {
+  (expect "running" "Sent 5 of 10 files   1.00 GB of 2.00 GB   about 2 min left" "$(progress_line 5 10 1073741824 2147483648 100)"
+   expect "early" "Sent 0 of 10 files   0.0 MB of 2.00 GB" "$(progress_line 0 10 0 2147483648 1)") | head -1
+}
+check "scale the progress line shows files, data and time left" case_scale_progress
+
+case_scale_save_root_keeps_settings() {
+  local saved_config="$CONFIG"
+  CONFIG="$TMP/config.json"
+  APP_URL="https://example.invalid"; KEY="harness"
+  EXCLUDE_FOLDERS_RAW="template, old"; PARALLEL_RAW=3; FREE_UP_SPACE_RAW=false
+  save_root "/Users/dana/OneDrive/Applications"
+  local got
+  got="$(json_get excludeFolders)|$(json_get root)|$(grep -c '"parallel": 3' "$CONFIG")|$(grep -c '"freeUpSpace": false' "$CONFIG")"
+  EXCLUDE_FOLDERS_RAW=""; PARALLEL_RAW=""; FREE_UP_SPACE_RAW=""
+  CONFIG="$saved_config"
+  expect "settings kept" "template, old|/Users/dana/OneDrive/Applications|1|1" "$got"
+}
+check "scale remembering a folder keeps the optional settings in the config" case_scale_save_root_keeps_settings
 
 # --- AC5: the gate runs this file, and a failing case fails the gate ---------
 case_gate_runs_harness() {

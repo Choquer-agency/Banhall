@@ -1,0 +1,205 @@
+/**
+ * Keeping a run of added files across a crash or a closed tab (2026-12-10,
+ * import at scale). The run is kept in this browser (IndexedDB): each file's
+ * path, size, last change, hash when known, where it got to and why it was
+ * not taken in, plus how the pick was read (so the same folder gives the
+ * same paths again) and, when the folder was picked with the browser's
+ * folder access (Chrome and Edge), the folder's handle. On return the status
+ * line offers to carry on; files already done are known by path, size and
+ * last change and are never read again. One run is kept at a time.
+ *
+ * Storage sits behind RunStore so tests use the in-memory one.
+ */
+import type { ImportSkipReason } from "./importContract";
+import type { CompanyAnswer, FolderHandle, RootKind } from "./importPick";
+import { canRetry } from "./importSkips";
+
+export type SavedFileState = "pending" | "done" | "skipped";
+
+export type SavedFile = {
+  path: string;
+  size: number;
+  lastModified: number;
+  hash?: string;
+  state: SavedFileState;
+  reason?: ImportSkipReason;
+  detail?: string;
+};
+
+/** How the pick was read: enough to give the same paths when the folder is walked again. */
+export type SavedPlan = {
+  roots: Array<{ name: string; kind: RootKind }>;
+  /** Per folder of companies: the company folders ticked. */
+  checklist?: Record<string, string[]>;
+  answer?: CompanyAnswer | null;
+};
+
+export type SavedRun = {
+  id: string;
+  batchId: string | null;
+  startedAt: number;
+  updatedAt: number;
+  /** The picked folder's name, to ask for the same one again. */
+  folderName: string | null;
+  plan: SavedPlan;
+  /** The folder picked with showDirectoryPicker, when it was. */
+  handle?: FolderHandle | null;
+};
+
+export interface RunStore {
+  load(): Promise<{ run: SavedRun; files: SavedFile[] } | null>;
+  /** Starts a run, replacing any kept one. */
+  begin(run: SavedRun, files: readonly SavedFile[]): Promise<void>;
+  /** Saves the run's details and these files (by path). */
+  update(run: Partial<SavedRun>, files: readonly SavedFile[]): Promise<void>;
+  clear(): Promise<void>;
+}
+
+/** The key a file is known by without reading it: path, size and last change. */
+export function fileKey(file: { path: string; size: number; lastModified: number }): string {
+  return `${file.path}\u0000${file.size}\u0000${file.lastModified}`;
+}
+
+/** Whether a kept file still needs sending: not done, or not taken in for a reason Try again can help. */
+export function stillToDo(file: SavedFile): boolean {
+  if (file.state === "pending") return true;
+  if (file.state === "skipped") return file.reason !== undefined && canRetry(file.reason);
+  return false;
+}
+
+/** The keys of files a carry on skips without reading. */
+export function doneKeys(files: readonly SavedFile[]): Set<string> {
+  return new Set(files.filter((file) => !stillToDo(file)).map(fileKey));
+}
+
+// ─── In memory (tests) ──────────────────────────────────────────────────────
+
+export class MemoryRunStore implements RunStore {
+  run: SavedRun | null = null;
+  files = new Map<string, SavedFile>();
+
+  async load() {
+    return this.run ? { run: { ...this.run }, files: [...this.files.values()].map((file) => ({ ...file })) } : null;
+  }
+
+  async begin(run: SavedRun, files: readonly SavedFile[]) {
+    this.run = { ...run };
+    this.files = new Map(files.map((file) => [file.path, { ...file }]));
+  }
+
+  async update(run: Partial<SavedRun>, files: readonly SavedFile[]) {
+    if (!this.run) return;
+    this.run = { ...this.run, ...run };
+    for (const file of files) this.files.set(file.path, { ...file });
+  }
+
+  async clear() {
+    this.run = null;
+    this.files.clear();
+  }
+}
+
+// ─── IndexedDB ──────────────────────────────────────────────────────────────
+
+const DB_NAME = "banhall-import-runs";
+const DB_VERSION = 1;
+const RUNS = "runs";
+const FILES = "files";
+const CURRENT = "current";
+
+function request<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function done(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** The run kept in this browser's IndexedDB. Every call fails quietly to "nothing kept". */
+export class IndexedDbRunStore implements RunStore {
+  #db: Promise<IDBDatabase> | null = null;
+
+  #open(): Promise<IDBDatabase> {
+    this.#db ??= new Promise((resolve, reject) => {
+      const open = indexedDB.open(DB_NAME, DB_VERSION);
+      open.onupgradeneeded = () => {
+        const db = open.result;
+        if (!db.objectStoreNames.contains(RUNS)) db.createObjectStore(RUNS);
+        if (!db.objectStoreNames.contains(FILES)) db.createObjectStore(FILES, { keyPath: "path" });
+      };
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    return this.#db;
+  }
+
+  async load() {
+    try {
+      const db = await this.#open();
+      const tx = db.transaction([RUNS, FILES], "readonly");
+      const run = (await request(tx.objectStore(RUNS).get(CURRENT))) as SavedRun | undefined;
+      if (!run) return null;
+      const files = (await request(tx.objectStore(FILES).getAll())) as SavedFile[];
+      return { run, files };
+    } catch {
+      return null;
+    }
+  }
+
+  async begin(run: SavedRun, files: readonly SavedFile[]) {
+    try {
+      const db = await this.#open();
+      const tx = db.transaction([RUNS, FILES], "readwrite");
+      tx.objectStore(FILES).clear();
+      tx.objectStore(RUNS).put(run, CURRENT);
+      const store = tx.objectStore(FILES);
+      for (const file of files) store.put(file);
+      await done(tx);
+    } catch {
+      // Kept nowhere: the run still goes ahead, it just cannot carry on later.
+    }
+  }
+
+  async update(run: Partial<SavedRun>, files: readonly SavedFile[]) {
+    try {
+      const db = await this.#open();
+      const tx = db.transaction([RUNS, FILES], "readwrite");
+      const runs = tx.objectStore(RUNS);
+      const before = (await request(runs.get(CURRENT))) as SavedRun | undefined;
+      if (!before) {
+        tx.abort();
+        return;
+      }
+      runs.put({ ...before, ...run }, CURRENT);
+      const store = tx.objectStore(FILES);
+      for (const file of files) store.put(file);
+      await done(tx);
+    } catch {
+      // As begin.
+    }
+  }
+
+  async clear() {
+    try {
+      const db = await this.#open();
+      const tx = db.transaction([RUNS, FILES], "readwrite");
+      tx.objectStore(RUNS).clear();
+      tx.objectStore(FILES).clear();
+      await done(tx);
+    } catch {
+      // Nothing to clear.
+    }
+  }
+}
+
+/** The browser's store, or the in-memory one where IndexedDB is missing. */
+export function defaultRunStore(): RunStore {
+  return typeof indexedDB === "undefined" ? new MemoryRunStore() : new IndexedDbRunStore();
+}

@@ -145,7 +145,9 @@ describe("Pre-Voyage-4 AI and import hardening", () => {
     expect(firstId).toBeTruthy();
 
     // importFilesHere must not report the incomplete row as already present.
-    expect(await admin.query(api.ingestion.importFilesHere, { hashes: [hash] })).toEqual([]);
+    expect(
+      await admin.query(api.ingestion.importFilesHere, { files: [{ path: "Acme/FY2025/Project.docx", hash, size: 12 }] })
+    ).toEqual([{ path: "Acme/FY2025/Project.docx", state: "new" }]);
 
     // Retry from uploader HTTP route returns the itemId so http.ts stores bytes and calls attachUpload.
     const retryId = await t.mutation(internal.ingestion.upsertDiscoveredItem, {
@@ -162,7 +164,9 @@ describe("Pre-Voyage-4 AI and import hardening", () => {
       storageId,
       expectedContentHash: hash,
     });
-    expect(await admin.query(api.ingestion.importFilesHere, { hashes: [hash] })).toEqual([hash]);
+    expect(
+      await admin.query(api.ingestion.importFilesHere, { files: [{ path: "Acme/FY2025/Project.docx", hash, size: 12 }] })
+    ).toMatchObject([{ path: "Acme/FY2025/Project.docx", state: "here", itemId: retryId }]);
     const thirdId = await t.mutation(internal.ingestion.upsertDiscoveredItem, {
       ...fields,
       via: "uploader",

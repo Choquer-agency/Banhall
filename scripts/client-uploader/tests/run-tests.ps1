@@ -1242,6 +1242,681 @@ Check "regression every Read-Host answer is compared as a string, so closed stdi
     return $null
 }
 
+# --- import at scale: file rules match the server ---------------------------
+# The server's list is INGEST_EXTENSIONS in convex/lib/ingestionClassify.ts.
+# These cases fail when the uploader and the server drift apart.
+$classifyPath = Join-Path $repoRoot "convex/lib/ingestionClassify.ts"
+# Every `const NAME = new Set([...])` in the file, spreads of earlier sets
+# resolved, as NAME -> sorted ".ext" list.
+function Get-ServerSets([string]$src) {
+    $sets = @{}
+    foreach ($m in [regex]::Matches($src, '(?s)const\s+([A-Z_]+)\s*(?::[^=]*)?=\s*new Set\(\s*\[(.*?)\]\s*\)')) {
+        $items = New-Object System.Collections.Generic.List[string]
+        foreach ($piece in ($m.Groups[2].Value -split ",")) {
+            $t = ($piece -replace '[\s"]', "")
+            if (-not $t) { continue }
+            if ($t.StartsWith("...")) { foreach ($x in @($sets[$t.Substring(3)])) { if ($x) { $items.Add($x) } } }
+            else { $items.Add("." + $t.ToLower()) }
+        }
+        $sets[$m.Groups[1].Value] = @($items | Sort-Object)
+    }
+    return $sets
+}
+function Get-ServerMb([string]$src, [string]$name) {
+    if ($src -match ($name + '\s*=\s*(\d+)\s*\*\s*1024\s*\*\s*1024')) { return [int]$Matches[1] }
+    return $null
+}
+Check "scale the uploader's file types match INGEST_EXTENSIONS in ingestionClassify.ts" {
+    if (-not (Test-Path -LiteralPath $classifyPath)) { return "missing $classifyPath" }
+    $sets = Get-ServerSets (Get-Content -LiteralPath $classifyPath -Raw)
+    if (-not $sets.ContainsKey("INGEST_EXTENSIONS")) { return "INGEST_EXTENSIONS not found" }
+    Expect "extensions" ($sets["INGEST_EXTENSIONS"] -join ",") (@(Get-AllowedExtensions | Sort-Object) -join ",")
+}
+# Once the server takes spreadsheets it must also name the 50 MB limit and
+# the types allowed it; both have to match the uploader.
+Check "scale the size limits and the 50 MB types match ingestionClassify.ts" {
+    $src = Get-Content -LiteralPath $classifyPath -Raw
+    $sets = Get-ServerSets $src
+    $small = Get-ServerMb $src "MAX_FILE_BYTES"
+    if ($null -eq $small) { return "MAX_FILE_BYTES not found" }
+    $problem = Expect "MAX_FILE_BYTES MB" $small ((Get-MaxUploadBytes ".docx" $true) / 1MB)
+    if ($problem) { return $problem }
+    if (@($sets["INGEST_EXTENSIONS"]) -notcontains ".xlsx") { return $null }
+    $large = Get-ServerMb $src "MAX_LARGE_FILE_BYTES"
+    if ($null -eq $large) { return "MAX_LARGE_FILE_BYTES not found" }
+    if (-not $sets.ContainsKey("LARGE_FILE_EXTENSIONS")) { return "LARGE_FILE_EXTENSIONS not found" }
+    (Expect "MAX_LARGE_FILE_BYTES MB" $large ((Get-MaxUploadBytes ".pdf" $true) / 1MB)),
+    (Expect "LARGE_FILE_EXTENSIONS" ($sets["LARGE_FILE_EXTENSIONS"] -join ",") (@(Get-LargeUploadExtensions | Sort-Object) -join ",")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale the drift reader resolves spreads in a multi-line Set" {
+    $sample = @"
+export const SPREADSHEET_EXTENSIONS: ReadonlySet<string> = new Set(["xlsx", "xls", "csv"]);
+export const INGEST_EXTENSIONS: ReadonlySet<string> = new Set([
+  "docx",
+  "pdf",
+  ...SPREADSHEET_EXTENSIONS,
+]);
+export const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
+"@
+    $sets = Get-ServerSets $sample
+    (Expect "ingest" ".csv,.docx,.pdf,.xls,.xlsx" ($sets["INGEST_EXTENSIONS"] -join ",")),
+    (Expect "large MB" 50 (Get-ServerMb $sample "MAX_LARGE_FILE_BYTES")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale size limits: 50 MB for PDFs and spreadsheets through upload URLs, 15 MB otherwise and on the old route" {
+    (Expect "pdf new" 50MB (Get-MaxUploadBytes ".PDF" $true)),
+    (Expect "xlsx new" 50MB (Get-MaxUploadBytes ".xlsx" $true)),
+    (Expect "xls new" 50MB (Get-MaxUploadBytes ".xls" $true)),
+    (Expect "csv new" 50MB (Get-MaxUploadBytes ".csv" $true)),
+    (Expect "docx new" 15MB (Get-MaxUploadBytes ".docx" $true)),
+    (Expect "pdf old" 15MB (Get-MaxUploadBytes ".pdf" $false)) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale the old route takes only the first five types" {
+    Expect "old" ".docx,.doc,.pdf,.txt,.vtt" ((Get-OldRouteExtensions) -join ",")
+}
+Check "scale spreadsheets are candidates, images are not" {
+    $all = Get-AllowedExtensions
+    (Expect "xlsx" $null (Get-UploadSkipReason (New-FakeFile "Halden budget.xlsx" $null $null) $all)),
+    (Expect "csv" $null (Get-UploadSkipReason (New-FakeFile "hours.CSV" $null $null) $all)),
+    (Expect "png" "extension" (Get-UploadSkipReason (New-FakeFile "scan.png" $null $null) $all)) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+# --- import at scale: settings ----------------------------------------------
+Check "scale parallel uploads default to 5 and stay within 1 to 6" {
+    (Expect "unset" 5 (Get-WorkerCount $null)),
+    (Expect "3" 3 (Get-WorkerCount 3)),
+    (Expect "string" 4 (Get-WorkerCount "4")),
+    (Expect "too many" 6 (Get-WorkerCount 40)),
+    (Expect "zero" 1 (Get-WorkerCount 0)),
+    (Expect "junk" 5 (Get-WorkerCount "fast")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale freeing OneDrive space is on unless the config turns it off" {
+    (Expect "unset" $true (Test-SettingOn $null)),
+    (Expect "true" $true (Test-SettingOn $true)),
+    (Expect "false" $false (Test-SettingOn $false)),
+    (Expect "string off" $false (Test-SettingOn "off")),
+    (Expect "string No" $false (Test-SettingOn "No")),
+    (Expect "string yes" $true (Test-SettingOn "yes")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale left-out folders: defaults, a typed list, none" {
+    (Expect "defaults" "template,potential,archive" ((Get-DefaultExcludeFolders) -join ",")),
+    (Expect "typed" "Template,Old drafts" ((ConvertTo-FolderList " Template, Old drafts ,template,") -join ",")),
+    (Expect "array" "a,b" ((ConvertTo-FolderList @("a", "b")) -join ",")),
+    (Expect "none" 0 @(ConvertTo-FolderList "none").Count) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale a left-out folder is matched on folders below the chosen one, never on the file name" {
+    $p = Get-DefaultExcludeFolders
+    (Expect "template" "Client Template" (Get-ExcludedFolderMatch "Client Template/2026 - Jul 31/PD.docx" $p)),
+    (Expect "nested archive" "Archive 2019" (Get-ExcludedFolderMatch "Halden Foods/Archive 2019/PD.docx" $p)),
+    (Expect "file name only" $null (Get-ExcludedFolderMatch "Halden Foods/2026 - Jul 31/archive notes.docx" $p)),
+    (Expect "engagement letters kept" $null (Get-ExcludedFolderMatch "Halden Foods/Engagement letters/letter.pdf" $p)),
+    (Expect "nothing listed" $null (Get-ExcludedFolderMatch "Archive/x/PD.docx" @())) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+# --- import at scale: picking companies -------------------------------------
+Check "scale company folders are counted by first segment; loose files have none" {
+    $rows = @(Get-CompanyFolders @("Halden Foods/2026/a.pdf", "Cedarline Systems/2025/b.pdf", "Halden Foods/2025/c.pdf", "loose.pdf"))
+    (Expect "count" 2 $rows.Count),
+    (Expect "first" "Cedarline Systems" $rows[0].Name),
+    (Expect "halden" 2 $rows[1].Count),
+    (Expect "loose" "" (Get-CompanyOf "loose.pdf")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale a company pick reads numbers, ranges and names, and lists what matched nothing" {
+    $names = @("Cedarline Systems", "Halden Foods", "Northgate Labs", "Okafor Ltd")
+    $all = Resolve-CompanyPick "" $names
+    $pick = Resolve-CompanyPick "1, 3-4, halden foods, 9, Nowhere" $names
+    (Expect "blank is all" $true $all.All),
+    (Expect "names" "Cedarline Systems,Halden Foods,Northgate Labs,Okafor Ltd" (@($pick.Names) -join ",")),
+    (Expect "unknown" "9,Nowhere" (@($pick.Unknown) -join ",")),
+    (Expect "not all" $false $pick.All) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+# --- import at scale: files not taken in ------------------------------------
+Check "scale scan skips map to the server's reason codes" {
+    (Expect "extension" "file_type" (Get-ScanSkipCode "extension")),
+    (Expect "temp" "junk" (Get-ScanSkipCode "temp")),
+    (Expect "link" "junk" (Get-ScanSkipCode "link")),
+    (Expect "dotfile" "junk" (Get-ScanSkipCode "dotfile")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale every reason code has plain words, and the CSV quotes commas and quotes" {
+    foreach ($code in @("file_type", "too_large", "empty", "junk", "unreadable", "upload_failed", "refused", "in_deleted", "excluded_folder", "read_failed")) {
+        if ((Get-SkipReasonText $code) -eq "Not taken in") { return "no words for $code" }
+        if ((Get-SkipReasonText $code) -match "[\u2013\u2014]") { return "dash in the words for $code" }
+    }
+    $line = Format-SkipCsvLine ([pscustomobject]@{ Path = 'Halden Foods/2026/a, "b".pdf'; Size = 12; Reason = "refused"; Detail = "bad path" })
+    Expect "csv" '"Halden Foods/2026/a, ""b"".pdf",12,"Banhall refused it",refused,"bad path"' $line
+}
+Check "scale the closing line counts what was added, already there and not taken in" {
+    (Expect "with list" "Done. Added: 3   Already there: 7   Not taken in: 2 (listed in C:\kit\skipped-files.csv)" (Format-RunSummary 3 7 2 "C:\kit\skipped-files.csv")),
+    (Expect "nothing left out" "Done. Added: 1   Already there: 0   Not taken in: 0" (Format-RunSummary 1 0 0 "C:\kit\skipped-files.csv")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+# --- import at scale: the resume log ----------------------------------------
+Check "scale a finished file is remembered by path, size and date, for one server only" {
+    $server = "https://halden.convex.site"
+    $lines = @(
+        (Format-ResumeLine 'Société Halden/2026 - Jul 31/PD "final".docx' 1200 1767225600000 "added" $server),
+        (Format-ResumeLine "Cedarline Systems/2025/PD.pdf" 99 5 "here" $server),
+        (Format-ResumeLine "Northgate Labs/2025/PD.pdf" 99 5 "added" "https://other.convex.site"),
+        (Format-ResumeLine "Northgate Labs/2025/failed.pdf" 99 5 "upload_failed" $server),
+        '{"path":"Northgate Labs/2025/torn.pdf","size":9'
+    )
+    $keys = Read-ResumeKeys $lines $server
+    (Expect "count" 2 $keys.Count),
+    (Expect "accented" $true $keys.Contains((Get-ResumeKey 'Société Halden/2026 - Jul 31/PD "final".docx' 1200 1767225600000))),
+    (Expect "changed size" $false $keys.Contains((Get-ResumeKey 'Société Halden/2026 - Jul 31/PD "final".docx' 1201 1767225600000))),
+    (Expect "here" $true $keys.Contains((Get-ResumeKey "Cedarline Systems/2025/PD.pdf" 99 5))),
+    (Expect "other server" $false $keys.Contains((Get-ResumeKey "Northgate Labs/2025/PD.pdf" 99 5))) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale each server gets its own resume log file" {
+    $a = Get-ResumeLogName "https://halden.convex.site"
+    $b = Get-ResumeLogName "https://halden.convex.site/"
+    $c = Get-ResumeLogName "https://cedarline.convex.site"
+    (Expect "same server" $a $b),
+    (Expect "different server" $true ($a -ne $c)),
+    (Expect "shape" $true ($a -match '^upload-done-[0-9a-f]{10}\.txt$')) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale a run id looks like uploader-<date>-<time>-<8 hex>" {
+    $k = New-BatchKey
+    Expect "shape" $true ($k -match '^uploader-\d{8}-\d{6}-[0-9a-f]{8}$')
+}
+
+# --- import at scale: progress ----------------------------------------------
+Check "scale the progress line shows files, data and time left" {
+    (Expect "early" "Sent 0 of 10 files   0.0 MB of 2.00 GB" (Format-ProgressLine 0 10 0 (2GB) 1)),
+    (Expect "running" "Sent 5 of 10 files   1.00 GB of 2.00 GB   about 2 min left" (Format-ProgressLine 5 10 (1GB) (2GB) 100)),
+    (Expect "hours" "2 h 00 min" (Format-Duration 7200)),
+    (Expect "seconds" "40 s" (Format-Duration 40)) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+# --- import at scale: freeing OneDrive space --------------------------------
+Check "scale only a file that was online-only before the run is made online-only again" {
+    $script:freed = @()
+    $runner = { param($p) $script:freed += $p }
+    $cloud = [pscustomobject]@{ Name = "a.pdf"; FullName = "C:\od\a.pdf"; Attributes = ([int][IO.FileAttributes]::Offline) }
+    $local = [pscustomobject]@{ Name = "b.pdf"; FullName = "C:\od\b.pdf"; Attributes = ([int][IO.FileAttributes]::Archive) }
+    $r1 = Invoke-FreeSpace $cloud $runner
+    $r2 = Invoke-FreeSpace $local $runner
+    (Expect "cloud freed" $true $r1),
+    (Expect "local kept" $false $r2),
+    (Expect "runner calls" "C:\od\a.pdf" ($script:freed -join "|")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale the uploader frees space only with the setting on, on Windows, after the bytes were read" {
+    $src = Get-Content -LiteralPath $uploaderPath -Raw
+    (Expect "attrib call" $true $src.Contains("attrib.exe +U -P")),
+    (Expect "guard" $true $src.Contains('if ($freeUpSpace -and $onWindows -and $bytesRead -gt 0)')) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+# --- import at scale: matching answers to files ------------------------------
+Check "scale answers are matched by path, then by position when a path comes back changed" {
+    $sent = @([pscustomobject]@{ Rel = "a" }, [pscustomobject]@{ Rel = "b" })
+    $byPath = @(Get-ResultsByPath @([pscustomobject]@{ path = "b"; state = "here" }, [pscustomobject]@{ path = "a"; state = "new" }) $sent)
+    $byPos = @(Get-ResultsByPath @([pscustomobject]@{ path = "x"; state = "here" }, [pscustomobject]@{ path = "y"; state = "new" }) $sent)
+    $short = @(Get-ResultsByPath @([pscustomobject]@{ path = "x"; state = "here" }) $sent)
+    (Expect "by path a" "new" $byPath[0].state),
+    (Expect "by path b" "here" $byPath[1].state),
+    (Expect "by position" "here" $byPos[0].state),
+    (Expect "no guess when counts differ" $true ($null -eq $short[0])) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+# --- import at scale: a whole run against a fake Banhall --------------------
+# A real HTTP server on 127.0.0.1 in its own runspace stands in for the
+# deployment: the same routes, bodies and status codes. Nothing is mocked
+# inside the lib, so this proves the request and response boundary.
+function Start-FakeBanhall($state) {
+    $probe = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+    $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
+    $listener = New-Object System.Net.HttpListener
+    $listener.Prefixes.Add("http://127.0.0.1:$port/")
+    $listener.Start()
+    $state.Base = "http://127.0.0.1:$port"
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript({
+        param($listener, $state)
+        $n = 0
+        while ($listener.IsListening) {
+            try { $ctx = $listener.GetContext() } catch { break }
+            try {
+                $req = $ctx.Request
+                $ms = New-Object System.IO.MemoryStream
+                $req.InputStream.CopyTo($ms)
+                $raw = $ms.ToArray()
+                $route = $req.Url.AbsolutePath
+                $status = 200
+                $out = ""
+                $authOk = ($req.Headers["Authorization"] -eq ("Bearer " + $state.Key))
+                if ($route.StartsWith("/ingestion/") -and -not $authOk) {
+                    $status = 401; $out = '{"error":"bad key"}'
+                } elseif ($route -eq "/ingestion/upload") {
+                    $state.OldUploads += [Uri]::UnescapeDataString(($req.Url.Query -replace '^\?path=([^&]*).*$', '$1'))
+                    $out = '{"skipped":false,"docKind":"pd"}'
+                } elseif ($state.Old) {
+                    $status = 404; $out = '{"error":"not found"}'
+                } elseif ($route -eq "/ingestion/check") {
+                    $body = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+                    $state.Checked += @($body.files)
+                    $results = @(@($body.files) | ForEach-Object {
+                        $s = "new"
+                        if ($state.States.ContainsKey("$($_.path)")) { $s = $state.States["$($_.path)"] }
+                        [ordered]@{ path = "$($_.path)"; state = $s }
+                    })
+                    $out = ConvertTo-Json -InputObject ([ordered]@{ results = $results }) -Depth 5 -Compress
+                } elseif ($route -eq "/ingestion/upload-url") {
+                    $body = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+                    $urls = @()
+                    for ($i = 0; $i -lt [int]$body.count; $i++) { $n++; $urls += ($state.Base + "/upload/" + $n) }
+                    $state.UrlCalls += [int]$body.count
+                    $out = ConvertTo-Json -InputObject ([ordered]@{ urls = $urls }) -Compress
+                } elseif ($route.StartsWith("/upload/")) {
+                    $sha = [Security.Cryptography.SHA256]::Create()
+                    $hex = (($sha.ComputeHash($raw) | ForEach-Object { $_.ToString("x2") }) -join "")
+                    if ($state.FailOnce.ContainsKey($hex) -and -not $state.Failed.ContainsKey($hex)) {
+                        $state.Failed[$hex] = $true
+                        $status = 500; $out = '{"error":"try later"}'
+                    } else {
+                        $sid = "sid-" + $route.Substring(8)
+                        $state.Blobs[$sid] = $hex
+                        $state.ContentTypes[$sid] = "$($req.ContentType)"
+                        $out = '{"storageId":"' + $sid + '"}'
+                    }
+                } elseif ($route -eq "/ingestion/stage") {
+                    $body = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+                    $state.Staged += @($body.files)
+                    $state.BatchKeys += "$($body.batchKey)"
+                    $results = @(@($body.files) | ForEach-Object {
+                        if ("$($_.path)" -like "*refuse*") { [ordered]@{ path = "$($_.path)"; outcome = "refused"; reason = "Not a document Banhall reads" } }
+                        else { [ordered]@{ path = "$($_.path)"; outcome = "staged" } }
+                    })
+                    $out = ConvertTo-Json -InputObject ([ordered]@{ results = $results }) -Depth 5 -Compress
+                } elseif ($route -eq "/ingestion/skips") {
+                    $body = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+                    $state.Skips += @($body.skips)
+                    $out = '{"recorded":' + @($body.skips).Count + '}'
+                } else {
+                    $status = 404; $out = '{"error":"not found"}'
+                }
+                $bytes = [Text.Encoding]::UTF8.GetBytes($out)
+                $ctx.Response.StatusCode = $status
+                $ctx.Response.ContentType = "application/json"
+                $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                $ctx.Response.Close()
+            } catch {
+                $state.ServerErrors += "$($_.Exception.Message)"
+                try { $ctx.Response.StatusCode = 500; $ctx.Response.Close() } catch { }
+            }
+        }
+    }).AddArgument($listener).AddArgument($state)
+    $handle = $ps.BeginInvoke()
+    return [pscustomobject]@{ Listener = $listener; PS = $ps; Handle = $handle }
+}
+function Stop-FakeBanhall($server) {
+    try { $server.Listener.Stop(); $server.Listener.Close() } catch { }
+    try { $server.PS.Stop(); $server.PS.Dispose() } catch { }
+}
+function New-FakeState {
+    $s = [hashtable]::Synchronized(@{})
+    $s.Key = "k" * 40; $s.Old = $false; $s.States = @{}; $s.FailOnce = @{}; $s.Failed = @{}
+    $s.Blobs = @{}; $s.ContentTypes = @{}; $s.Checked = @(); $s.Staged = @(); $s.BatchKeys = @()
+    $s.Skips = @(); $s.UrlCalls = @(); $s.ServerErrors = @(); $s.OldUploads = @()
+    return $s
+}
+function Get-TestHash([string]$path) {
+    return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
+}
+
+$script:BanhallRetryUnitMs = 5
+$e2eDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-e2e-" + [Guid]::NewGuid().ToString("N"))
+$e2eState = New-FakeState
+$e2eServer = $null
+try {
+    New-Item -ItemType Directory -Path $e2eDir -Force | Out-Null
+    $e2eItems = New-Object System.Collections.Generic.List[object]
+    $specs = @(
+        @("Halden Foods/2026 - Jul 31/Submitted/PD final.pdf", "pdf one"),
+        @("Halden Foods/2026 - Jul 31/Drafts/PD draft.docx", "docx two"),
+        @("Société Northgate/2025 - Dec 31/Supporting documents/hours é.xlsx", "xlsx three"),
+        @("Cedarline Systems/2025 - Mar 31/Submitted/already.pdf", "already here"),
+        @("Cedarline Systems/2025 - Mar 31/Submitted/deleted.pdf", "in deleted"),
+        @("Cedarline Systems/2025 - Mar 31/Submitted/refuse me.txt", "refuse"),
+        @("Cedarline Systems/2025 - Mar 31/Audio/flaky.vtt", "fails once"),
+        @("Cedarline Systems/2025 - Mar 31/Audio/gone.vtt", "removed before reading")
+    )
+    $i = 0
+    foreach ($spec in $specs) {
+        $i++
+        $full = Join-Path $e2eDir ("f$i" + [IO.Path]::GetExtension($spec[0]))
+        [IO.File]::WriteAllText($full, $spec[1] + " " + ("x" * (1000 * $i)))
+        $fi = Get-Item -LiteralPath $full
+        $e2eItems.Add([pscustomobject]@{ File = $fi; Rel = $spec[0]; FullName = $fi.FullName; Size = [long]$fi.Length; MtimeMs = (Get-FileMtimeMs $fi); Ext = "$($fi.Extension)".ToLower() })
+    }
+    $e2eState.States["Cedarline Systems/2025 - Mar 31/Submitted/already.pdf"] = "here"
+    $e2eState.States["Cedarline Systems/2025 - Mar 31/Submitted/deleted.pdf"] = "in_deleted"
+    $e2eState.FailOnce[(Get-TestHash $e2eItems[6].FullName)] = $true
+    $e2eServer = Start-FakeBanhall $e2eState
+    $base = $e2eState.Base
+
+    $check = Invoke-CheckFiles $base $e2eState.Key $e2eItems.ToArray() $null
+    Check "scale e2e the check sends path, size and date and reads back every state" {
+        $sent = @($e2eState.Checked)
+        (Expect "mode" "new" $check.Mode),
+        (Expect "checked" 8 $sent.Count),
+        (Expect "accented path round-trips" $true ($sent[2].path -eq $e2eItems[2].Rel)),
+        (Expect "size" $e2eItems[0].Size ([long]$sent[0].size)),
+        (Expect "mtime" $e2eItems[0].MtimeMs ([long]$sent[0].mtime)),
+        (Expect "no hash sent" $null $sent[0].hash),
+        (Expect "here" "here" $check.States[$e2eItems[3].Rel]),
+        (Expect "in deleted" "in_deleted" $check.States[$e2eItems[4].Rel]),
+        (Expect "accented state" "new" $check.States[$e2eItems[2].Rel]) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    $toSend = @($e2eItems | Where-Object { $check.States[$_.Rel] -eq "new" -or $check.States[$_.Rel] -eq "changed" })
+    Remove-Item -LiteralPath $e2eItems[7].FullName
+    $script:e2eDone = @()
+    $script:e2eTicks = 0
+    $run = Invoke-UploadQueue $base $e2eState.Key "uploader-test-run" $toSend 3 {
+        param($item, $outcome, $code, $detail, $bytesRead)
+        $script:e2eDone += [pscustomobject]@{ Rel = $item.Rel; Outcome = $outcome; Code = $code; Detail = $detail; Bytes = $bytesRead }
+    } { $script:e2eTicks++ }
+    $done = @{}
+    foreach ($d in $script:e2eDone) { $done[$d.Rel] = $d }
+
+    Check "scale e2e new files are read once, sent in parallel and staged with the hash of the bytes sent" {
+        if ($run.Aborted) { return "aborted: $($run.Aborted) $($run.Detail)" }
+        $staged = @{}
+        foreach ($s in @($e2eState.Staged)) { $staged["$($s.path)"] = $s }
+        foreach ($idx in @(0, 1, 2)) {
+            $it = $e2eItems[$idx]
+            if (-not $staged.ContainsKey($it.Rel)) { return "not staged: $($it.Rel)" }
+            $row = $staged[$it.Rel]
+            $hash = Get-TestHash $it.FullName
+            if ("$($row.hash)" -ne $hash) { return "hash for $($it.Rel) is $($row.hash), not $hash" }
+            if ($e2eState.Blobs["$($row.storageId)"] -ne $hash) { return "storage id $($row.storageId) does not hold the bytes of $($it.Rel)" }
+            if ([long]$row.size -ne $it.Size) { return "size for $($it.Rel)" }
+            if ([long]$row.mtime -ne $it.MtimeMs) { return "mtime for $($it.Rel)" }
+            if ($done[$it.Rel].Outcome -ne "added") { return "outcome for $($it.Rel) is $($done[$it.Rel].Outcome)" }
+        }
+        $xlsxSid = "$($staged[$e2eItems[2].Rel].storageId)"
+        (Expect "xlsx content type" "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" $e2eState.ContentTypes[$xlsxSid]),
+        (Expect "batch key" "uploader-test-run" (@($e2eState.BatchKeys | Select-Object -Unique) -join ",")),
+        (Expect "server errors" "" (@($e2eState.ServerErrors) -join ";")) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+    Check "scale e2e a failed upload is tried again with a fresh URL and then filed" {
+        $it = $e2eItems[6]
+        (Expect "failed once" $true $e2eState.Failed.ContainsKey((Get-TestHash $it.FullName))),
+        (Expect "outcome" "added" $done[$it.Rel].Outcome) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+    Check "scale e2e a refused file comes back with the server's reason, a missing file as unreadable" {
+        (Expect "refused" "refused" $done[$e2eItems[5].Rel].Outcome),
+        (Expect "reason" "Not a document Banhall reads" $done[$e2eItems[5].Rel].Detail),
+        (Expect "unreadable" "unreadable" $done[$e2eItems[7].Rel].Code),
+        (Expect "unreadable outcome" "skipped" $done[$e2eItems[7].Rel].Outcome),
+        (Expect "here and deleted never sent" 0 @($e2eState.Staged | Where-Object { "$($_.path)" -like "*already*" -or "$($_.path)" -like "*deleted*" }).Count),
+        (Expect "every file reported once" 6 $script:e2eDone.Count),
+        (Expect "ticks ran" $true ($script:e2eTicks -gt 0)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    $recorded = Send-ImportSkips $base $e2eState.Key "uploader-test-run" @(
+        [pscustomobject]@{ Path = "Halden Foods/2026/scan.png"; Size = 10; Reason = "file_type"; Detail = "extension" },
+        [pscustomobject]@{ Path = "Halden Foods/2026/blank.pdf"; Size = $null; Reason = "empty"; Detail = "" }
+    )
+    Check "scale e2e files not taken in reach the skips route with their reasons" {
+        $rows = @($e2eState.Skips)
+        (Expect "recorded" 2 $recorded),
+        (Expect "reason" "file_type" "$($rows[0].reason)"),
+        (Expect "size" 10 ([long]$rows[0].size)),
+        (Expect "no size when unknown" $null $rows[1].size),
+        (Expect "no empty detail" $null $rows[1].detail) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    $badKey = Invoke-CheckFiles $base ("z" * 40) $e2eItems.ToArray() $null
+    Check "scale e2e a rejected key stops the run before anything is sent" {
+        (Expect "aborted" "key" $badKey.Aborted),
+        (Expect "mode" "" $badKey.Mode) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    $e2eState.Old = $true
+    $old = Invoke-CheckFiles $base $e2eState.Key $e2eItems.ToArray() $null
+    Check "scale e2e a server without /ingestion/check falls back to the old route" {
+        (Expect "mode" "old" $old.Mode),
+        (Expect "aborted" "" $old.Aborted) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($e2eServer) { Stop-FakeBanhall $e2eServer }
+    Remove-Item -LiteralPath $e2eDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- import at scale: the whole uploader, run for real ----------------------
+# banhall-uploader.ps1 itself, in a child process with the answers piped in,
+# against the fake Banhall: walk, ask first, send, file, list what was left
+# out, then a second run that the resume log skips. Only the https check is
+# switched off in a temp copy (the fake server is plain http on 127.0.0.1).
+$fullDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-full-" + [Guid]::NewGuid().ToString("N"))
+$fullState = New-FakeState
+$fullServer = $null
+$pwshPath = (Get-Process -Id $PID).Path
+function Invoke-KitRun([string]$kit, [string]$root, [string]$answers) {
+    $out = $answers | & $pwshPath -NoProfile -File (Join-Path $kit "banhall-uploader.ps1") $root 2>&1
+    return [pscustomobject]@{ Exit = $LASTEXITCODE; Text = (@($out) -join "`n") }
+}
+try {
+    $kit = Join-Path $fullDir "kit"
+    $apps = Join-Path $fullDir "Applications"
+    New-Item -ItemType Directory -Path $kit -Force | Out-Null
+    $uploaderText = (Get-Content -LiteralPath $uploaderPath -Raw).Replace('if (-not $appUrl.StartsWith("https://")) {', 'if ($false) {')
+    Set-Content -LiteralPath (Join-Path $kit "banhall-uploader.ps1") -Value $uploaderText -Encoding UTF8
+    Copy-Item -LiteralPath (Join-Path $kitDir "uploader-lib.ps1") -Destination $kit
+    $files = @{
+        "Halden Foods/2026 - Jul 31/Submitted/PD final.pdf" = "halden pd"
+        "Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx" = "halden hours"
+        "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx" = "cedarline draft"
+        "Cedarline Systems/2025 - Mar 31/Submitted/old.pdf" = "already there"
+        "Cedarline Systems/2025 - Mar 31/Submitted/photo.png" = "not a document"
+        "Cedarline Systems/2025 - Mar 31/Submitted/blank.pdf" = ""
+        "Client Template/2026 - Jul 31/Submitted/template.docx" = "template"
+    }
+    foreach ($rel in $files.Keys) {
+        $full = Join-Path $apps $rel
+        New-Item -ItemType Directory -Path (Split-Path -Parent $full) -Force | Out-Null
+        [IO.File]::WriteAllText($full, $files[$rel])
+    }
+    $fullState.States["Cedarline Systems/2025 - Mar 31/Submitted/old.pdf"] = "here"
+    $fullServer = Start-FakeBanhall $fullState
+    $config = [ordered]@{ url = $fullState.Base; key = $fullState.Key; root = ""; parallel = 2 }
+    Set-Content -LiteralPath (Join-Path $kit "uploader-config.json") -Value (ConvertTo-Json -InputObject $config) -Encoding UTF8
+
+    $first = Invoke-KitRun $kit $apps "a`ny`n`n"
+    # BANHALL_TEST_VERBOSE=1 prints what the client would see.
+    if ($env:BANHALL_TEST_VERBOSE) { Write-Host $first.Text }
+    $doneLog = @(Get-ChildItem -LiteralPath $kit -Filter "upload-done-*.txt")
+    $csvPath = Join-Path $kit "skipped-files.csv"
+    Check "scale full run sends the new files, skips what Banhall has, and lists what it left out" {
+        $staged = @($fullState.Staged | ForEach-Object { "$($_.path)" } | Sort-Object)
+        $skipReasons = @($fullState.Skips | ForEach-Object { "$($_.reason)" } | Sort-Object)
+        $csv = ""
+        if (Test-Path -LiteralPath $csvPath) { $csv = Get-Content -LiteralPath $csvPath -Raw }
+        (Expect "exit" 0 $first.Exit),
+        (Expect "staged" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx" ($staged -join "|")),
+        (Expect "skips sent" "empty,excluded_folder,file_type" ($skipReasons -join ",")),
+        (Expect "one batch key" 1 @($fullState.BatchKeys + @($fullState.Skips | ForEach-Object { "" }) | Where-Object { $_ } | Select-Object -Unique).Count),
+        (Expect "summary" $true $first.Text.Contains("Done. Added: 3   Already there: 1   Not taken in: 3")),
+        (Expect "resume log" 1 $doneLog.Count),
+        (Expect "csv lists the png" $true $csv.Contains("photo.png")),
+        (Expect "csv lists the template" $true $csv.Contains("In a folder that is left out")),
+        (Expect "server errors" "" (@($fullState.ServerErrors) -join ";")) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    $checkedBefore = @($fullState.Checked).Count
+    $stagedBefore = @($fullState.Staged).Count
+    $second = Invoke-KitRun $kit $apps "a`n`n"
+    Check "scale full run a second run skips every finished file without asking Banhall" {
+        (Expect "exit" 0 $second.Exit),
+        (Expect "resumed" $true $second.Text.Contains("4 file(s) were finished in an earlier run")),
+        (Expect "nothing new" $true $second.Text.Contains("Nothing new to send.")),
+        (Expect "no new check" $checkedBefore @($fullState.Checked).Count),
+        (Expect "no new stage" $stagedBefore @($fullState.Staged).Count) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    # An older deployment: no /ingestion/check, so one file at a time
+    # through /ingestion/upload, first five types only.
+    $fullState.Old = $true
+    $doneLog | Remove-Item
+    $third = Invoke-KitRun $kit $apps "a`ny`n`n"
+    Check "scale full run an older server gets the old route, without spreadsheets" {
+        $paths = @($fullState.OldUploads | Sort-Object)
+        (Expect "exit" 0 $third.Exit),
+        (Expect "old uploads" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Cedarline Systems/2025 - Mar 31/Submitted/old.pdf|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf" ($paths -join "|")),
+        (Expect "says so" $true $third.Text.Contains("older upload route")) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($fullServer) { Stop-FakeBanhall $fullServer }
+    Remove-Item -LiteralPath $fullDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# The macOS shell uploader, the same way: same fake Banhall, same tree.
+$bashForKit = Get-Command bash -ErrorAction SilentlyContinue
+if (-not $bashForKit) {
+    Write-Host "SKIP  scale full run (macOS shell) - bash is not on PATH"
+} else {
+    $shDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-sh-" + [Guid]::NewGuid().ToString("N"))
+    $shState = New-FakeState
+    $shServer = $null
+    try {
+        $kit = Join-Path $shDir "kit"
+        $apps = Join-Path $shDir "Applications"
+        New-Item -ItemType Directory -Path $kit -Force | Out-Null
+        $shText = (Get-Content -LiteralPath (Join-Path $kitDir "banhall-uploader.sh") -Raw).Replace('  https://*) : ;;', '  http*) : ;;')
+        [IO.File]::WriteAllText((Join-Path $kit "banhall-uploader.sh"), $shText)
+        $files = @{
+            "Halden Foods/2026 - Jul 31/Submitted/PD final.pdf" = "halden pd"
+            "Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx" = "halden hours"
+            'Société Northgate/2025 - Dec 31/Drafts/PD "draft".docx' = "northgate draft"
+            "Cedarline Systems/2025 - Mar 31/Submitted/old.pdf" = "already there"
+            "Cedarline Systems/2025 - Mar 31/Submitted/photo.png" = "not a document"
+            "Cedarline Systems/2025 - Mar 31/Submitted/blank.pdf" = ""
+            "Cedarline Systems/2025 - Mar 31/Submitted/refuse me.txt" = "refused"
+            "Client Template/2026 - Jul 31/Submitted/template.docx" = "template"
+        }
+        foreach ($rel in $files.Keys) {
+            $full = Join-Path $apps $rel
+            New-Item -ItemType Directory -Path (Split-Path -Parent $full) -Force | Out-Null
+            [IO.File]::WriteAllText($full, $files[$rel])
+        }
+        $shState.States["Cedarline Systems/2025 - Mar 31/Submitted/old.pdf"] = "here"
+        $shState.FailOnce[(Get-TestHash (Join-Path $apps "Halden Foods/2026 - Jul 31/Submitted/PD final.pdf"))] = $true
+        $shServer = Start-FakeBanhall $shState
+        [IO.File]::WriteAllText((Join-Path $kit "uploader-config.json"), "{`n  ""url"": ""$($shState.Base)"",`n  ""key"": ""$($shState.Key)"",`n  ""root"": """",`n  ""parallel"": 3`n}`n")
+        $env:RETRY_UNIT = "0"
+        $out = "y`n`n" | & $bashForKit.Source (Join-Path $kit "banhall-uploader.sh") $apps 2>&1
+        $shExit = $LASTEXITCODE
+        $shText1 = (@($out) -join "`n")
+        if ($env:BANHALL_TEST_VERBOSE) { Write-Host $shText1 }
+        $csvPath = Join-Path $kit "skipped-files.csv"
+        Check "scale full run (macOS shell) sends new files with their hashes, skips what Banhall has, lists the rest" {
+            $staged = @($shState.Staged | ForEach-Object { "$($_.path)" } | Sort-Object)
+            $skipReasons = @($shState.Skips | ForEach-Object { "$($_.reason)" } | Sort-Object)
+            $draft = @($shState.Staged | Where-Object { "$($_.path)" -like "Soci*" })
+            $draftHash = Get-TestHash (Join-Path $apps 'Société Northgate/2025 - Dec 31/Drafts/PD "draft".docx')
+            $csv = ""
+            if (Test-Path -LiteralPath $csvPath) { $csv = Get-Content -LiteralPath $csvPath -Raw }
+            (Expect "exit" 0 $shExit),
+            (Expect "staged" 4 $staged.Count),
+            (Expect "accented, quoted path" 'Société Northgate/2025 - Dec 31/Drafts/PD "draft".docx' "$($draft[0].path)"),
+            (Expect "hash" $draftHash "$($draft[0].hash)"),
+            (Expect "storage holds the bytes" $draftHash $shState.Blobs["$($draft[0].storageId)"]),
+            (Expect "retried after a failed upload" 1 $shState.Failed.Count),
+            (Expect "skips sent" "empty,excluded_folder,file_type,refused" ($skipReasons -join ",")),
+            (Expect "batch key" $true ("$($shState.BatchKeys[0])" -match '^uploader-\d{8}-\d{6}-[0-9a-f]{8}$')),
+            (Expect "summary" $true $shText1.Contains("Done. Added: 3   Already there: 1   Not taken in: 4")),
+            (Expect "csv" $true $csv.Contains("Banhall refused it")),
+            (Expect "server errors" "" (@($shState.ServerErrors) -join ";")) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+        $checkedBefore = @($shState.Checked).Count
+        $out2 = "y`n`n" | & $bashForKit.Source (Join-Path $kit "banhall-uploader.sh") $apps 2>&1
+        $shText2 = (@($out2) -join "`n")
+        Check "scale full run (macOS shell) a second run skips every finished file" {
+            (Expect "exit" 0 $LASTEXITCODE),
+            (Expect "resumed" $true $shText2.Contains("5 file(s) were finished in an earlier run")),
+            (Expect "nothing new" $true $shText2.Contains("Nothing new to send.")),
+            (Expect "no new check" $checkedBefore @($shState.Checked).Count) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+        Get-ChildItem -LiteralPath $kit -Filter "upload-done-*.txt" | Remove-Item
+        $shState.Old = $true
+        $out3 = "y`n`n" | & $bashForKit.Source (Join-Path $kit "banhall-uploader.sh") $apps 2>&1
+        $shText3 = (@($out3) -join "`n")
+        Check "scale full run (macOS shell) an older server gets the old route, without spreadsheets" {
+            $paths = @($shState.OldUploads | Sort-Object)
+            (Expect "says so" $true $shText3.Contains("older upload route")),
+            (Expect "no xlsx" 0 @($paths | Where-Object { $_ -like "*.xlsx" }).Count),
+            (Expect "old uploads" 4 $paths.Count) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+    } finally {
+        Remove-Item Env:RETRY_UNIT -ErrorAction SilentlyContinue
+        if ($shServer) { Stop-FakeBanhall $shServer }
+        Remove-Item -LiteralPath $shDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Check "scale Get-UploadCandidates lists every file it leaves out, with the reason" {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-skips-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $dir "keep.pdf") -Value "a"
+        Set-Content -LiteralPath (Join-Path $dir "photo.png") -Value "b"
+        Set-Content -LiteralPath (Join-Path $dir '~$temp.docx') -Value "c"
+        $scan = Get-UploadCandidates $dir (Get-AllowedExtensions)
+        $reasons = @($scan.Skips | ForEach-Object { "$($_.File.Name)=$($_.Reason)" })
+        (Expect "candidates" 1 @($scan.Candidates).Count),
+        (Expect "skip count" 2 $reasons.Count),
+        (Expect "png" $true ($reasons -contains "photo.png=extension")),
+        (Expect "temp" $true ($reasons -contains "~`$temp.docx=temp")) |
+            Where-Object { $_ } | Select-Object -First 1
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# The upload loop is a runspace pool, not -Parallel, so it runs on Windows
+# PowerShell 5.1 too; the old route stays as the fallback.
+Check "scale the uploader asks first, keeps the old route, and never uses -Parallel" {
+    $src = Get-Content -LiteralPath $uploaderPath -Raw
+    (Expect "check before upload" $true ($src.IndexOf("Invoke-CheckFiles") -lt $src.IndexOf("Invoke-UploadQueue"))),
+    (Expect "old route kept" $true $src.Contains('/ingestion/upload?path=')),
+    (Expect "fallback branch" $true $src.Contains('if ($check.Mode -eq "old")')),
+    (Expect "connection limit" $true $src.Contains("DefaultConnectionLimit")),
+    (Expect "resume filter" $true $src.Contains("Read-ResumeKeys")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
 # --- AC5: the gate wiring, and that a failing case actually fails it --------
 Check "AC5 loop-verify.sh runs the harness under set -e" {
     $gatePath = Join-Path $repoRoot "scripts/loop-verify.sh"

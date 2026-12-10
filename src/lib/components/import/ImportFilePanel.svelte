@@ -79,9 +79,8 @@
     detectFileKind,
     fileTypeLabel,
     formatFileSize,
-    inspectDocxRevisions,
     originalCaption,
-    renderDocxPreview,
+    readDocxPreview,
     renderEmailPreview,
     renderPdfPages,
     renderSpreadsheetPreview,
@@ -322,20 +321,17 @@
           const host = pdfHost;
           if (!host || signal.aborted) return;
           host.replaceChildren();
-          const result = await renderPdfPages(buffer, host, () => !signal.aborted);
+          const result = await renderPdfPages(buffer, host, () => !signal.aborted, signal);
           if (!signal.aborted) original = { status: "ready", kind: "pdf", ...result };
         } else if (kind === "docx") {
-          const [html, revisions] = await Promise.all([
-            renderDocxPreview(buffer),
-            inspectDocxRevisions(buffer),
-          ]);
+          const docx = await readDocxPreview(buffer);
           if (!signal.aborted) {
             original = {
               status: "ready",
               kind: "docx",
-              html,
-              trackChangeCount: revisions.trackChangeCount,
-              commentCount: revisions.commentCount,
+              html: docx.html,
+              trackChangeCount: docx.trackChangeCount,
+              commentCount: docx.commentCount,
             };
           }
         } else if (kind === "spreadsheet") {
@@ -734,6 +730,13 @@
         {#if id && fileQ.data === null}
           <div class="flex flex-1 items-start p-6">
             <p class="text-[0.8125rem] leading-[calc(18/13)] text-ink-secondary">This file is no longer in Import.</p>
+          </div>
+        {:else if id && fileQ.error && !file}
+          <!-- 2026-12-10: a file that could not be loaded says so here, never the app-wide error. -->
+          <div class="flex flex-1 items-start p-6">
+            <p role="alert" data-import-file-panel-error class="text-[0.8125rem] leading-[calc(18/13)] text-ink-secondary">
+              This file could not be loaded. Close it and open it again.
+            </p>
           </div>
         {:else if file && cells && can}
           <!-- Left document pane -->

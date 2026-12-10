@@ -93,7 +93,7 @@
           const host = pdfHost;
           if (!host || signal.aborted) return;
           host.replaceChildren();
-          const result = await renderPdfPages(data, host, () => !signal.aborted);
+          const result = await renderPdfPages(data, host, () => !signal.aborted, signal);
           if (!signal.aborted) loaded = { state: "pdf", ...result };
         } else if (kind === "word") {
           const html = await wordToSafeHtml(data);

@@ -4823,10 +4823,54 @@ export default defineSchema({
     read: v.number(),
     couldNotRead: v.number(),
     lastReadAt: v.optional(v.number()),
+    // 2026-12-10 widen (Import at real scale): files the browser or the
+    // uploader did not take in (wrong type, too large, could not be sent),
+    // each listed in importSkips. Absent means none.
+    skipped: v.optional(v.number()),
+    // 2026-12-10 widen: the run id the desktop uploader names its run with,
+    // so its files join one batch however long the run takes.
+    batchKey: v.optional(v.string()),
   })
     .index("by_startedAt", ["startedAt"])
     .index("by_lastFileAt", ["lastFileAt"])
-    .index("by_source_and_lastFileAt", ["source", "lastFileAt"]),
+    .index("by_source_and_lastFileAt", ["source", "lastFileAt"])
+    .index("by_source_and_batchKey", ["source", "batchKey"]),
+
+  // 2026-12-10 (Import at real scale): a company-year pairing group waiting
+  // for its recheck after files in it were read. Reads finishing close
+  // together share one recheck instead of each re-reading the whole group
+  // (ingestion.schedulePairRecheck); recomputePairs removes the row.
+  importPairRechecks: defineTable({
+    groupKey: v.string(),
+    dueAt: v.number(),
+  }).index("by_groupKey", ["groupKey"]),
+
+  // 2026-12-10 (Import at real scale): one row per file the Import page or
+  // the desktop uploader did not take in, with why, so nothing goes missing
+  // without a reason. Written by ingestion.recordImportSkips and the
+  // uploader's /ingestion/skips route; read by ingestion.importSkips.
+  importSkips: defineTable({
+    batchId: v.id("importBatches"),
+    path: v.string(),
+    name: v.string(),
+    extension: v.string(),
+    size: v.optional(v.number()),
+    reason: v.union(
+      v.literal("file_type"),
+      v.literal("too_large"),
+      v.literal("empty"),
+      v.literal("junk"),
+      v.literal("unreadable"),
+      v.literal("upload_failed"),
+      v.literal("refused"),
+      v.literal("in_deleted"),
+      v.literal("excluded_folder"),
+      v.literal("read_failed")
+    ),
+    detail: v.optional(v.string()),
+    itemId: v.optional(v.id("ingestionItems")),
+    createdAt: v.number(),
+  }).index("by_batchId", ["batchId"]),
 
   ingestionItems: defineTable({
     driveItemId: v.string(), // Graph item id — stable upsert key
@@ -5087,9 +5131,17 @@ export default defineSchema({
     // every Send back and edit after approval is importFileEvents.
     sentBackBy: v.optional(v.id("users")),
     sentBackAt: v.optional(v.number()),
+    // 2026-12-10 widen (Import at real scale): the scheduled read of a
+    // "fetched" file, so the stuck-read sweep (ingestion.reapStuckReads)
+    // knows when it ended without a result, and when the sweep already sent
+    // it back to be read once.
+    readJobId: v.optional(v.id("_scheduled_functions")),
+    readRetriedAt: v.optional(v.number()),
     updatedAt: v.number(),
   })
     .index("by_storageId", ["storageId"])
+    // 2026-12-10: the oldest files still waiting in a status ("fetched"), for the stuck-read sweep.
+    .index("by_status_and_updatedAt", ["status", "updatedAt"])
     // 2026-11-18 (Send back to review): the approved files that still point
     // at a Brain source, so Send back revokes a copy only when no other
     // approved file uses it, reading at most two files.

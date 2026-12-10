@@ -305,15 +305,18 @@ function answerSends(failing: ReadonlySet<string> = new Set()) {
   let urls = 0;
   let stored = 0;
   let batches = 0;
-  __setMutationHandler("ingestion:generateUploadUrl", () => `https://upload.test/${++urls}`);
+  __setMutationHandler("ingestion:generateImportUploadUrls", (args) =>
+    Array.from({ length: (args as { count: number }).count }, () => `https://upload.test/${++urls}`)
+  );
   __setMutationHandler("ingestion:startImportBatch", () => `batch-${++batches}`);
+  __setMutationHandler("ingestion:recordImportSkips", (args) => ({ recorded: (args as { skips: unknown[] }).skips.length }));
   let newFiles = 0;
   __setMutationHandler("ingestion:stageImportFiles", (args) => {
     const files = (args as { files: Array<{ path: string }> }).files;
     // The server counts them as New, as the real one does.
     newFiles += files.length;
     __setQueryDataForArgs("ingestion:sheetTotals", { tab: "review" }, totals(504 + newFiles, 7, 117, newFiles));
-    return files.map((entry) => ({ path: entry.path, outcome: "added" }));
+    return files.map((entry) => ({ path: entry.path, outcome: "staged" }));
   });
   __setMutationHandler("ingestion:finishImportBatch", () => null);
   __setMutationHandler("ingestion:reopenImportBatch", () => null);
@@ -322,12 +325,28 @@ function answerSends(failing: ReadonlySet<string> = new Set()) {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (!url.startsWith("https://upload.test/")) return realFetch(input, init);
-    const body = init?.body as File;
-    uploads.push(body.name);
-    if (failing.has(body.name)) return new Response("no", { status: 500 });
+    // The bytes read once, as a Blob, never the File (2026-12-10); the test files hold their own name.
+    const body = init?.body as Blob;
+    expect(body instanceof File).toBe(false);
+    const name = await body.text();
+    uploads.push(name);
+    if (failing.has(name)) return new Response("no", { status: 500 });
     return Response.json({ storageId: `storage-${++stored}` });
   });
   return { uploads };
+}
+
+/** Upload retries wait 1 s, 3 s and 9 s; the tests keep the waits short. */
+function quickRetries() {
+  const realTimeout = globalThis.setTimeout;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: TimerHandler, ms?: number, ...rest: unknown[]) =>
+    realTimeout(handler, ms !== undefined && ms >= 1_000 && ms <= 11_000 ? 1 : ms, ...rest)) as typeof setTimeout);
+}
+
+/** Loose files ask which company they are from; "Sort them later" sends them without one. */
+async function sortLater() {
+  await expect.element(page.getByRole("button", { name: "Sort them later" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Sort them later" }));
 }
 
 beforeEach(() => {
@@ -432,7 +451,7 @@ describe("Files 1: dropping files on the Import page", () => {
   it("adds a drop: skips what is already here without sending it, sends the rest, then shows To review with New on", async () => {
     const { uploads } = answerSends();
     await mountFiles1(1440);
-    __setQueryData("ingestion:importFilesHere", [await sha256Hex("already.pdf")]);
+    __setQueryData("ingestion:importFilesHere", [{ path: "already.pdf", state: "here" }]);
     // Switch to History first: a drop brings the page back to To review.
     await userEvent.click(page.getByRole("tab", { name: "History" }));
     __setPaginatedRows("ingestion:importHistory", []);
@@ -440,15 +459,21 @@ describe("Files 1: dropping files on the Import page", () => {
     const target = one("[data-import-page]")!;
     drag("dragover", target, transfer);
     drag("drop", target, transfer);
+    // Loose files: the page asks which company they are from.
+    await sortLater();
     await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0 }]);
-    // Asked before sending; only the two new files went up.
+    // Asked by path, hash and size just before sending; only the two new files went up.
     expect(__clientQueryCalls("ingestion:importFilesHere")).toHaveLength(1);
-    expect((__clientQueryCalls("ingestion:importFilesHere")[0] as { hashes: string[] }).hashes).toHaveLength(3);
-    expect(__mutationCalls("ingestion:startImportBatch")).toEqual([{ toSend: 2, alreadyHere: 1 }]);
+    const asked = (__clientQueryCalls("ingestion:importFilesHere")[0] as { files: Array<{ path: string; hash: string; size: number }> }).files;
+    expect(asked.map((entry) => entry.path)).toEqual(["already.pdf", "fresh one.pdf", "fresh two.pdf"]);
+    expect(asked[0]).toEqual({ path: "already.pdf", hash: await sha256Hex("already.pdf"), size: 11 });
+    expect(__mutationCalls("ingestion:startImportBatch")).toEqual([{ toSend: 3, alreadyHere: 0 }]);
     expect(uploads.sort()).toEqual(["fresh one.pdf", "fresh two.pdf"]);
-    const staged = __mutationCalls("ingestion:stageImportFiles").flatMap((call) => (call as { files: Array<{ path: string; storageId: string; contentHash: string }> }).files);
+    const staged = __mutationCalls("ingestion:stageImportFiles").flatMap((call) => (call as { files: Array<{ path: string; storageId: string; hash: string }> }).files);
     expect(staged.map((entry) => entry.path).sort()).toEqual(["fresh one.pdf", "fresh two.pdf"]);
-    expect(staged.every((entry) => /^storage-\d$/.test(entry.storageId) && /^[a-f0-9]{64}$/.test(entry.contentHash))).toBe(true);
+    expect(staged.every((entry) => /^storage-\d$/.test(entry.storageId) && /^[a-f0-9]{64}$/.test(entry.hash))).toBe(true);
+    // The empty file is listed as not taken in, on the batch.
+    expect(__mutationCalls("ingestion:recordImportSkips")).toEqual([{ batchId: "batch-1", skips: [{ path: "empty.pdf", size: 0, reason: "empty" }] }]);
     // To review, with the New filter on (it shows once the totals count New files).
     await expect.poll(() => one('[role="tab"][aria-selected="true"]')?.id).toBe("import-tab-review");
     await expect.poll(() => __activeQueryArgs("ingestion:sheetCompanies")).toContainEqual({ tab: "review", onlyToCheck: false, onlyNew: true });
@@ -463,22 +488,22 @@ describe("Files 1: dropping files on the Import page", () => {
     __setQueryData("ingestion:importFilesHere", []);
     await userEvent.click(page.getByRole("button", { name: "Add files" }));
     await expect.element(page.getByRole("menuitem", { name: "Files" })).toBeVisible();
-    await expect.element(page.getByRole("menuitem", { name: "A folder" })).toBeVisible();
+    await expect.element(page.getByRole("menuitem", { name: "Folders" })).toBeVisible();
     await userEvent.keyboard("{Escape}");
     const input = document.querySelector<HTMLInputElement>("[data-import-folder-input]")!;
     expect(input.hasAttribute("webkitdirectory")).toBe(true);
     const picked = [
       ...Array.from({ length: 12 }, (_, index) => inFolder(`Halden Foods/2025 - Jun 30/Submitted/0${index} HaldenFoods 2025-06-30 T1.SO Proofing ${index}.docx`)),
       inFolder("Halden Foods/2025 - Jun 30/~$Proofing.docx"),
-      inFolder("Halden Foods/2025 - Jun 30/budget.xlsx"),
+      inFolder("Halden Foods/2025 - Jun 30/photo.png"),
     ];
     Object.defineProperty(input, "files", { value: transferOf(picked).files, configurable: true });
     input.dispatchEvent(new Event("change", { bubbles: true }));
     await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0 }]);
     expect(uploads).toHaveLength(12);
     const calls = __mutationCalls("ingestion:stageImportFiles") as Array<{ files: Array<{ path: string }> }>;
-    // Staged ten at most a call, every path from the picked folder.
-    expect(calls.every((call) => call.files.length <= 10)).toBe(true);
+    // Staged 25 at most a call, every path from the picked folder.
+    expect(calls.every((call) => call.files.length <= 25)).toBe(true);
     expect(calls.flatMap((call) => call.files.map((entry) => entry.path)).every((path) => path.startsWith("Halden Foods/2025 - Jun 30/Submitted/"))).toBe(true);
     // The type Banhall does not read is said; the lock file is left out without a word.
     await expect.element(page.getByText("1 file was left out: 1 is not a type Banhall reads.")).toBeVisible();
@@ -486,20 +511,30 @@ describe("Files 1: dropping files on the Import page", () => {
 
   it("keeps going when a file fails to send, says how many, and sends them again with Try again", async () => {
     answerSends(new Set(["broken.pdf"]));
+    quickRetries();
     await mountFiles1(1440);
     __setQueryData("ingestion:importFilesHere", []);
     const transfer = transferOf([pdf("good.pdf"), pdf("broken.pdf"), pdf("fine.pdf")]);
     const target = one("[data-import-page]")!;
     drag("drop", target, transfer);
+    await sortLater();
     await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 1 }]);
+    // Tried four times, then listed with its reason, never as an app error.
+    expect(__mutationCalls("ingestion:recordImportSkips")).toEqual([
+      { batchId: "batch-1", skips: [{ path: "broken.pdf", size: 10, reason: "upload_failed", detail: "The upload was refused (HTTP 500)." }] },
+    ]);
     // The server's view of the batch, as the status line reads it.
     __setQueryData("ingestion:importActivity", [
       { _id: "batch-1", source: "page", mine: true, addedByName: "Jordan Ellis", startedAt: Date.now(), lastFileAt: Date.now(), toSend: 3, sendingDone: true, added: 2, alreadyHere: 0, failed: 1, read: 0, couldNotRead: 0 },
     ]);
-    await expect.poll(() => text(one("[data-import-status-text]"))).toBe("2 files added. 0 read so far. 1 could not be sent.");
+    await expect.poll(() => text(one("[data-import-status-text]"))).toBe("2 files added. 0 read so far. 1 file not taken in.");
+    // See which: the file and its reason.
+    await userEvent.click(page.getByRole("button", { name: "See which" }));
+    await expect.poll(() => text(one("[data-import-skip-reason]"))).toBe("Could not be sent. The upload was refused (HTTP 500).");
     vi.restoreAllMocks();
     answerSends();
-    await userEvent.click(page.getByRole("button", { name: "Try again" }));
+    // Try again from the list sends it again (the status line has it too).
+    await userEvent.click(one("[data-import-skips-retry]")!);
     await expect.poll(() => __mutationCalls("ingestion:reopenImportBatch")).toEqual([{ batchId: "batch-1" }]);
     await expect.poll(() => __mutationCalls("ingestion:finishImportBatch").at(-1)).toEqual({ batchId: "batch-1", failed: 0 });
     const staged = __mutationCalls("ingestion:stageImportFiles").at(-1) as { files: Array<{ path: string }> };
@@ -508,13 +543,16 @@ describe("Files 1: dropping files on the Import page", () => {
 
   it("keeps an earlier drop's failed files for Try again when another drop follows, and sends each into its own batch", async () => {
     answerSends(new Set(["broken.pdf"]));
+    quickRetries();
     await mountFiles1(1440);
     __setQueryData("ingestion:importFilesHere", []);
     const target = one("[data-import-page]")!;
     drag("drop", target, transferOf([pdf("good.pdf"), pdf("broken.pdf")]));
+    await sortLater();
     await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 1 }]);
     // A second drop, all of it sent, before anyone presses Try again.
     drag("drop", target, transferOf([pdf("later.pdf")]));
+    await sortLater();
     await expect.poll(() => __mutationCalls("ingestion:finishImportBatch").at(-1)).toEqual({ batchId: "batch-2", failed: 0 });
     const at = Date.now();
     __setQueryData("ingestion:importActivity", [
@@ -559,6 +597,7 @@ describe("Files 1: dropping files on the Import page", () => {
     await expect.poll(() => one("[data-import-page]")).not.toBeNull();
     __setQueryData("ingestion:importFilesHere", []);
     drag("drop", one("[data-import-page]")!, transferOf([pdf("slow.pdf")]));
+    await sortLater();
     await expect.poll(() => importUploads.phase).toBe("sending");
     expect(closing()).toBe(true);
     // Away from Import: the send carries on, and so does the warning.
@@ -576,12 +615,13 @@ describe("Files 1: dropping files on the Import page", () => {
     __setQueryData("ingestion:importFilesHere", []);
     const transfer = transferOf([pdf("Report.pdf", "Halden Foods report"), pdf("Report.pdf", "Northgate Labs report")]);
     drag("drop", one("[data-import-page]")!, transfer);
+    await sortLater();
     await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0 }]);
     expect(__mutationCalls("ingestion:startImportBatch")).toEqual([{ toSend: 2, alreadyHere: 0 }]);
-    expect(uploads).toEqual(["Report.pdf", "Report.pdf"]);
-    const staged = __mutationCalls("ingestion:stageImportFiles").flatMap((call) => (call as { files: Array<{ path: string; contentHash: string }> }).files);
+    expect(uploads.sort()).toEqual(["Halden Foods report", "Northgate Labs report"]);
+    const staged = __mutationCalls("ingestion:stageImportFiles").flatMap((call) => (call as { files: Array<{ path: string; hash: string }> }).files);
     expect(staged.map((entry) => entry.path)).toEqual(["Report.pdf", "Report.pdf"]);
-    expect(new Set(staged.map((entry) => entry.contentHash)).size).toBe(2);
+    expect(new Set(staged.map((entry) => entry.hash)).size).toBe(2);
   });
 
   it("keeps the status region on the page before anything is sent, and speaks a new sentence but not every count", async () => {
@@ -820,7 +860,7 @@ describe("History", () => {
     __setPaginatedRows(
       "ingestion:importHistory",
       [
-        { key: "b3", startedAt: day, source: "page", who: "Jordan Ellis", added: 52, alreadyHere: 12, couldNotRead: 1, notSent: 0 },
+        { key: "b3", startedAt: day, source: "page", who: "Jordan Ellis", added: 52, alreadyHere: 12, couldNotRead: 1, notSent: 0, skipped: 3 },
         { key: "b2", startedAt: day - 3_600_000, source: "uploader", who: null, added: 412, alreadyHere: 30, couldNotRead: 4, notSent: 0 },
         { key: "b1", startedAt: day - 7_200_000, source: "page", who: "Priya Nair", added: 9, alreadyHere: 0, couldNotRead: 0, notSent: 2 },
         { key: "r1", startedAt: day - 86_400_000, source: "onedrive", who: "Dana Whitlock", added: 1204, alreadyHere: null, couldNotRead: null, notSent: 0 },
@@ -833,13 +873,25 @@ describe("History", () => {
     // No toolbar or sheet on History.
     expect(one("[data-import-toolbar]")).toBeNull();
     const header = all('[data-import-history-header] [role="columnheader"]').map((node) => text(node));
-    expect(header).toEqual(["When", "Who", "How it came", "Added", "Already here", "Could not be read"]);
+    expect(header).toEqual(["When", "Who", "How it came", "Added", "Already here", "Could not be read", "Not taken in"]);
     const cells = (key: string) =>
       all('[role="cell"]', all("[data-import-history-row]")[["b3", "b2", "b1", "r1"].indexOf(key)]).slice(1).map((node) => text(node));
-    expect(cells("b3")).toEqual(["Jordan Ellis", "Added on this page", "52", "12", "1"]);
-    expect(cells("b2")).toEqual(["Not recorded", "The uploader", "412", "30", "4"]);
-    expect(cells("b1")).toEqual(["Priya Nair", "Added on this page", "9, 2 not sent", "0", "0"]);
-    expect(cells("r1")).toEqual(["Dana Whitlock", "OneDrive sync", "1,204", "Not counted", "Not counted"]);
+    expect(cells("b3")).toEqual(["Jordan Ellis", "Added on this page", "52", "12", "1", "3"]);
+    expect(cells("b2")).toEqual(["Not recorded", "The uploader", "412", "30", "4", "0"]);
+    expect(cells("b1")).toEqual(["Priya Nair", "Added on this page", "9, 2 not sent", "0", "0", "0"]);
+    expect(cells("r1")).toEqual(["Dana Whitlock", "OneDrive sync", "1,204", "Not counted", "Not counted", "0"]);
+    // 2026-12-10: a batch's files not taken in open from its count, read from the server.
+    __setPaginatedRows("ingestion:importSkips", [
+      { path: "Halden Foods/2025 - Jun 30/Submitted/PD.docx", name: "PD.docx", extension: "docx", size: 2048, reason: "in_deleted", batchId: "b3", createdAt: day, itemId: "item-9" },
+      { path: "Halden Foods/photo.png", name: "photo.png", extension: "png", size: 10, reason: "file_type", batchId: "b3", createdAt: day },
+    ]);
+    __setMutationHandler("ingestion:restoreItems", () => ({ done: 1, skipped: [] }));
+    await userEvent.click(page.getByRole("button", { name: "See the 3 files not taken in" }));
+    await expect.poll(() => all("[data-import-skip]").length).toBe(2);
+    expect(all("[data-import-skip-reason]").map((node) => text(node))).toEqual(["In Deleted", "Not a type Banhall reads"]);
+    await userEvent.click(page.getByRole("button", { name: "Put back" }));
+    await expect.poll(() => __mutationCalls("ingestion:restoreItems")).toEqual([{ ids: ["item-9"] }]);
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
     // The sheet's header row: 36px on the gray-50 fill.
     expect(box(one("[data-import-history-header]")!).height).toBeCloseTo(board(36), 0);
     await page.screenshot({ path: `${CAPTURES}/history-1440.png` });

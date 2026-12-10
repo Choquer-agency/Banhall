@@ -3,52 +3,77 @@
  * (2026-11-12, Paper Files 1 and 2). One per tab (`importUploads`), so a
  * send carries on while the person moves around the app.
  *
- * For a drop or Add files: the files are sorted (junk, type and size left
- * out, importIntake.ts), each is hashed (SHA-256) and the server is asked
- * which are already here (ingestion.importFilesHere, 200 at a time), so
- * those are skipped without sending their bytes. A batch is started with
- * what is left (ingestion.startImportBatch). Then three files at a time go
- * up through upload URLs (ingestion.generateUploadUrl, the shared
- * uploadOriginal transport) while one queue stages what went up, up to ten
- * files a call (ingestion.stageImportFiles), one call after another, so the
- * company counts are written once a group. A file that fails never stops
- * the rest; the tab keeps it, with its batch, for "Try again". At the end the batch hears how
- * many could not be sent (ingestion.finishImportBatch). A second drop
- * waits for the first to finish.
- *
- * Greptile fixes (2026-11-17): files that could not be sent are kept with
- * their own batch, so a later drop never takes "Try again" away from them;
- * "Try again" sends each batch's files back into that batch. And the sender
- * itself warns before the tab is closed while it checks or sends, so the
- * warning stays when the person leaves the Import page mid-send (the send
- * carries on) and goes once nothing is being sent.
+ * Import at scale (2026-12-10). A client's Applications folder is about
+ * 344 companies and 10,000 to 20,000 files, many of them OneDrive "online
+ * only", on a laptop whose disk is smaller than the folder. So:
+ * - Nothing is read up front. Files go through a small pipeline, a group at
+ *   a time (up to 25 files and 64 MB): each file is read ONCE into memory,
+ *   hashed from those bytes, and the server is asked which of the group are
+ *   here already (ingestion.importFilesHere, by path, hash and size). While
+ *   one group is sent the next is read, so at most two groups' bytes are
+ *   held at once.
+ * - "here" is skipped. "in_deleted" is listed as In Deleted, with Put back.
+ *   "bytes_known" is staged with no upload (the server reuses the stored
+ *   copy). "new" goes up through upload URLs asked for a group at a time
+ *   (ingestion.generateImportUploadUrls), five at a time, each a Blob of the
+ *   bytes already read, never the live File (originalUpload.ts uploadBytes:
+ *   three more tries after 1 s, 3 s and 9 s).
+ * - What went up is staged up to 25 files a call (ingestion.stageImportFiles),
+ *   with what the admin chose about the pick (`context`).
+ * - Every file not taken in (left out, unreadable, not sent, refused, in
+ *   Deleted, its company folder unticked) is kept with its reason and
+ *   recorded on the batch (ingestion.recordImportSkips), never console.error
+ *   or the app-wide error toast. "Try again" sends the ones that can be
+ *   helped (unreadable, not sent, refused) back into their own batch.
+ * - The run is kept in this browser (importRunStore.ts): each file's path,
+ *   size, last change and where it got to. After a crash or a closed tab
+ *   the status line offers "Resume the run"; files already done are known
+ *   by path, size and last change and are not read again.
+ * A second drop waits for the first to finish. The sender warns before the
+ * tab is closed while it sends, wherever the person is in the app.
  */
 import type { Id } from "../../../../convex/_generated/dataModel";
-import { uploadOriginal } from "$lib/uploads/originalUpload";
-import { leftOutText, sortIntake, type IntakeFile, type LocalSending } from "./importIntake";
+import { readFileOnce, UnreadableFileError, uploadBytes } from "$lib/uploads/originalUpload";
+import type { LocalSending } from "./importIntake";
+import {
+  FILES_HERE_MAX,
+  SKIPS_MAX,
+  STAGE_FILES_MAX,
+  UPLOAD_URLS_MAX,
+  type FilesHereRow,
+  type ImportSkipReason,
+  type SkipRecord,
+  type StageFile,
+  type StageRow,
+} from "./importContract";
+import type { FolderHandle, PlannedFile } from "./importPick";
+import { defaultRunStore, doneKeys, fileKey, MemoryRunStore, stillToDo, type RunStore, type SavedFile, type SavedPlan, type SavedRun } from "./importRunStore";
+import { canRetry, type SkipEntry } from "./importSkips";
 
 /** Files sent at once. */
-export const UPLOAD_CONCURRENCY = 3;
-/** Files one staging call takes (the server's limit). */
-export const STAGE_GROUP = 10;
-/** Hashes one "already here" question takes (the server's limit). */
-export const HASH_GROUP = 200;
-
-type StageOutcome = { path: string; outcome: "added" | "already_here" | "refused"; reason?: string };
+export const UPLOAD_CONCURRENCY = 5;
+/** Files one staging call takes (the server takes up to 50). */
+export const STAGE_GROUP = 25;
+/** Files read and checked together. */
+export const CHECK_GROUP = Math.min(25, FILES_HERE_MAX, UPLOAD_URLS_MAX);
+/** Bytes a group holds at most (one bigger file is a group of its own). */
+export const CHECK_GROUP_BYTES = 64 * 1024 * 1024;
 
 export type UploadDeps = {
-  filesHere: (hashes: string[]) => Promise<string[] | null | undefined>;
+  filesHere: (files: Array<{ path: string; hash: string; size: number }>) => Promise<FilesHereRow[] | null | undefined>;
   startBatch: (args: { toSend: number; alreadyHere: number }) => Promise<Id<"importBatches">>;
-  generateUploadUrl: () => Promise<string>;
-  stage: (args: {
-    batchId: Id<"importBatches">;
-    files: Array<{ path: string; storageId: Id<"_storage">; contentHash: string; lastModifiedAt: number }>;
-  }) => Promise<StageOutcome[]>;
+  uploadUrls: (count: number) => Promise<string[]>;
+  stage: (args: { batchId: Id<"importBatches">; files: StageFile[] }) => Promise<StageRow[]>;
+  recordSkips: (args: { batchId: Id<"importBatches">; skips: SkipRecord[] }) => Promise<unknown>;
   finish: (args: { batchId: Id<"importBatches">; failed: number }) => Promise<unknown>;
   reopen: (args: { batchId: Id<"importBatches"> }) => Promise<unknown>;
   fetch: typeof fetch;
-  /** SHA-256 hex of a file's bytes; the browser's own by default. */
-  hash?: (file: File) => Promise<string>;
+  /** SHA-256 hex of bytes; the browser's own by default. */
+  hash?: (bytes: ArrayBuffer) => Promise<string>;
+  /** Where the run is kept; this browser's IndexedDB by default. */
+  store?: RunStore;
+  /** Waits between upload tries (tests make them instant). */
+  sleep?: (ms: number) => Promise<void>;
 };
 
 export type AddCallbacks = {
@@ -60,12 +85,81 @@ export type AddCallbacks = {
   onError?: (error: unknown) => void;
 };
 
-type Prepared = IntakeFile & { hash: string };
+/** A run to send: the planned files, and what was left out before sending. */
+export type RunInput = {
+  files: readonly PlannedFile[];
+  /** Left out before sending (wrong type, too large, empty, company folder not ticked). */
+  skips?: readonly SkipEntry[];
+  /** How the pick was read, kept so a resume gives the same paths. */
+  plan?: SavedPlan;
+  folderName?: string | null;
+  handle?: FolderHandle | null;
+  /** Carry on the kept run: files it already finished are not read again. */
+  resume?: boolean;
+};
+
+/** A run kept from before, with files still to send. */
+export type SavedOffer = { left: number; folderName: string | null; handle: FolderHandle | null; plan: SavedPlan };
+
+/** The SHA-256 hex of bytes. */
+export async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 /** The SHA-256 hex of a file's bytes. */
 export async function sha256OfFile(file: File): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return sha256Hex(await file.arrayBuffer());
+}
+
+/** Splits files into groups of up to `count` files and `bytes` bytes, in order. */
+export function checkGroups<T extends { file: { size: number } }>(files: readonly T[], count = CHECK_GROUP, bytes = CHECK_GROUP_BYTES): T[][] {
+  const groups: T[][] = [];
+  let current: T[] = [];
+  let held = 0;
+  for (const entry of files) {
+    if (current.length > 0 && (current.length >= count || held + entry.file.size > bytes)) {
+      groups.push(current);
+      current = [];
+      held = 0;
+    }
+    current.push(entry);
+    held += entry.file.size;
+  }
+  if (current.length > 0) groups.push(current);
+  return groups;
+}
+
+type Read = { entry: PlannedFile; bytes: ArrayBuffer | null; hash: string; unreadable: boolean };
+type Ready = { entry: PlannedFile; hash: string; storageId?: Id<"_storage"> };
+
+function stageFileOf({ entry, hash, storageId }: Ready): StageFile {
+  const name = entry.path.split("/").pop() ?? entry.path;
+  return {
+    path: entry.path,
+    name,
+    size: entry.file.size,
+    lastModifiedAt: entry.file.lastModified,
+    hash,
+    ...(storageId ? { storageId } : {}),
+    ...(entry.context ? { context: entry.context } : {}),
+  };
+}
+
+function savedOf(entry: PlannedFile, state: SavedFile["state"], hash?: string, reason?: ImportSkipReason, detail?: string): SavedFile {
+  return {
+    path: entry.path,
+    size: entry.file.size,
+    lastModified: entry.file.lastModified,
+    state,
+    ...(hash ? { hash } : {}),
+    ...(reason ? { reason } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
+
+function newRunId(): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `run-${Date.now()}-${Math.random()}`;
 }
 
 export class ImportUploads {
@@ -76,10 +170,20 @@ export class ImportUploads {
   checked = $state(0);
   toSend = $state(0);
   sent = $state(0);
-  /** Files this tab could not send, each batch's kept apart for "Try again". */
-  failedBatches = $state.raw<Array<{ batchId: Id<"importBatches">; files: Prepared[] }>>([]);
+  alreadyHere = $state(0);
+  /** This run's files not taken in, with their reasons (the "See which" list). */
+  skips = $state.raw<SkipEntry[]>([]);
+  /** Files this tab could send again, each batch's kept apart for "Try again". */
+  failedBatches = $state.raw<Array<{ batchId: Id<"importBatches">; files: PlannedFile[] }>>([]);
+  /** A run kept from before that can carry on. */
+  saved = $state.raw<SavedOffer | null>(null);
+  /** While the page walks a picked or dropped folder: files found so far. */
+  found = $state<number | null>(null);
 
   #deps: UploadDeps | null = null;
+  #store: RunStore | null = null;
+  /** The batch of the run kept in the store: only its files are written there. */
+  #storeBatch: Id<"importBatches"> | null = null;
   #queue: Promise<void> = Promise.resolve();
   #warning = false;
   #warn = (event: BeforeUnloadEvent) => {
@@ -87,9 +191,11 @@ export class ImportUploads {
     event.returnValue = "";
   };
 
-  /** The page hands in its Convex calls (they keep working after it unmounts). */
+  /** The page hands in its Convex calls (they keep working after it unmounts), then the kept run is looked up. */
   connect(deps: UploadDeps) {
     this.#deps = deps;
+    this.#store = deps.store ?? this.#store ?? defaultRunStore();
+    if (!this.busy) void this.#loadSaved();
   }
 
   get phase(): "idle" | "checking" | "sending" | "done" {
@@ -101,13 +207,21 @@ export class ImportUploads {
     return this.#phase === "checking" || this.#phase === "sending";
   }
 
-  /** Every file this tab could not send, whichever batch it belongs to. */
-  get failed(): readonly Prepared[] {
+  /** Every file this tab could send again, whichever batch it belongs to. */
+  get failed(): readonly PlannedFile[] {
     return this.failedBatches.flatMap((entry) => entry.files);
+  }
+
+  /** The page is walking a folder (count), or has finished (null). */
+  reading(count: number | null) {
+    this.found = count;
   }
 
   /** What the status line needs from this tab. */
   get local(): LocalSending | null {
+    if (this.found !== null && !this.busy) {
+      return { batchId: this.batchId, phase: "checking", checking: 0, checked: 0, toSend: 0, sent: 0, failed: this.failed.length, found: this.found };
+    }
     if (this.#phase === "idle") return null;
     return {
       batchId: this.batchId,
@@ -118,13 +232,15 @@ export class ImportUploads {
       sent: this.sent,
       // All this tab holds: "Try again" sends every one of them.
       failed: this.failed.length,
+      alreadyHere: this.alreadyHere,
+      notTakenIn: this.skips.length,
     };
   }
 
   /**
-   * Closing the tab while files are checked or sent would lose them, so the
-   * tab warns then, wherever the person is in the app. The warning goes as
-   * soon as nothing is being sent.
+   * Closing the tab while files are sent would stop them (the kept run can
+   * carry on later), so the tab warns then, wherever the person is in the
+   * app. The warning goes as soon as nothing is being sent.
    */
   #setPhase(next: "idle" | "checking" | "sending" | "done") {
     this.#phase = next;
@@ -135,8 +251,8 @@ export class ImportUploads {
     else window.removeEventListener("beforeunload", this.#warn);
   }
 
-  /** The files of one batch that could not be sent, in its place (oldest first); none drops the batch. */
-  #keepFailed(batchId: Id<"importBatches">, files: Prepared[]) {
+  /** The files of one batch that can be sent again, in its place (oldest first); none drops the batch. */
+  #keepFailed(batchId: Id<"importBatches">, files: PlannedFile[]) {
     const known = this.failedBatches.some((entry) => entry.batchId === batchId);
     const next = known
       ? this.failedBatches.map((entry) => (entry.batchId === batchId ? { batchId, files } : entry))
@@ -144,7 +260,37 @@ export class ImportUploads {
     this.failedBatches = next.filter((entry) => entry.files.length > 0);
   }
 
-  /** Back to nothing (tests, and nothing else). */
+  async #loadSaved() {
+    const kept = await this.#store?.load();
+    if (!kept) {
+      this.saved = null;
+      return;
+    }
+    const left = kept.files.filter(stillToDo).length;
+    if (left === 0) {
+      void this.#store?.clear();
+      this.saved = null;
+      return;
+    }
+    this.saved = { left, folderName: kept.run.folderName, handle: kept.run.handle ?? null, plan: kept.run.plan };
+  }
+
+  /** A kept run with nothing left to try again is finished: nothing to resume. */
+  async #clearIfDone(batchId: Id<"importBatches">) {
+    if (this.#storeBatch !== batchId) return;
+    if (this.failedBatches.some((entry) => entry.batchId === batchId)) return;
+    this.#storeBatch = null;
+    await this.#store?.clear();
+  }
+
+  /** Forgets the kept run ("Not now" on the resume line keeps it; this is for a new run or a finished one). */
+  async forgetSaved() {
+    this.saved = null;
+    this.#storeBatch = null;
+    await this.#store?.clear();
+  }
+
+  /** Back to nothing, with the run kept in memory only (tests, and nothing else). */
   reset() {
     this.#setPhase("idle");
     this.batchId = null;
@@ -152,33 +298,42 @@ export class ImportUploads {
     this.checked = 0;
     this.toSend = 0;
     this.sent = 0;
+    this.alreadyHere = 0;
+    this.skips = [];
     this.failedBatches = [];
+    this.saved = null;
+    this.found = null;
     this.#deps = null;
+    this.#store = new MemoryRunStore();
+    this.#storeBatch = null;
     this.#queue = Promise.resolve();
   }
 
-  /** Adds dropped or picked files; a drop while another runs waits its turn. */
-  add(files: readonly IntakeFile[], callbacks: AddCallbacks = {}): Promise<void> {
-    const run = this.#queue.then(() => this.#add(files, callbacks));
+  /** Adds a run of planned files; a drop while another runs waits its turn. */
+  add(input: RunInput, callbacks: AddCallbacks = {}): Promise<void> {
+    const run = this.#queue.then(() => this.#add(input, callbacks));
     this.#queue = run.catch(() => {});
     return run;
   }
 
   /**
-   * "Try again": sends the files that could not be sent, each into its own
-   * batch, the older batches first. A drop made since never takes them away.
+   * "Try again": sends the files that can be helped by it (unreadable, not
+   * sent, refused) each into its own batch, the older batches first. A drop
+   * made since never takes them away.
    */
   retry(callbacks: AddCallbacks = {}): Promise<void> {
     const run = this.#queue.then(async () => {
       const deps = this.#deps;
       if (!deps) return;
-      for (const entry of this.failedBatches) {
-        // A file the browser could not read stays failed: sending cannot help it.
-        const files = entry.files.filter((file) => file.hash);
-        if (files.length === 0) continue;
+      for (const entry of [...this.failedBatches]) {
         try {
           await deps.reopen({ batchId: entry.batchId });
-          await this.#send(deps, entry.batchId, files, callbacks);
+          this.batchId = entry.batchId;
+          const retried = new Set(entry.files.map((file) => file.path));
+          this.skips = this.skips.filter((skip) => !(retried.has(skip.path) && canRetry(skip.reason)));
+          this.#keepFailed(entry.batchId, []);
+          await this.#send(deps, entry.batchId, entry.files, callbacks);
+          await this.#clearIfDone(entry.batchId);
         } catch (error) {
           this.#setPhase("done");
           callbacks.onError?.(error);
@@ -190,61 +345,56 @@ export class ImportUploads {
     return run;
   }
 
-  async #add(files: readonly IntakeFile[], callbacks: AddCallbacks) {
+  async #add(input: RunInput, callbacks: AddCallbacks) {
     const deps = this.#deps;
     if (!deps) return;
-    const { add, leftOut } = sortIntake(files);
-    const left = leftOutText(leftOut);
-    if (left) callbacks.onLeftOut?.(left);
-    if (add.length === 0) return;
+    const store = this.#store ?? defaultRunStore();
+    this.#store = store;
     // Files an earlier drop could not send stay with that batch ("Try again").
     const earlier = this.batchId;
     try {
+      let files = [...input.files];
+      let batchId: Id<"importBatches"> | null = null;
+      const kept = input.resume ? await store.load() : null;
+      if (kept) {
+        const done = doneKeys(kept.files);
+        files = files.filter((entry) => !done.has(fileKey({ path: entry.path, size: entry.file.size, lastModified: entry.file.lastModified })));
+        batchId = (kept.run.batchId as Id<"importBatches"> | null) ?? null;
+      }
+      this.saved = null;
       this.batchId = null;
-      this.#setPhase("checking");
-      this.checking = add.length;
-      this.checked = 0;
-      const hash = deps.hash ?? sha256OfFile;
-      const prepared: Prepared[] = [];
-      const here = new Set<string>();
-      let asked = 0;
-      const ask = async (upTo: number) => {
-        const hashes = prepared.slice(asked, upTo).map((entry) => entry.hash);
-        asked = upTo;
-        if (hashes.length === 0) return;
-        for (const found of (await deps.filesHere(hashes)) ?? []) here.add(found);
-      };
-      for (const entry of add) {
-        let digest: string;
-        try {
-          digest = await hash(entry.file);
-        } catch {
-          // A file the browser cannot read cannot be sent either.
-          digest = "";
-        }
-        prepared.push({ ...entry, hash: digest });
-        this.checked += 1;
-        if (prepared.length - asked >= HASH_GROUP) await ask(prepared.length);
+      this.alreadyHere = 0;
+      this.skips = [...(input.skips ?? [])];
+      if (files.length === 0 && this.skips.length === 0) {
+        if (kept) await store.clear();
+        this.batchId = earlier;
+        return;
       }
-      await ask(prepared.length);
-
-      // Already here, or the same bytes earlier in this drop: skipped unsent.
-      const toSend: Prepared[] = [];
-      const unreadable: Prepared[] = [];
-      const seen = new Set<string>();
-      let alreadyHere = 0;
-      for (const entry of prepared) {
-        if (!entry.hash) unreadable.push(entry);
-        else if (here.has(entry.hash) || seen.has(entry.hash)) alreadyHere += 1;
-        else {
-          seen.add(entry.hash);
-          toSend.push(entry);
-        }
+      if (batchId) {
+        await deps.reopen({ batchId });
+      } else {
+        batchId = await deps.startBatch({ toSend: files.length, alreadyHere: 0 });
       }
-      const batchId = await deps.startBatch({ toSend: toSend.length + unreadable.length, alreadyHere });
       this.batchId = batchId;
-      this.#keepFailed(batchId, unreadable);
-      await this.#send(deps, batchId, toSend, callbacks);
+      this.#storeBatch = batchId;
+      if (kept) {
+        await store.update({ batchId, updatedAt: Date.now() }, []);
+      } else {
+        const now = Date.now();
+        const run: SavedRun = {
+          id: newRunId(),
+          batchId,
+          startedAt: now,
+          updatedAt: now,
+          folderName: input.folderName ?? null,
+          plan: input.plan ?? { roots: [] },
+          handle: input.handle ?? null,
+        };
+        await store.begin(run, files.map((entry) => savedOf(entry, "pending")));
+      }
+      await this.#recordSkips(deps, batchId, this.skips);
+      await this.#send(deps, batchId, files, callbacks);
+      await this.#clearIfDone(batchId);
     } catch (error) {
       // Stopped before its batch began: the line goes back to the earlier one.
       if (!this.batchId) this.batchId = earlier;
@@ -253,46 +403,110 @@ export class ImportUploads {
     }
   }
 
-  /** Sends `files` three at a time and stages them ten at a time, then tells the batch how many failed. */
-  async #send(deps: UploadDeps, batchId: Id<"importBatches">, files: readonly Prepared[], callbacks: AddCallbacks) {
-    const kept = this.failedBatches.find((entry) => entry.batchId === batchId)?.files ?? [];
-    const failed: Prepared[] = kept.filter((entry) => !entry.hash);
+  async #recordSkips(deps: UploadDeps, batchId: Id<"importBatches">, skips: readonly SkipEntry[]) {
+    for (let start = 0; start < skips.length; start += SKIPS_MAX) {
+      const group = skips.slice(start, start + SKIPS_MAX).map(({ path, size, reason, detail }) => ({
+        path,
+        ...(size !== undefined ? { size } : {}),
+        reason,
+        ...(detail ? { detail } : {}),
+      }));
+      try {
+        await deps.recordSkips({ batchId, skips: group });
+      } catch {
+        // The tab still lists them; History misses them. Never an app error.
+      }
+    }
+  }
+
+  /** Reads one file once and hashes those bytes. */
+  async #read(deps: UploadDeps, entry: PlannedFile): Promise<Read> {
+    try {
+      const bytes = await readFileOnce(entry.file);
+      const hash = await (deps.hash ?? sha256Hex)(bytes);
+      return { entry, bytes, hash, unreadable: false };
+    } catch (error) {
+      if (!(error instanceof UnreadableFileError)) throw error;
+      return { entry, bytes: null, hash: "", unreadable: true };
+    }
+  }
+
+  /** Reads a group, one file at a time (OneDrive fetches each as it is read). */
+  async #readGroup(deps: UploadDeps, group: readonly PlannedFile[]): Promise<Read[]> {
+    const out: Read[] = [];
+    for (const entry of group) {
+      out.push(await this.#read(deps, entry));
+      this.checked += 1;
+    }
+    return out;
+  }
+
+  /** Sends `files` a group at a time, then tells the batch how many could not be sent. */
+  async #send(deps: UploadDeps, batchId: Id<"importBatches">, files: readonly PlannedFile[], callbacks: AddCallbacks) {
+    const store = this.#store;
     this.#setPhase("sending");
-    this.toSend = files.length + failed.length;
+    this.toSend = files.length;
+    this.checking = files.length;
+    this.checked = 0;
     this.sent = 0;
     let firstAdded = false;
+    const again: PlannedFile[] = [];
+    const newSkips: SkipEntry[] = [];
+    const changed: SavedFile[] = [];
 
-    // What went up, waiting to be staged; one staging call at a time.
-    const waiting: Array<{ entry: Prepared; storageId: Id<"_storage"> }> = [];
-    let staging: Promise<void> | null = null;
+    const skip = (entry: PlannedFile, reason: ImportSkipReason, hash?: string, detail?: string, itemId?: Id<"ingestionItems">) => {
+      const item: SkipEntry = { path: entry.path, size: entry.file.size, reason, ...(detail ? { detail } : {}), ...(itemId ? { itemId } : {}) };
+      newSkips.push(item);
+      this.skips = [...this.skips, item];
+      if (canRetry(reason)) again.push(entry);
+      changed.push(savedOf(entry, "skipped", hash, reason, detail));
+    };
+    const done = (entry: PlannedFile, hash: string) => changed.push(savedOf(entry, "done", hash));
+    const flush = async () => {
+      const skipsNow = newSkips.splice(0);
+      const savedNow = changed.splice(0);
+      await this.#recordSkips(deps, batchId, skipsNow);
+      if (store && savedNow.length > 0 && this.#storeBatch === batchId) await store.update({ updatedAt: Date.now() }, savedNow);
+    };
+
+    // What went up (or needs no upload), waiting to be staged; one staging call at a time.
+    const waiting: Ready[] = [];
     const stageWaiting = async () => {
       while (waiting.length > 0) {
-        const group = waiting.splice(0, STAGE_GROUP);
+        const group = waiting.splice(0, Math.min(STAGE_GROUP, STAGE_FILES_MAX));
+        let rows: StageRow[] = [];
         try {
-          const outcomes = await deps.stage({
-            batchId,
-            files: group.map(({ entry, storageId }) => ({
-              path: entry.path,
-              storageId,
-              contentHash: entry.hash,
-              lastModifiedAt: entry.file.lastModified,
-            })),
-          });
-          group.forEach(({ entry }, index) => {
-            const outcome = outcomes[index]?.outcome;
-            if (outcome === "added" || outcome === "already_here") {
-              this.sent += 1;
-              if (outcome === "added" && !firstAdded) {
-                firstAdded = true;
-                callbacks.onFirstAdded?.();
-              }
-            } else failed.push(entry);
-          });
-        } catch {
-          failed.push(...group.map(({ entry }) => entry));
+          rows = await deps.stage({ batchId, files: group.map(stageFileOf) });
+        } catch (error) {
+          const detail = error instanceof Error && !/^\[CONVEX/.test(error.message) ? error.message : undefined;
+          for (const ready of group) skip(ready.entry, "upload_failed", ready.hash, detail);
+          continue;
         }
+        const byPath = new Map<string, StageRow[]>();
+        for (const row of rows) byPath.set(row.path, [...(byPath.get(row.path) ?? []), row]);
+        group.forEach((ready, index) => {
+          // Rows answer in order; by path when the server answers fewer.
+          const row = rows.length === group.length ? rows[index] : byPath.get(ready.entry.path)?.shift();
+          const outcome = row?.outcome;
+          if (outcome === "staged") {
+            this.sent += 1;
+            done(ready.entry, ready.hash);
+            if (!firstAdded) {
+              firstAdded = true;
+              callbacks.onFirstAdded?.();
+            }
+          } else if (outcome === "already_here") {
+            this.alreadyHere += 1;
+            done(ready.entry, ready.hash);
+          } else if (outcome === "in_deleted") {
+            skip(ready.entry, "in_deleted", ready.hash, undefined, row?.itemId);
+          } else {
+            skip(ready.entry, "refused", ready.hash, row?.reason);
+          }
+        });
       }
     };
+    let staging: Promise<void> | null = null;
     const stageSoon = () => {
       staging ??= stageWaiting().finally(() => {
         staging = null;
@@ -300,34 +514,99 @@ export class ImportUploads {
       });
     };
 
-    let next = 0;
-    const worker = async () => {
-      while (next < files.length) {
-        const entry = files[next++]!;
-        let storageId: Id<"_storage"> | undefined;
+    /** Checks a read group with the server and sends what is new. */
+    const sendGroup = async (group: Read[]) => {
+      const readable = group.filter((read) => !read.unreadable);
+      for (const read of group) if (read.unreadable) skip(read.entry, "unreadable");
+      // One answer per file, in order; by path when the server answers otherwise.
+      let answers: Array<FilesHereRow | undefined> = [];
+      if (readable.length > 0) {
         try {
-          storageId = await uploadOriginal({
-            file: entry.file,
-            generateUploadUrl: deps.generateUploadUrl,
-            fetch: deps.fetch,
-          });
+          const rows = (await deps.filesHere(readable.map((read) => ({ path: read.entry.path, hash: read.hash, size: read.entry.file.size })))) ?? [];
+          const byPath = new Map<string, FilesHereRow[]>();
+          for (const row of rows) byPath.set(row.path, [...(byPath.get(row.path) ?? []), row]);
+          const inOrder = rows.length === readable.length && rows.every((row, index) => row.path === readable[index]!.entry.path);
+          answers = readable.map((read, index) => (inOrder ? rows[index] : byPath.get(read.entry.path)?.shift()));
         } catch {
-          storageId = undefined;
+          // Not known: send them all; staging still finds a file already here.
+          answers = [];
         }
-        if (!storageId) {
-          failed.push(entry);
-          continue;
-        }
-        waiting.push({ entry, storageId });
-        stageSoon();
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, files.length) }, worker));
-    while (staging) await staging;
+      const toUpload: Read[] = [];
+      readable.forEach((read, index) => {
+        const row = answers[index];
+        const state = row?.state ?? "new";
+        if (state === "here") {
+          this.alreadyHere += 1;
+          done(read.entry, read.hash);
+          read.bytes = null;
+        } else if (state === "in_deleted") {
+          skip(read.entry, "in_deleted", read.hash, undefined, row?.itemId);
+          read.bytes = null;
+        } else if (state === "bytes_known") {
+          waiting.push({ entry: read.entry, hash: read.hash });
+          read.bytes = null;
+          stageSoon();
+        } else {
+          toUpload.push(read);
+        }
+      });
 
-    this.#keepFailed(batchId, failed);
+      // Upload URLs for the group, asked for at once; a retry asks for its own.
+      let urls: string[] = [];
+      if (toUpload.length > 0) {
+        try {
+          urls = await deps.uploadUrls(Math.min(toUpload.length, UPLOAD_URLS_MAX));
+        } catch {
+          urls = [];
+        }
+      }
+      let nextUpload = 0;
+      const worker = async () => {
+        while (nextUpload < toUpload.length) {
+          const index = nextUpload++;
+          const read = toUpload[index]!;
+          const body = new Blob([read.bytes!], { type: read.entry.file.type || "application/octet-stream" });
+          read.bytes = null;
+          const result = await uploadBytes({
+            body,
+            nextUrl: async (attempt) => {
+              const url = attempt === 0 ? urls[index] : undefined;
+              if (url) return url;
+              const [fresh] = await deps.uploadUrls(1);
+              if (!fresh) throw new Error("No upload URL");
+              return fresh;
+            },
+            fetch: deps.fetch,
+            ...(deps.sleep ? { sleep: deps.sleep } : {}),
+          });
+          if (result.ok) {
+            waiting.push({ entry: read.entry, hash: read.hash, storageId: result.storageId });
+            stageSoon();
+          } else {
+            skip(read.entry, "upload_failed", read.hash, result.reason);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, toUpload.length) }, worker));
+    };
+
+    // The pipeline: the next group is read while this one is sent.
+    const groups = checkGroups(files);
+    let reading: Promise<Read[]> | null = groups.length > 0 ? this.#readGroup(deps, groups[0]!) : null;
+    for (let index = 0; index < groups.length; index++) {
+      const group = await reading!;
+      reading = index + 1 < groups.length ? this.#readGroup(deps, groups[index + 1]!) : null;
+      await sendGroup(group);
+      await flush();
+    }
+    while (staging) await staging;
+    await flush();
+
+    const failed = this.failedBatches.find((entry) => entry.batchId === batchId)?.files ?? [];
+    this.#keepFailed(batchId, [...failed, ...again]);
     this.#setPhase("done");
-    await deps.finish({ batchId, failed: failed.length });
+    await deps.finish({ batchId, failed: again.length + failed.length });
   }
 }
 

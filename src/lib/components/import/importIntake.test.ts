@@ -71,21 +71,24 @@ describe("what a drop brings in", () => {
     expect(files.some((entry) => entry.path.includes(".git"))).toBe(false);
   });
 
-  it("leaves out junk, empty files, types Banhall does not read and files over 15 MB, with the upload route's rules", () => {
+  it("leaves out junk, empty files, types Banhall does not read and files too large, with the shared rules", () => {
     expect(intakeVerdict("Halden Foods/2025/.DS_Store", 10)).toBe("junk");
     expect(intakeVerdict("Halden Foods/2025/Thumbs.db", 10)).toBe("junk");
     expect(intakeVerdict("Halden Foods/2025/~$Proofing.docx", 10)).toBe("junk");
     expect(intakeVerdict("Halden Foods/.hidden/notes.docx", 10)).toBe("junk");
     expect(intakeVerdict("Halden Foods/2025/notes.docx", 0)).toBe("empty");
-    expect(intakeVerdict("Halden Foods/2025/budget.xlsx", 10)).toBe("type");
-    expect(intakeVerdict("Halden Foods/2025/scan.pdf", 15 * 1024 * 1024 + 1)).toBe("size");
-    for (const name of ["a.docx", "a.doc", "a.PDF", "a.txt", "a.vtt"]) expect(intakeVerdict(`X/${name}`, 10), name).toBe("add");
+    expect(intakeVerdict("Halden Foods/2025/photo.png", 10)).toBe("type");
+    // 2026-12-10: PDFs and spreadsheets up to 50 MB, other files up to 15 MB.
+    expect(intakeVerdict("Halden Foods/2025/scan.pdf", 15 * 1024 * 1024 + 1)).toBe("add");
+    expect(intakeVerdict("Halden Foods/2025/scan.pdf", 50 * 1024 * 1024 + 1)).toBe("size");
+    expect(intakeVerdict("Halden Foods/2025/notes.docx", 15 * 1024 * 1024 + 1)).toBe("size");
+    for (const name of ["a.docx", "a.doc", "a.PDF", "a.txt", "a.vtt", "a.xlsx", "a.xls", "a.csv"]) expect(intakeVerdict(`X/${name}`, 10), name).toBe("add");
 
     const sorted = sortIntake([
       { file: file("a.docx"), path: "Halden Foods/2025/a.docx" },
       { file: file("a.docx", 20), path: "Halden Foods/2025/a.docx" },
-      { file: file("b.xlsx"), path: "Halden Foods/2025/b.xlsx" },
-      { file: file("c.xlsx"), path: "c.xlsx" },
+      { file: file("b.png"), path: "Halden Foods/2025/b.png" },
+      { file: file("c.zip"), path: "c.zip" },
       { file: file(".DS_Store"), path: "Halden Foods/.DS_Store" },
       { file: file("e.docx", 0), path: "e.docx" },
       { file: file("x.docx"), path: "../.." },
@@ -96,10 +99,16 @@ describe("what a drop brings in", () => {
       ["Halden Foods/2025/a.docx", 20],
     ]);
     expect(sorted.leftOut).toEqual({ junk: 2, type: 2, size: 0, empty: 1 });
+    // Each one left out (junk aside) is listed under "Not taken in" with its reason.
+    expect(sorted.skips).toEqual([
+      { path: "Halden Foods/2025/b.png", size: 10, reason: "file_type" },
+      { path: "c.zip", size: 10, reason: "file_type" },
+      { path: "e.docx", size: 0, reason: "empty" },
+    ]);
     // Junk is left out without a word; the rest is said plainly.
     expect(leftOutText(sorted.leftOut)).toBe("3 files were left out: 2 are not a type Banhall reads, 1 is empty.");
     expect(leftOutText({ junk: 4, type: 0, size: 0, empty: 0 })).toBeNull();
-    expect(leftOutText({ junk: 0, type: 0, size: 1, empty: 0 })).toBe("1 file was left out: 1 is over 15 MB.");
+    expect(leftOutText({ junk: 0, type: 0, size: 1, empty: 0 })).toBe("1 file was left out: 1 is too large.");
   });
 });
 
@@ -132,9 +141,9 @@ describe("a dropped folder: one company, or a folder of companies", () => {
       "Northgate Labs/FY 2024/Audio/Kickoff.vtt",
       "Read me.txt",
     ]);
-    // Through sortIntake too, which the drop and Add files both go through.
+    // sortIntake keeps paths as planned (importPick.ts reads the folders first).
     const sorted = sortIntake([{ file: file("PD.docx"), path: "Clients/Halden Foods/2025 - Mar 31/Submitted/PD.docx" }]);
-    expect(sorted.add.map((entry) => entry.path)).toEqual(["Halden Foods/2025 - Mar 31/Submitted/PD.docx"]);
+    expect(sorted.add.map((entry) => entry.path)).toEqual(["Clients/Halden Foods/2025 - Mar 31/Submitted/PD.docx"]);
   });
 
   it("reads each dropped folder on its own in a mix, and the level with more fiscal year folders wins inside one", () => {

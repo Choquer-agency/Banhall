@@ -1,8 +1,9 @@
-# Pure file-selection helpers for banhall-uploader.ps1.
+# File-selection helpers and the upload engine for banhall-uploader.ps1.
 #
-# Dot-sourced by the uploader and by tests/run-tests.ps1. Functions only —
+# Dot-sourced by the uploader and by tests/run-tests.ps1. Functions only:
 # no top-level side effects, no config or log access, Windows PowerShell 5.1
-# compatible: no ternary, no null-coalescing, no -Parallel.
+# compatible: no ternary, no null-coalescing, no -Parallel (parallel uploads
+# use a runspace pool, which both 5.1 and 7 have).
 
 # A real link is a symlink or a junction: a second name for content that lives
 # elsewhere. A OneDrive Files On-Demand placeholder also carries the
@@ -322,6 +323,9 @@ function Get-UploadCandidates([string]$root, [string[]]$allowedExt) {
     $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue -ErrorVariable walkErrors)
 
     $candidates = New-Object System.Collections.Generic.List[object]
+    # Every file left out, with its reason, so it can be listed for the admin
+    # (skipped-files.csv and the server's "not taken in" list).
+    $skips = New-Object System.Collections.Generic.List[object]
     $skipped = [ordered]@{ link = 0; temp = 0; dotfile = 0; extension = 0 }
     $rootNorm = "$root".TrimEnd("\", "/")
     foreach ($file in $files) {
@@ -330,7 +334,10 @@ function Get-UploadCandidates([string]$root, [string[]]$allowedExt) {
             $relLocal = ($file.FullName.Substring($rootNorm.Length).TrimStart("\", "/") -replace "\\", "/")
             if (("/" + $relLocal) -match '/(?:\.|__MACOSX/)' ) { $reason = "dotfile" }
         }
-        if ($reason) { $skipped[$reason] = $skipped[$reason] + 1 }
+        if ($reason) {
+            $skipped[$reason] = $skipped[$reason] + 1
+            $skips.Add([pscustomobject]@{ File = $file; Reason = $reason })
+        }
         else { $candidates.Add($file) }
     }
 
@@ -338,6 +345,7 @@ function Get-UploadCandidates([string]$root, [string[]]$allowedExt) {
         # .ToArray(), not @(): wrapping this List in @() throws "Argument types
         # do not match" on pwsh 7.6.5 (the harness host).
         Candidates = $candidates.ToArray()
+        Skips      = $skips.ToArray()
         Skipped    = $skipped
         Errors     = @($walkErrors)
         Walked     = $files.Count
@@ -345,4 +353,695 @@ function Get-UploadCandidates([string]$root, [string[]]$allowedExt) {
         # that the whole zero-result block fits in one screenshot.
         Extensions = Get-ExtensionHistogram $files 8
     }
+}
+
+# --- Import at scale: file rules ---------------------------------------------
+# One list for the whole kit. The server's list is INGEST_EXTENSIONS in
+# convex/lib/ingestionClassify.ts; the harness fails when the two drift.
+function Get-AllowedExtensions { return @(".docx", ".doc", ".pdf", ".txt", ".vtt", ".xlsx", ".xls", ".csv") }
+
+# The old one-request route (/ingestion/upload) takes only these, at 15 MB.
+# Used when the server has no /ingestion/check yet (an older deployment).
+function Get-OldRouteExtensions { return @(".docx", ".doc", ".pdf", ".txt", ".vtt") }
+
+# Size limit for one file. Through upload URLs, PDFs and spreadsheets may be
+# up to 50 MB and every other type 15 MB; the old route is 15 MB for all.
+function Get-MaxUploadBytes([string]$extension, [bool]$viaUploadUrl) {
+    if ($viaUploadUrl -and ((Get-LargeUploadExtensions) -contains "$extension".ToLower())) { return 50MB }
+    return 15MB
+}
+
+# The types allowed 50 MB through upload URLs: LARGE_FILE_EXTENSIONS on the
+# server.
+function Get-LargeUploadExtensions { return @(".pdf", ".xlsx", ".xls", ".csv") }
+
+# --- Import at scale: folders left out ---------------------------------------
+# Folder names that are left out unless the admin changes the list: a folder
+# whose name CONTAINS one of these (case-insensitive) is not sent.
+# "potential" covers the "Potential client engagement" folder without also
+# catching a company's own "Engagement letters" folder.
+function Get-DefaultExcludeFolders { return @("template", "potential", "archive") }
+
+# A folder list typed at the prompt or kept in uploader-config.json: a comma
+# string ("template, archive") or a JSON array. "none" means leave nothing
+# out. Blank entries and repeats are dropped.
+function ConvertTo-FolderList($value) {
+    if ($null -eq $value) { return @() }
+    $items = @()
+    if ($value -is [string]) { $items = @("$value" -split ",") } else { $items = @($value | ForEach-Object { "$_" }) }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $items) {
+        $t = "$item".Trim()
+        if (-not $t) { continue }
+        if ($t -ieq "none") { return @() }
+        $dupe = $false
+        foreach ($have in $out) { if ($have -ieq $t) { $dupe = $true } }
+        if (-not $dupe) { $out.Add($t) }
+    }
+    return $out.ToArray()
+}
+
+# The folder in $relLocal (a path below the chosen folder) whose name contains
+# one of $patterns, case-insensitive, or $null. Folder segments only: a file
+# named "archive notes.docx" is not left out. The chosen folder and the
+# folders above it never count, so choosing an "Archive" folder on purpose
+# still sends what is inside it.
+function Get-ExcludedFolderMatch([string]$relLocal, $patterns) {
+    $segs = @(Get-RelSegments $relLocal)
+    for ($i = 0; $i -lt ($segs.Count - 1); $i++) {
+        foreach ($p in @($patterns)) {
+            $needle = "$p".Trim()
+            if (-not $needle) { continue }
+            if ($segs[$i].IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $segs[$i] }
+        }
+    }
+    return $null
+}
+
+# --- Import at scale: picking companies --------------------------------------
+# The company a rel belongs to: its first segment, when a folder sits above
+# the file. "" for a loose file. Rels already carry the Client/... prefix, so
+# this holds from any starting level.
+function Get-CompanyOf([string]$rel) {
+    $segs = @(Get-RelSegments $rel)
+    if ($segs.Count -lt 2) { return "" }
+    return $segs[0]
+}
+
+# Company folders in a run as {Name, Count}, sorted by name.
+function Get-CompanyFolders($rels) {
+    $tally = @{}
+    foreach ($rel in @($rels)) {
+        if ($null -eq $rel) { continue }
+        $name = Get-CompanyOf $rel
+        if (-not $name) { continue }
+        if ($tally.ContainsKey($name)) { $tally[$name] = $tally[$name] + 1 } else { $tally[$name] = 1 }
+    }
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($bucket in @($tally.GetEnumerator() | Sort-Object Key)) {
+        $rows.Add([pscustomobject]@{ Name = $bucket.Key; Count = $bucket.Value })
+    }
+    return $rows.ToArray()
+}
+
+# What the admin typed at the company question, read against the numbered
+# list: blank, "a" or "all" keeps every company; otherwise a comma list of
+# numbers (from 1), ranges ("3-7") or names (case-insensitive). Returns
+# {All; Names; Unknown}: Names in list order without repeats, Unknown the
+# pieces that matched nothing.
+function Resolve-CompanyPick([string]$answer, $companies) {
+    $list = @($companies)
+    $text = "$answer".Trim()
+    if (-not $text -or $text -ieq "a" -or $text -ieq "all") {
+        return [pscustomobject]@{ All = $true; Names = $list; Unknown = @() }
+    }
+    $picked = New-Object 'System.Collections.Generic.HashSet[int]'
+    $unknown = New-Object System.Collections.Generic.List[string]
+    foreach ($piece in ($text -split ",")) {
+        $t = "$piece".Trim()
+        if (-not $t) { continue }
+        if ($t -match '^(\d+)\s*-\s*(\d+)$') {
+            $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
+            if ($lo -lt 1 -or $hi -gt $list.Count -or $lo -gt $hi) { $unknown.Add($t); continue }
+            for ($n = $lo; $n -le $hi; $n++) { [void]$picked.Add($n - 1) }
+        } elseif ($t -match '^\d+$') {
+            $n = [int]$t
+            if ($n -lt 1 -or $n -gt $list.Count) { $unknown.Add($t); continue }
+            [void]$picked.Add($n - 1)
+        } else {
+            $hit = -1
+            for ($i = 0; $i -lt $list.Count; $i++) { if ("$($list[$i])" -ieq $t) { $hit = $i; break } }
+            if ($hit -lt 0) { $unknown.Add($t) } else { [void]$picked.Add($hit) }
+        }
+    }
+    $names = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $list.Count; $i++) { if ($picked.Contains($i)) { $names.Add("$($list[$i])") } }
+    return [pscustomobject]@{ All = $false; Names = $names.ToArray(); Unknown = $unknown.ToArray() }
+}
+
+# --- Import at scale: files not taken in -------------------------------------
+# A scan skip (Get-UploadSkipReason) as the server's reason code: links, Word
+# temp files and dotfiles are junk; anything else the scan drops is a type the
+# app does not take in.
+function Get-ScanSkipCode([string]$scanReason) {
+    if ($scanReason -eq "extension") { return "file_type" }
+    return "junk"
+}
+
+# The plain words for a reason code, for skipped-files.csv.
+function Get-SkipReasonText([string]$code) {
+    switch ($code) {
+        "file_type" { return "This type of file is not taken in" }
+        "too_large" { return "Too large (over 15 MB, or 50 MB for PDFs and spreadsheets)" }
+        "empty" { return "The file is empty" }
+        "junk" { return "A system, temporary or link file" }
+        "excluded_folder" { return "In a folder that is left out" }
+        "unreadable" { return "Could not be read on this computer" }
+        "read_failed" { return "Could not be read" }
+        "upload_failed" { return "Could not be sent after 4 tries" }
+        "refused" { return "Banhall refused it" }
+        "in_deleted" { return "Deleted or rejected earlier in Banhall (it can be put back from Deleted)" }
+    }
+    return "Not taken in"
+}
+
+function ConvertTo-CsvField([string]$value) { return '"' + ("$value" -replace '"', '""') + '"' }
+
+function Get-SkipCsvHeader { return "Path,Size (bytes),Why it was not taken in,Reason code,Detail" }
+
+# One CSV row for a skip record {Path; Size; Reason; Detail}.
+function Format-SkipCsvLine($skip) {
+    $size = ""
+    if ($null -ne $skip.Size) { $size = "$($skip.Size)" }
+    return (@(
+        (ConvertTo-CsvField $skip.Path), $size, (ConvertTo-CsvField (Get-SkipReasonText $skip.Reason)),
+        $skip.Reason, (ConvertTo-CsvField $skip.Detail)
+    ) -join ",")
+}
+
+# --- Import at scale: the resume log -----------------------------------------
+# A JSON string literal: quotes, backslashes and control characters escaped,
+# everything else (accented folder names) left as it is. Hand-built so the
+# resume log reads back the same on Windows PowerShell 5.1 and PowerShell 7.
+function ConvertTo-JsonString([string]$s) {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    foreach ($ch in "$s".ToCharArray()) {
+        $code = [int]$ch
+        if ($ch -eq '"') { [void]$sb.Append('\"') }
+        elseif ($ch -eq '\') { [void]$sb.Append('\\') }
+        elseif ($code -lt 0x20) { [void]$sb.Append(('\u{0:x4}' -f $code)) }
+        else { [void]$sb.Append($ch) }
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+# Outcomes that mean a file is finished: a re-run skips it before asking the
+# server. A file that failed or could not be read is not finished and is
+# tried again.
+function Get-FinishedOutcomes { return @("added", "here", "in_deleted", "refused") }
+
+# One resume-log line per finished file.
+function Format-ResumeLine([string]$path, [long]$size, [long]$mtime, [string]$outcome, [string]$server) {
+    return '{"path":' + (ConvertTo-JsonString $path) + ',"size":' + $size + ',"mtime":' + $mtime +
+        ',"outcome":' + (ConvertTo-JsonString $outcome) + ',"server":' + (ConvertTo-JsonString $server) + '}'
+}
+
+# The key a file is remembered under: path, size and last-changed time. A file
+# changed since it was sent has a new key and is checked again.
+function Get-ResumeKey([string]$path, [long]$size, [long]$mtime) {
+    return (ConvertTo-JsonString $path) + "|" + $size + "|" + $mtime
+}
+
+# The keys of every finished file in the resume log lines, for this server
+# only. A torn last line (the run was stopped mid-write) is ignored.
+function Read-ResumeKeys($lines, [string]$server) {
+    $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $wantServer = ConvertTo-JsonString $server
+    $finished = Get-FinishedOutcomes
+    $pattern = '^\{"path":("(?:[^"\\]|\\.)*"),"size":(\d+),"mtime":(-?\d+),"outcome":"([a-z_]+)","server":("(?:[^"\\]|\\.)*")\}\s*$'
+    foreach ($line in @($lines)) {
+        if ($null -eq $line) { continue }
+        if ("$line" -notmatch $pattern) { continue }
+        if ($Matches[5] -ne $wantServer) { continue }
+        if ($finished -notcontains $Matches[4]) { continue }
+        [void]$keys.Add($Matches[1] + "|" + $Matches[2] + "|" + $Matches[3])
+    }
+    return ,$keys
+}
+
+# Last-changed time in milliseconds since 1970, as the server stores it.
+function Get-FileMtimeMs($file) {
+    return [DateTimeOffset]::new($file.LastWriteTimeUtc, [TimeSpan]::Zero).ToUnixTimeMilliseconds()
+}
+
+# One run id for every call of this run, so the server lists the run as one
+# batch and its files not taken in under it.
+function New-BatchKey {
+    return "uploader-" + (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+}
+
+# --- Import at scale: OneDrive space -----------------------------------------
+# After an online-only file was read and sent, give OneDrive its disk space
+# back: "attrib +U -P" marks it online-only again and OneDrive drops the local
+# copy. Only for a file that was online-only BEFORE it was read (its
+# attributes from the walk), never for one kept on this computer, and never a
+# change to the file's contents. $runner makes the call so the harness can
+# stand in for attrib.exe. $true when it ran.
+function Invoke-FreeSpace($file, [scriptblock]$runner) {
+    if (-not (Test-CloudOnly $file)) { return $false }
+    try { & $runner "$($file.FullName)" } catch { }
+    return $true
+}
+
+# The closing line: how many were added, already there and not taken in, and
+# where the list of files not taken in is.
+function Format-RunSummary([int]$added, [int]$here, [int]$notTaken, [string]$listPath) {
+    $line = "Done. Added: {0}   Already there: {1}   Not taken in: {2}" -f $added, $here, $notTaken
+    if ($notTaken -gt 0 -and $listPath) { $line += " (listed in $listPath)" }
+    return $line
+}
+
+# --- Import at scale: progress -----------------------------------------------
+# "1 h 05 min", "12 min", "40 s": short enough for one console line.
+function Format-Duration([double]$seconds) {
+    if ($seconds -lt 0 -or [double]::IsNaN($seconds) -or [double]::IsInfinity($seconds)) { return "" }
+    $s = [long][Math]::Ceiling($seconds)
+    if ($s -lt 60) { return "$s s" }
+    $m = [long][Math]::Ceiling($s / 60.0)
+    if ($m -lt 60) { return "$m min" }
+    $h = [long][Math]::Floor($m / 60)
+    return ("{0} h {1:00} min" -f $h, ($m - $h * 60))
+}
+
+# "12.3 MB" or "4.56 GB".
+function Format-Megabytes([double]$bytes) {
+    if ($bytes -ge 1GB) { return ("{0:0.00} GB" -f ($bytes / 1GB)) }
+    return ("{0:0.0} MB" -f ($bytes / 1MB))
+}
+
+# The one progress line: files done of total, data sent of total and the time
+# left at the rate so far. No time is guessed before 5 seconds or 1 MB.
+function Format-ProgressLine([int]$doneFiles, [int]$totalFiles, [double]$doneBytes, [double]$totalBytes, [double]$elapsedSeconds) {
+    $line = "Sent {0} of {1} files   {2} of {3}" -f $doneFiles, $totalFiles, (Format-Megabytes $doneBytes), (Format-Megabytes $totalBytes)
+    if ($elapsedSeconds -ge 5 -and $doneBytes -ge 1MB -and $totalBytes -gt $doneBytes) {
+        $left = Format-Duration (($totalBytes - $doneBytes) / ($doneBytes / $elapsedSeconds))
+        if ($left) { $line += "   about $left left" }
+    }
+    return $line
+}
+
+# --- Import at scale: talking to Banhall -------------------------------------
+# The body of a web response as UTF-8 text. Windows PowerShell 5.1 decodes a
+# JSON body with no charset as Latin-1, which would garble accented folder
+# names in the answers, so the raw bytes are decoded here instead.
+function Read-ResponseText($resp) {
+    if ($null -eq $resp) { return "" }
+    $raw = $resp.PSObject.Properties['RawContentStream']
+    if ($raw -and $null -ne $raw.Value) {
+        try { return [Text.Encoding]::UTF8.GetString($raw.Value.ToArray()) } catch { }
+    }
+    return "$($resp.Content)"
+}
+
+# The HTTP status and a short reason from a failed web call, on 5.1 and 7.
+function Get-WebFailure($err) {
+    $status = 0
+    try { if ($err.Exception.Response) { $status = [int]$err.Exception.Response.StatusCode } } catch { }
+    $why = ""
+    try {
+        $body = "$($err.ErrorDetails.Message)"
+        if ($body -match '"error"\s*:\s*"([^"]*)"') { $why = $Matches[1] }
+        elseif ($body) { $why = $body }
+    } catch { }
+    if (-not $why) { $why = "$($err.Exception.Message)" }
+    if ($why.Length -gt 300) { $why = $why.Substring(0, 300) }
+    return [pscustomobject]@{ Status = $status; Reason = $why }
+}
+
+# One JSON call to the uploader routes with the bearer key. Never throws for
+# an HTTP or network failure: {Status; Data; Error}, Status 0 for no answer.
+# The body is sent as UTF-8 bytes (5.1 would otherwise send Latin-1).
+function Invoke-BanhallApi([string]$base, [string]$key, [string]$route, $body, [int]$timeoutSec = 120) {
+    $ProgressPreference = "SilentlyContinue"
+    $json = ConvertTo-Json -InputObject $body -Depth 8 -Compress
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri ($base + $route) `
+            -Headers @{ Authorization = "Bearer $key" } `
+            -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec $timeoutSec
+        $text = Read-ResponseText $resp
+        $data = $null
+        if ($text) { $data = ConvertFrom-Json -InputObject $text }
+        return [pscustomobject]@{ Status = [int]$resp.StatusCode; Data = $data; Error = "" }
+    } catch {
+        $failure = Get-WebFailure $_
+        return [pscustomobject]@{ Status = $failure.Status; Data = $null; Error = $failure.Reason }
+    }
+}
+
+# The same call, tried up to 4 times when there was no answer, a timeout,
+# too many requests or a server error. 401, 403, 404 and 503 come back at
+# once: the caller stops or falls back on those.
+function Invoke-BanhallApiRetry([string]$base, [string]$key, [string]$route, $body, [int]$tries = 4) {
+    $res = $null
+    for ($attempt = 0; $attempt -lt $tries; $attempt++) {
+        $res = Invoke-BanhallApi $base $key $route $body
+        if ($res.Status -ge 200 -and $res.Status -lt 300) { return $res }
+        if (-not (Test-RetryableStatus $res.Status)) { return $res }
+        if ($attempt -lt ($tries - 1)) { Start-Sleep -Milliseconds (Get-RetryDelayMs $attempt) }
+    }
+    return $res
+}
+
+function Test-RetryableStatus([int]$status) {
+    if ($status -eq 0 -or $status -eq 408 -or $status -eq 429) { return $true }
+    if ($status -ge 500 -and $status -ne 503) { return $true }
+    return $false
+}
+
+# 1 s, 2 s, 4 s, then 8 s. The harness shortens it through this variable.
+function Get-RetryDelayMs([int]$attempt) {
+    $unit = 1000
+    if ($null -ne $script:BanhallRetryUnitMs) { $unit = [int]$script:BanhallRetryUnitMs }
+    return [int]([Math]::Pow(2, [Math]::Min($attempt, 3)) * $unit)
+}
+
+# Why a run stops: the key, the server being shut, or no connection. "" when
+# the status is not one of those.
+function Get-AbortKind([int]$status) {
+    if ($status -eq 401 -or $status -eq 403) { return "key" }
+    if ($status -eq 503) { return "unavailable" }
+    return ""
+}
+
+# --- Import at scale: asking first -------------------------------------------
+# Ask Banhall which files it already has, 500 at a time, by path, size and
+# last-changed time. Nothing is read from disk here, so OneDrive downloads
+# nothing for a file that is already in. $items: {Rel; Size; MtimeMs}.
+# Returns {Mode; States; Aborted; Detail}:
+#   Mode "new" with States[rel] = here | changed | new | in_deleted, or
+#   Mode "old" when the server has no /ingestion/check (an older deployment:
+#   the caller falls back to /ingestion/upload), or
+#   Mode "" with Aborted = key | unavailable | network | server.
+function Invoke-CheckFiles([string]$base, [string]$key, $items, [scriptblock]$onProgress) {
+    $states = @{}
+    $list = @($items)
+    for ($start = 0; $start -lt $list.Count; $start += 500) {
+        $end = [Math]::Min($start + 500, $list.Count) - 1
+        $chunk = @($list[$start..$end])
+        $files = New-Object System.Collections.Generic.List[object]
+        foreach ($it in $chunk) {
+            $files.Add([ordered]@{ path = $it.Rel; size = [long]$it.Size; mtime = [long]$it.MtimeMs })
+        }
+        $res = Invoke-BanhallApiRetry $base $key "/ingestion/check" ([ordered]@{ files = $files.ToArray() })
+        if ($res.Status -eq 404 -and $start -eq 0) {
+            return [pscustomobject]@{ Mode = "old"; States = $states; Aborted = ""; Detail = "" }
+        }
+        if ($res.Status -lt 200 -or $res.Status -ge 300) {
+            $kind = Get-AbortKind $res.Status
+            if (-not $kind) { if ($res.Status -eq 0) { $kind = "network" } else { $kind = "server" } }
+            return [pscustomobject]@{ Mode = ""; States = $states; Aborted = $kind; Detail = "HTTP $($res.Status) $($res.Error)" }
+        }
+        $answers = @(Get-ResultsByPath @($res.Data.results) $chunk)
+        for ($i = 0; $i -lt $chunk.Count; $i++) {
+            $state = "new"
+            if ($null -ne $answers[$i] -and "$($answers[$i].state)") { $state = "$($answers[$i].state)" }
+            $states[$chunk[$i].Rel] = $state
+        }
+        if ($onProgress) { & $onProgress ($end + 1) $list.Count }
+    }
+    return [pscustomobject]@{ Mode = "new"; States = $states; Aborted = ""; Detail = "" }
+}
+
+# The server's answers lined up with the files sent: matched by path, and by
+# position when a path does not come back exactly as it was sent.
+function Get-ResultsByPath($results, $sent) {
+    $byPath = @{}
+    foreach ($r in @($results)) {
+        if ($null -eq $r) { continue }
+        $p = "$($r.path)"
+        if (-not $byPath.ContainsKey($p)) { $byPath[$p] = $r }
+    }
+    $sameCount = (@($results).Count -eq @($sent).Count)
+    $out = New-Object System.Collections.Generic.List[object]
+    $i = 0
+    foreach ($s in @($sent)) {
+        $hit = $null
+        if ($byPath.ContainsKey("$($s.Rel)")) { $hit = $byPath["$($s.Rel)"] }
+        elseif ($sameCount) { $hit = @($results)[$i] }
+        $out.Add($hit)
+        $i++
+    }
+    return $out.ToArray()
+}
+
+# --- Import at scale: sending bytes ------------------------------------------
+function Get-UploadContentType([string]$extension) {
+    switch ("$extension".ToLower()) {
+        ".pdf" { return "application/pdf" }
+        ".docx" { return "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+        ".doc" { return "application/msword" }
+        ".txt" { return "text/plain" }
+        ".vtt" { return "text/vtt" }
+        ".xlsx" { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+        ".xls" { return "application/vnd.ms-excel" }
+        ".csv" { return "text/csv" }
+    }
+    return "application/octet-stream"
+}
+
+function Get-Sha256Hex([byte[]]$bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $sha.ComputeHash($bytes) } finally { $sha.Dispose() }
+    return (($digest | ForEach-Object { $_.ToString("x2") }) -join "")
+}
+
+# Read one file ONCE, hash those bytes and post the same bytes to an upload
+# URL. Hashing and sending one copy means a OneDrive file is downloaded once
+# and the bytes sent always match the hash. Runs inside a runspace, so it
+# uses nothing but its arguments. {Ok; Code; Detail; Hash; Size; StorageId}:
+# Code is "" on success, else unreadable | empty | too_large | upload_failed.
+function Send-UploadBytes([string]$fullName, [string]$url, [string]$contentType, [long]$maxBytes) {
+    # A worker runspace starts with progress bars on; on 5.1 they slow every
+    # upload about tenfold.
+    $ProgressPreference = "SilentlyContinue"
+    $result = [pscustomobject]@{ Ok = $false; Code = ""; Detail = ""; Hash = ""; Size = [long]0; StorageId = "" }
+    $bytes = $null
+    try { $bytes = [IO.File]::ReadAllBytes($fullName) } catch {
+        $result.Code = "unreadable"; $result.Detail = "$($_.Exception.Message)"; return $result
+    }
+    $result.Size = [long]$bytes.Length
+    if ($bytes.Length -eq 0) { $result.Code = "empty"; return $result }
+    if ($bytes.Length -gt $maxBytes) { $result.Code = "too_large"; return $result }
+    $result.Hash = Get-Sha256Hex $bytes
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $url -ContentType $contentType -Body $bytes -TimeoutSec 900
+        $text = Read-ResponseText $resp
+        $sid = ""
+        if ($text -match '"storageId"\s*:\s*"([^"]+)"') { $sid = $Matches[1] }
+        if (-not $sid) { $result.Code = "upload_failed"; $result.Detail = "no storage id in the answer"; return $result }
+        $result.StorageId = $sid
+        $result.Ok = $true
+    } catch {
+        $failure = Get-WebFailure $_
+        $result.Code = "upload_failed"
+        $result.Detail = ("HTTP {0} {1}" -f $failure.Status, $failure.Reason).Trim()
+    }
+    return $result
+}
+
+# The functions a worker runspace needs, by name.
+function Get-WorkerFunctionNames { return @("Send-UploadBytes", "Get-Sha256Hex", "Read-ResponseText", "Get-WebFailure") }
+
+# A pool of $workers runspaces that already know the worker functions.
+function New-UploadPool([int]$workers) {
+    $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($name in (Get-WorkerFunctionNames)) {
+        $def = (Get-Command $name -CommandType Function).Definition
+        $iss.Commands.Add((New-Object Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList $name, $def))
+    }
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, [Math]::Max(1, $workers), $iss, $Host)
+    $pool.Open()
+    return $pool
+}
+
+# Workers asked for in uploader-config.json ("parallel"), kept to 1..6.
+function Get-WorkerCount($value) {
+    $n = 5
+    if ($null -ne $value -and "$value" -match '^\s*\d+\s*$') { $n = [int]"$value" }
+    if ($n -lt 1) { $n = 1 }
+    if ($n -gt 6) { $n = 6 }
+    return $n
+}
+
+# A setting that is on unless the config says false, no, off or 0.
+function Test-SettingOn($value) {
+    if ($null -eq $value) { return $true }
+    if ($value -is [bool]) { return $value }
+    return ("$value".Trim() -notmatch '^(?i:false|no|off|0)$')
+}
+
+# Send the files that are new or changed. $items: {Rel; FullName; Size;
+# MtimeMs; Ext; File}. Up to $workers files are read and sent at once
+# through upload URLs (fetched 25 at a time, just before use); finished
+# uploads are staged 25 at a time, or sooner when nothing else is pending
+# or the oldest waited 15 seconds. A failed upload is tried 4 times in all,
+# each with a fresh URL. $onDone runs on this thread for every file once it
+# is finished: & $onDone $item $outcome $code $detail $bytesRead, where
+# outcome is added | here | in_deleted | refused | skipped, and code is the
+# skip reason for skipped (and the server's reason for refused). $onTick runs
+# after every pass so the caller can redraw the progress line.
+# Returns {Aborted; Detail}: Aborted is "" or key | unavailable | network |
+# server; files not finished when it stops are simply not finished, and a
+# re-run picks them up.
+function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $items, [int]$workers,
+    [scriptblock]$onDone, [scriptblock]$onTick) {
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    foreach ($it in @($items)) { $queue.Enqueue([pscustomobject]@{ Item = $it; Attempt = 0; NotBefore = [DateTime]::MinValue }) }
+    $retry = New-Object System.Collections.Generic.List[object]
+    $urls = New-Object System.Collections.Generic.Queue[string]
+    $running = New-Object System.Collections.Generic.List[object]
+    $buffer = New-Object System.Collections.Generic.List[object]
+    $bufferSince = [DateTime]::MaxValue
+    $aborted = ""
+    $detail = ""
+    $pool = New-UploadPool $workers
+    try {
+        while ($true) {
+            $progressed = $false
+            # 1. Start work while a worker is free.
+            while (-not $aborted -and $running.Count -lt $workers) {
+                $job = $null
+                $now = [DateTime]::UtcNow
+                for ($i = 0; $i -lt $retry.Count; $i++) {
+                    if ($retry[$i].NotBefore -le $now) { $job = $retry[$i]; $retry.RemoveAt($i); break }
+                }
+                if ($null -eq $job -and $queue.Count -gt 0) { $job = $queue.Dequeue() }
+                if ($null -eq $job) { break }
+                if ($urls.Count -eq 0) {
+                    $want = [Math]::Min(25, [Math]::Max(1, $queue.Count + $retry.Count + 1))
+                    $res = Invoke-BanhallApiRetry $base $key "/ingestion/upload-url" ([ordered]@{ count = $want })
+                    if ($res.Status -lt 200 -or $res.Status -ge 300) {
+                        $aborted = Get-AbortKind $res.Status
+                        if (-not $aborted) { if ($res.Status -eq 0) { $aborted = "network" } else { $aborted = "server" } }
+                        $detail = "upload-url: HTTP $($res.Status) $($res.Error)"
+                        $queue.Enqueue($job)
+                        break
+                    }
+                    foreach ($u in @($res.Data.urls)) { if ("$u") { $urls.Enqueue("$u") } }
+                    if ($urls.Count -eq 0) { $aborted = "server"; $detail = "upload-url: no URLs"; break }
+                }
+                $it = $job.Item
+                $ps = [PowerShell]::Create()
+                $ps.RunspacePool = $pool
+                [void]$ps.AddCommand("Send-UploadBytes").AddArgument("$($it.FullName)").AddArgument($urls.Dequeue()).
+                    AddArgument((Get-UploadContentType $it.Ext)).AddArgument([long](Get-MaxUploadBytes $it.Ext $true))
+                $running.Add([pscustomobject]@{ Job = $job; PS = $ps; Handle = $ps.BeginInvoke() })
+                $progressed = $true
+            }
+            # 2. Collect finished workers.
+            for ($i = $running.Count - 1; $i -ge 0; $i--) {
+                $r = $running[$i]
+                if (-not $r.Handle.IsCompleted) { continue }
+                $running.RemoveAt($i)
+                $progressed = $true
+                $out = $null
+                try { $out = @($r.PS.EndInvoke($r.Handle)) | Select-Object -Last 1 } catch {
+                    $out = [pscustomobject]@{ Ok = $false; Code = "upload_failed"; Detail = "$($_.Exception.Message)"; Hash = ""; Size = [long]0; StorageId = "" }
+                }
+                $r.PS.Dispose()
+                if ($null -eq $out) { $out = [pscustomobject]@{ Ok = $false; Code = "upload_failed"; Detail = "no result"; Hash = ""; Size = [long]0; StorageId = "" } }
+                if ($out.Ok) {
+                    if ($buffer.Count -eq 0) { $bufferSince = [DateTime]::UtcNow }
+                    $buffer.Add([pscustomobject]@{ Item = $r.Job.Item; Upload = $out })
+                } elseif ($out.Code -eq "upload_failed" -and $r.Job.Attempt -lt 3) {
+                    $r.Job.Attempt++
+                    $r.Job.NotBefore = [DateTime]::UtcNow.AddMilliseconds((Get-RetryDelayMs ($r.Job.Attempt - 1)))
+                    $retry.Add($r.Job)
+                } else {
+                    & $onDone $r.Job.Item "skipped" $out.Code $out.Detail ([long]$out.Size)
+                }
+            }
+            # 3. Stage what has been uploaded.
+            $idle = ($running.Count -eq 0 -and (($queue.Count -eq 0 -and $retry.Count -eq 0) -or $aborted))
+            $stale = ($buffer.Count -gt 0 -and ([DateTime]::UtcNow - $bufferSince).TotalSeconds -ge 15)
+            if ($buffer.Count -ge 25 -or ($buffer.Count -gt 0 -and ($idle -or $stale))) {
+                $stageAbort = Invoke-StageBuffer $base $key $batchKey $buffer $onDone
+                $buffer.Clear()
+                $bufferSince = [DateTime]::MaxValue
+                $progressed = $true
+                if ($stageAbort.Aborted -and -not $aborted) { $aborted = $stageAbort.Aborted; $detail = $stageAbort.Detail }
+            }
+            if ($onTick) { & $onTick }
+            if ($running.Count -eq 0 -and $buffer.Count -eq 0 -and ($aborted -or ($queue.Count -eq 0 -and $retry.Count -eq 0))) { break }
+            if (-not $progressed) { Start-Sleep -Milliseconds 100 }
+        }
+    } finally {
+        foreach ($r in $running) { try { $r.PS.Stop(); $r.PS.Dispose() } catch { } }
+        try { $pool.Close(); $pool.Dispose() } catch { }
+    }
+    return [pscustomobject]@{ Aborted = $aborted; Detail = $detail }
+}
+
+# Stage one buffer of uploaded files (at most 50) and report each outcome.
+# A stage call that gets no answer after 4 tries marks those files
+# upload_failed (not finished, so a re-run tries them again).
+function Invoke-StageBuffer([string]$base, [string]$key, [string]$batchKey, $buffer, [scriptblock]$onDone) {
+    # .ToArray(), not @(): wrapping a List in @() throws on pwsh 7.6.5.
+    $entries = $buffer.ToArray()
+    $files = New-Object System.Collections.Generic.List[object]
+    foreach ($b in $entries) {
+        $files.Add([ordered]@{
+            path = $b.Item.Rel; size = [long]$b.Upload.Size; mtime = [long]$b.Item.MtimeMs
+            hash = $b.Upload.Hash; storageId = $b.Upload.StorageId
+        })
+    }
+    $body = [ordered]@{ files = $files.ToArray() }
+    if ($batchKey) { $body = [ordered]@{ batchKey = $batchKey; files = $files.ToArray() } }
+    $res = Invoke-BanhallApiRetry $base $key "/ingestion/stage" $body
+    if ($res.Status -lt 200 -or $res.Status -ge 300) {
+        $kind = Get-AbortKind $res.Status
+        foreach ($b in $entries) {
+            & $onDone $b.Item "skipped" "upload_failed" ("could not be filed: HTTP {0} {1}" -f $res.Status, $res.Error).Trim() ([long]$b.Upload.Size)
+        }
+        return [pscustomobject]@{ Aborted = $kind; Detail = "stage: HTTP $($res.Status) $($res.Error)" }
+    }
+    $sent = @($entries | ForEach-Object { $_.Item })
+    $answers = @(Get-ResultsByPath @($res.Data.results) $sent)
+    for ($i = 0; $i -lt $entries.Count; $i++) {
+        $b = $entries[$i]
+        $a = $answers[$i]
+        $size = [long]$b.Upload.Size
+        if ($null -eq $a) { & $onDone $b.Item "skipped" "upload_failed" "no answer for this file" $size; continue }
+        switch ("$($a.outcome)") {
+            "staged" { & $onDone $b.Item "added" "" "" $size }
+            "unchanged" { & $onDone $b.Item "here" "" "" $size }
+            "in_deleted" { & $onDone $b.Item "in_deleted" "in_deleted" "" $size }
+            "refused" { & $onDone $b.Item "refused" "refused" "$($a.reason)" $size }
+            default { & $onDone $b.Item "skipped" "upload_failed" "unknown answer '$($a.outcome)'" $size }
+        }
+    }
+    return [pscustomobject]@{ Aborted = ""; Detail = "" }
+}
+
+# Send the files not taken in to Banhall's "not taken in" list, 200 at a
+# time. Best effort: returns how many the server recorded; a failure here
+# never stops the run (skipped-files.csv still lists them).
+function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips) {
+    $list = @($skips)
+    $recorded = 0
+    for ($start = 0; $start -lt $list.Count; $start += 200) {
+        $end = [Math]::Min($start + 200, $list.Count) - 1
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($s in @($list[$start..$end])) {
+            $row = [ordered]@{ path = "$($s.Path)"; reason = "$($s.Reason)" }
+            if ($null -ne $s.Size) { $row.size = [long]$s.Size }
+            if ($s.Detail) {
+                $d = "$($s.Detail)"
+                if ($d.Length -gt 300) { $d = $d.Substring(0, 300) }
+                $row.detail = $d
+            }
+            $rows.Add($row)
+        }
+        $body = [ordered]@{ skips = $rows.ToArray() }
+        if ($batchKey) { $body = [ordered]@{ batchKey = $batchKey; skips = $rows.ToArray() } }
+        $res = Invoke-BanhallApiRetry $base $key "/ingestion/skips" $body
+        if ($res.Status -ge 200 -and $res.Status -lt 300) {
+            $n = 0
+            if ($null -ne $res.Data -and $null -ne $res.Data.recorded) { $n = [int]$res.Data.recorded } else { $n = $rows.Count }
+            $recorded += $n
+        }
+    }
+    return $recorded
+}
+
+# The resume log for one server, next to the script: one file per server URL
+# so a test deployment's log never skips files on the live one.
+function Get-ResumeLogName([string]$server) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$server".TrimEnd("/").ToLower())) } finally { $sha.Dispose() }
+    $hex = (($digest | ForEach-Object { $_.ToString("x2") }) -join "")
+    return "upload-done-" + $hex.Substring(0, 10) + ".txt"
 }

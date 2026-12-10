@@ -2,9 +2,12 @@
 
 The kit in this folder is what gets zipped and sent to the client.
 Windows runs `banhall-uploader.ps1` (stock PowerShell 5.1+), Mac runs
-`banhall-uploader.sh` (stock bash/curl/shasum). Both hit
-`POST /ingestion/upload` (convex/http.ts) and land files in the
-`/admin/ingestion` review queue — nothing reaches the Brain without approval.
+`banhall-uploader.sh` (stock bash/curl/shasum/awk). Both use the uploader
+routes in convex/http.ts (`/ingestion/check`, `/ingestion/upload-url`,
+`/ingestion/stage`, `/ingestion/skips`; see "Import at scale" below) and
+fall back to the old `POST /ingestion/upload` when a deployment answers 404
+to `/ingestion/check`. Files land in the Import review queue; nothing
+reaches the Brain, a company or a project without approval.
 
 ## One-command setup
 
@@ -34,9 +37,10 @@ fiscal year or a `Submitted` folder still sends correctly labelled paths.
 ## Local dry-run of the kit
 
 Run `setup.sh` (no flags), point `root` at any folder shaped
-`Client/Fiscal year/…` if you don't have OneDrive installed, double-click
-`Run-Uploader.command`. Re-runs are idempotent (server dedupes by sha256,
-recomputed server-side — the client hash is only an upload-integrity check).
+`Client/Fiscal year/...` if you don't have OneDrive installed, double-click
+`Run-Uploader.command`. Re-runs are idempotent: the resume log skips
+finished files, and the server answers "here" for a path whose size and
+date match.
 
 ## To revoke access
 
@@ -46,7 +50,8 @@ unset or shorter than 32 chars.
 
 ## Behavior notes
 
-- Files >15MB, unsupported extensions, `~$` Word temp files, dotfiles, and
+- Files over the size limit (50 MB for PDFs and spreadsheets through upload
+  URLs, 15 MB otherwise and on the old route), unsupported extensions, `~$` Word temp files, dotfiles, and
   real links are skipped client-side; the server re-validates all of it.
   "Real link" means `LinkType` is `SymbolicLink` or `Junction`. A OneDrive
   Files On-Demand placeholder also carries the `ReparsePoint` attribute but
@@ -184,4 +189,88 @@ unset or shorter than 32 chars.
   anyway would put an empty `hash=` in the URL.
 - Corrupt/unreadable files land in the Failed tab and are retried on each
   re-run (cheap; visible to the admin).
-- The only file either script writes is `upload-log.txt` beside itself.
+- Files either script writes beside itself: `upload-log.txt`,
+  `skipped-files.csv`, `upload-done-<10 hex>.txt` (the resume log) and the
+  remembered `root` in `uploader-config.json`. Windows also runs
+  `attrib.exe +U -P` on files that were online-only before the run (see
+  below); that changes OneDrive's pin state, never a file's contents.
+
+## Import at scale (2026-12-10)
+
+Built for the client's whole Applications folder: about 344 company
+folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
+500 GB laptop. A run, on both platforms:
+
+1. Walk the roots (names, sizes, dates; nothing is opened). Files left out
+   by the walk (type, junk, folders named like `excludeFolders`, empty, too
+   large) go on the skip list.
+2. Drop files already in the resume log `upload-done-<hash of server
+   URL>.txt` with the same path, size and mtime (outcomes added, here,
+   in_deleted, refused). One file per server URL, same name on both
+   platforms (`Get-ResumeLogName` / `resume_log_name`); a torn last line is
+   ignored.
+3. `POST /ingestion/check`, 500 files a call, path + size + mtime, no hash.
+   "here" is never opened, so OneDrive never hydrates it. "in_deleted" is
+   listed (put it back from Deleted in the app). A 404 on the first call
+   means an older deployment: the old one-file route runs instead, first
+   five types only, 15 MB.
+4. New and changed files: `POST /ingestion/upload-url` (up to 25 links a
+   call, fetched just before use), then the bytes go straight to Convex
+   storage. Windows reads each file ONCE (`[IO.File]::ReadAllBytes`),
+   hashes those bytes and posts the same bytes, in a runspace pool
+   (`Invoke-UploadQueue`, `parallel` workers, default 5, 1 to 6). A
+   runspace pool, not `ForEach-Object -Parallel`, so 5.1 keeps working; the
+   main script raises `ServicePointManager.DefaultConnectionLimit` because
+   5.1 allows 2 connections per host by default. The Mac runs `curl` jobs
+   in the background, `PARALLEL` at a time. A failed upload is tried 4
+   times in all, each with a fresh link.
+5. `POST /ingestion/stage`, 25 files a call (Windows also stages after 15 s
+   or when nothing else is pending), with `batchKey` = the run id
+   (`uploader-<UTC date>-<time>-<8 hex>`) so the run is one batch.
+   Outcomes: staged, unchanged, in_deleted, refused (with the server's
+   reason). Finished files are appended to the resume log as they finish.
+6. `POST /ingestion/skips`, 200 a call, best effort, with reason codes
+   file_type, too_large, empty, junk, unreadable, upload_failed, refused,
+   in_deleted, excluded_folder. `skipped-files.csv` lists the same rows
+   locally with plain-language reasons.
+7. Abort rules: 401/403 (key) and 503 (intake off) stop at once; no answer,
+   408, 429 and other 5xx are tried 4 times with 1, 2, 4 s waits. A stopped
+   run loses nothing: re-running carries on.
+
+Windows only:
+- `freeUpSpace` (default on): after a file that was online-only at walk time
+  (`Test-CloudOnly`: `Offline` or `RecallOnDataAccess`) has been read,
+  `attrib.exe +U -P` asks OneDrive to make it online-only again, so a
+  474 GB folder never fills the disk. A file pinned to the device is never
+  touched. Not on the Mac: OneDrive there uses File Provider and has no
+  shell switch for it.
+- Company pick: when the scan holds more than one company folder, `a` sends
+  all, `p` lists them numbered and takes numbers, ranges and names
+  (`Resolve-CompanyPick`). The Mac sends all.
+
+Both: `excludeFolders` in the config (comma list, or `"none"`); the default
+is `template, potential, archive` (`potential` covers "Potential client
+engagement" without catching a company's "Engagement letters"). Matching is
+on folder segments below the chosen folder, any case; choosing an Archive
+folder on purpose still sends it. The Mac `save_root` keeps
+`excludeFolders`, `parallel` and `freeUpSpace` when it rewrites the config.
+
+File rules: `Get-AllowedExtensions`, `Get-LargeUploadExtensions` and
+`Get-MaxUploadBytes` (Windows), `ALLOWED_EXT`, `LARGE_EXT` and
+`max_bytes_for` (Mac) must equal `INGEST_EXTENSIONS`,
+`LARGE_FILE_EXTENSIONS`, `MAX_FILE_BYTES` and `MAX_LARGE_FILE_BYTES` in
+convex/lib/ingestionClassify.ts. Both harnesses read that file (resolving
+`...SPREADSHEET_EXTENSIONS` spreads) and fail on drift.
+
+Tests: `tests/run-tests.ps1` runs a fake Banhall (an `HttpListener` on
+127.0.0.1 in its own runspace, the same routes, bodies and status codes)
+and drives `Invoke-CheckFiles`, `Invoke-UploadQueue` and `Send-ImportSkips`
+against it, then runs `banhall-uploader.ps1` AND `banhall-uploader.sh`
+themselves as child processes (answers piped in, the https check switched
+off in a temp copy): first run, a resumed second run, and the old-route
+fallback. `BANHALL_TEST_VERBOSE=1` prints what the client would see.
+Windows PowerShell 5.1 itself cannot run on the dev Mac; 5.1 safety rests
+on the AST checks plus the choices above (`-UseBasicParsing`, UTF-8 bodies
+sent as bytes and answers decoded from raw bytes, progress bars off inside
+workers, no `-Parallel`). Try one real run on a Windows machine before
+handing the kit over.

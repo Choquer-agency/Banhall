@@ -25,6 +25,11 @@ function keyOf(query: Query, args: object): string {
 const NEVER_HOLD_QUERIES = new Set([
   "reports:getReportVersionContent",
   "ingestion:getItemText",
+  // The Import file view (2026-12-10): opening many files one after another
+  // kept up to 50 file subscriptions alive, each re-running while files
+  // arrive. A file is fetched again when it is opened again.
+  "ingestion:sheetFile",
+  "ingestion:sheetFileText",
 ]);
 
 /** Skip holding ephemeral streaming, cursor-paginated, search, or large body queries. */

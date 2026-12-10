@@ -1,0 +1,118 @@
+import { describe, expect, it } from "vitest";
+import {
+  checklistFromSaved,
+  checklistToSaved,
+  closestCompany,
+  companyQuestion,
+  isStageFolder,
+  isYearFolder,
+  needsChecklist,
+  needsCompany,
+  planPick,
+  readPick,
+  tickedByDefault,
+  walkFolderHandle,
+  yearLabelOk,
+  type FolderHandle,
+} from "./importPick";
+
+const file = (name: string, size = 10) => new File(["x".repeat(size)], name);
+const entries = (paths: string[]) => paths.map((path) => ({ file: file(path.split("/").pop()!), path }));
+
+describe("reading a pick", () => {
+  it("knows fiscal year and stage folders", () => {
+    for (const name of ["2026 - Jul 31", "2026-07-31", "FY2026"]) expect(isYearFolder(name), name).toBe(true);
+    for (const name of ["Submitted", "2. WIP", "In Review", "Audio", "Supporting documents"]) expect(isStageFolder(name), name).toBe(true);
+    expect(isYearFolder("Halden Foods")).toBe(false);
+    expect(isStageFolder("Halden Foods")).toBe(false);
+  });
+
+  it("reads a folder of companies, one company, a year folder, a stage folder and loose files", () => {
+    const roots = readPick(
+      entries([
+        "Applications/Halden Foods/2025 - Mar 31/Submitted/PD.docx",
+        "Applications/Cedarline Systems/2025 - Dec 31/Drafts/plan.docx",
+        "Applications/Client template/Read me.docx",
+        "Northgate Labs/2024 - Jun 30/Submitted/PD.docx",
+        "2026 - Jul 31/Submitted/02 HaldenFoods 2026-07-31 T1.SO Proofing.docx",
+        "Submitted/PD.docx",
+        "Loose.pdf",
+      ])
+    );
+    expect(roots.map((root) => [root.name, root.kind])).toEqual([
+      ["Applications", "container"],
+      ["Northgate Labs", "company"],
+      ["2026 - Jul 31", "year"],
+      ["Submitted", "stage"],
+      ["", "loose"],
+    ]);
+    expect(roots[0]!.companies).toEqual(["Cedarline Systems", "Client template", "Halden Foods"]);
+    expect(needsChecklist(roots)).toBe(true);
+    expect(needsCompany(roots)).toBe(true);
+    expect(needsCompany(readPick(entries(["Northgate Labs/2024 - Jun 30/PD.docx"])))).toBe(false);
+  });
+
+  it("leaves the client template, potential clients and archives unticked at first", () => {
+    expect(tickedByDefault("Halden Foods")).toBe(true);
+    expect(tickedByDefault("Client template")).toBe(false);
+    expect(tickedByDefault("Potential clients")).toBe(false);
+    expect(tickedByDefault("Archive 2019")).toBe(false);
+  });
+});
+
+describe("the company question", () => {
+  it("guesses the company and year from PD names, and asks for a year only where nothing gives one", () => {
+    const year = readPick(entries(["2026 - Jul 31/Submitted/02 HaldenFoods 2026-07-31 T1.SO Proofing.docx"]));
+    expect(companyQuestion(year)).toMatchObject({ askYear: false, yearRequired: false, year: "2026 - Jul 31", what: "year" });
+    const stage = readPick(entries(["Submitted/notes.docx"]));
+    expect(companyQuestion(stage)).toMatchObject({ askYear: true, yearRequired: true, year: null, what: "stage" });
+    const loose = readPick(entries(["notes.pdf"]));
+    expect(companyQuestion(loose)).toMatchObject({ askYear: true, yearRequired: false, what: "loose" });
+    expect(closestCompany("Halden Foods Inc.", ["Cedarline Systems", "Halden Foods"])).toBe("Halden Foods");
+    expect(closestCompany("Brand new", ["Halden Foods"])).toBeNull();
+    expect(yearLabelOk("2026 - Jul 31")).toBe(true);
+    expect(yearLabelOk("soon")).toBe(false);
+  });
+
+  it("puts the chosen company (and year) in front of each path, sends it as context, and leaves unticked companies out", () => {
+    const roots = readPick(
+      entries([
+        "Applications/Halden Foods/2025 - Mar 31/Submitted/PD.docx",
+        "Applications/Client template/2025 - Mar 31/Read me.docx",
+        "2026 - Jul 31/Submitted/PD.docx",
+        "Submitted/Final.docx",
+        "Loose.pdf",
+      ])
+    );
+    const checklist = new Map([["Applications", new Set(["Halden Foods"])]]);
+    const { files, excluded } = planPick(roots, checklist, { companyName: "Cedarline Systems", fiscalYearLabel: "2025 - Dec 31", category: "supporting" });
+    expect(files.map((entry) => [entry.path, entry.context ?? null])).toEqual([
+      ["Halden Foods/2025 - Mar 31/Submitted/PD.docx", null],
+      ["Cedarline Systems/2026 - Jul 31/Submitted/PD.docx", { companyName: "Cedarline Systems", fiscalYearLabel: "2026 - Jul 31" }],
+      ["Cedarline Systems/2025 - Dec 31/Submitted/Final.docx", { companyName: "Cedarline Systems", fiscalYearLabel: "2025 - Dec 31" }],
+      ["Cedarline Systems/2025 - Dec 31/Loose.pdf", { companyName: "Cedarline Systems", fiscalYearLabel: "2025 - Dec 31", category: "supporting" }],
+    ]);
+    expect(excluded.map((entry) => entry.path)).toEqual(["Applications/Client template/2025 - Mar 31/Read me.docx"]);
+    // No answer ("Sort them later") keeps the paths as they are.
+    expect(planPick(readPick(entries(["Loose.pdf"])), null, null).files.map((entry) => entry.path)).toEqual(["Loose.pdf"]);
+    expect(checklistFromSaved(checklistToSaved(checklist))).toEqual(checklist);
+  });
+});
+
+describe("walking a folder picked with folder access", () => {
+  it("gives each file its path from the picked folder, skipping hidden ones", async () => {
+    const dir = (name: string, children: Array<FolderHandle | { kind: "file"; name: string; getFile(): Promise<File> }>): FolderHandle => ({
+      kind: "directory",
+      name,
+      async *values() {
+        yield* children;
+      },
+    });
+    const leaf = (name: string) => ({ kind: "file" as const, name, getFile: async () => file(name) });
+    const root = dir("Applications", [dir("Halden Foods", [dir("2025 - Mar 31", [leaf("PD.docx")]), leaf(".DS_Store")]), dir(".git", [leaf("x")]), leaf("Read me.txt")]);
+    const counts: number[] = [];
+    const files = await walkFolderHandle(root, (count) => counts.push(count));
+    expect(files.map((entry) => entry.path).sort()).toEqual(["Applications/Halden Foods/2025 - Mar 31/PD.docx", "Applications/Read me.txt"]);
+    expect(counts.at(-1)).toBe(2);
+  });
+});

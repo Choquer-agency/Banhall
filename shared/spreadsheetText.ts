@@ -13,10 +13,12 @@ export type SpreadsheetTextProgress =
  */
 export function spreadsheetText(
   buffer: ArrayBuffer | Uint8Array,
-  onProgress?: (progress: SpreadsheetTextProgress) => void
+  onProgress?: (progress: SpreadsheetTextProgress) => void,
+  /** Rows read from each sheet (2026-12-10, the Import's big spreadsheets); all when absent. */
+  maxRows?: number
 ): string {
   onProgress?.({ kind: "reading" });
-  const workbook = XLSX.read(buffer, { type: "array" });
+  const workbook = XLSX.read(buffer, { type: "array", ...(maxRows ? { sheetRows: maxRows } : {}) });
   const parts: string[] = [];
   let length = 0;
   for (const [index, sheetName] of workbook.SheetNames.entries()) {
