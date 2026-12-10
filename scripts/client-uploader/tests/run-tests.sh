@@ -694,12 +694,15 @@ check "scale the drift reader resolves spreads in a multi-line Set" case_scale_d
 
 case_scale_limits() {
   (expect "pdf through upload URLs" 52428800 "$(max_bytes_for .pdf 1)"
-   expect "csv through upload URLs" 52428800 "$(max_bytes_for .csv 1)"
+   expect "csv through upload URLs" 15728640 "$(max_bytes_for .csv 1)"
+   expect "xlsx through upload URLs" 15728640 "$(max_bytes_for .xlsx 1)"
+   expect "xls through upload URLs" 15728640 "$(max_bytes_for .xls 1)"
+   expect "words" "Too large (over 15 MB, or 50 MB for PDFs)" "$(skip_reason_text too_large)"
    expect "docx through upload URLs" 15728640 "$(max_bytes_for .docx 1)"
    expect "pdf on the old route" 15728640 "$(max_bytes_for .pdf 0)"
    expect "old route types" ".docx .doc .pdf .txt .vtt" "$OLD_ROUTE_EXT") | head -1
 }
-check "scale size limits: 50 MB for PDFs and spreadsheets through upload URLs, 15 MB otherwise" case_scale_limits
+check "scale size limits: 50 MB for PDFs through upload URLs, 15 MB for spreadsheets and everything else" case_scale_limits
 
 # --- import at scale: helpers -------------------------------------------------
 case_scale_json_results() {
@@ -744,11 +747,13 @@ case_scale_collect_lists_skips() {
   echo c > "$dir/Halden Foods/2026/Client Template/t.docx"
   : > "$FILELIST"; SKIPLIST="$TMP/skiplist.tsv"; : > "$SKIPLIST"; EXCLUDED_COUNT=0
   collect_candidates "$dir" ""
-  local skips
+  local skips sizes
   skips="$(cut -f1,3 "$SKIPLIST" | LC_ALL=C sort | tr '\t\n' '=;')"
+  sizes="$(cut -f2 "$SKIPLIST" | tr '\n' ';')"
   SKIPLIST=""
   (expect "candidate" "Halden Foods/2026/Submitted/PD.pdf" "$(cut -f1 "$FILELIST")"
    expect "skips" "Halden Foods/2026/Client Template/t.docx=excluded_folder;Halden Foods/2026/Submitted/photo.png=file_type;" "$skips"
+   expect "unknown size is a placeholder, never an empty field" "-;-;" "$sizes"
    expect "excluded count" 1 "$EXCLUDED_COUNT") | head -1
 }
 check "scale the walk lists every file it leaves out, with the reason" case_scale_collect_lists_skips
@@ -763,6 +768,80 @@ case_scale_resume() {
    expect "same name as Windows" "upload-done-c2db70767e.txt" "$(resume_log_name "https://halden.convex.site/")") | head -1
 }
 check "scale the resume log keeps finished files for one server, named like the Windows one" case_scale_resume
+
+# An empty size must not shift the reason into the size column: IFS=$'\t'
+# read treats a run of tabs as one.
+case_scale_skip_list_columns() {
+  local saved_dir="$SCRIPT_DIR" csv
+  SCRIPT_DIR="$TMP/skip columns"; mkdir -p "$SCRIPT_DIR"
+  SKIPLIST="$TMP/skip-columns.tsv"
+  printf 'Halden Foods/2026/scan.png\t-\tfile_type\textension\nHalden Foods/2026/~$x.docx\t\tjunk\ttemp\nCedarline Systems/2025/PD.pdf\t12\tupload_failed\t\n' > "$SKIPLIST"
+  write_skip_list
+  csv="$(cat "$SCRIPT_DIR/skipped-files.csv")"
+  SKIPLIST=""; SCRIPT_DIR="$saved_dir"
+  (expect "placeholder" '"Halden Foods/2026/scan.png",,"This type of file is not taken in",file_type,"extension"' "$(echo "$csv" | sed -n 2p)"
+   expect "empty field" '"Halden Foods/2026/~$x.docx",,"A system, temporary or link file",junk,"temp"' "$(echo "$csv" | sed -n 3p)"
+   expect "size kept" '"Cedarline Systems/2025/PD.pdf",12,"Could not be sent after 4 tries",upload_failed,""' "$(echo "$csv" | sed -n 4p)") | head -1
+}
+check "scale skipped-files.csv keeps every column when the size is unknown" case_scale_skip_list_columns
+
+case_scale_lasting_refusal() {
+  local r bad=""
+  for r in type size junk empty path path_taken; do is_lasting_refusal "$r" || bad="$bad $r"; done
+  for r in missing not_this_batch in_use bytes_missing hash "" Type other; do ! is_lasting_refusal "$r" || bad="$bad '$r'"; done
+  expect "misclassified" "" "$bad"
+}
+check "scale only a lasting refusal counts as finished; a passing one is tried again" case_scale_lasting_refusal
+
+case_scale_sent_skip_keys() {
+  local f="$TMP/sent.txt"
+  { printf '%s\n' '{"path":"Société \"A\"/2026/x.png","reason":"file_type","server":"https://h"}'
+    printf '%s\n' '{"path":"B/2026/y.pdf","reason":"empty","server":"https://other"}'
+    printf '%s\n' '{"path":"C/2026/z.png","reas'; } > "$f"
+  (expect "keys" "$(printf 'Société \\"A\\"/2026/x.png\tfile_type')" "$(sent_skip_keys "$f" https://h)"
+   expect "same name as Windows" "skips-sent-c2db70767e.txt" "$(skips_sent_name "https://halden.convex.site/")"
+   expect "resume log unchanged" "upload-done-c2db70767e.txt" "$(resume_log_name "https://halden.convex.site/")") | head -1
+}
+check "scale remembered skips are read for one server, named like the Windows file" case_scale_sent_skip_keys
+
+# send_skips against a stand-in api_post: walk skips go once, are remembered,
+# and are not sent again unless the reason changes; outcomes always go.
+case_scale_send_skips_once() {
+  local posts="$TMP/posts.log" i
+  WORK="$TMP/work skips"; mkdir -p "$WORK"; : > "$posts"
+  APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-test"
+  SKIPS_DONE="$TMP/skips-sent.txt"; rm -f "$SKIPS_DONE"
+  SKIPLIST="$TMP/send-skips.tsv"; : > "$SKIPLIST"
+  STUB_STATUS=200
+  api_post() { cat "$2" >> "$TMP/posts.log"; printf '%s' "$STUB_STATUS"; }
+  i=0; while [ "$i" -lt 400 ]; do printf 'Halden Foods/2026/scan %s.png\t-\tfile_type\textension\n' "$i" >> "$SKIPLIST"; i=$((i + 1)); done
+  printf 'Société "A"/2026/x.png\t-\tjunk\ttemp\n' >> "$SKIPLIST"
+  printf 'Halden Foods/2026/PD.pdf\t9\trefused\tin_use\n' >> "$SKIPLIST"
+  SKIPS_SENT=0; send_skips
+  local first_posts first_rows first_done
+  first_posts="$(wc -l < "$posts" | tr -d ' ')"
+  first_rows="$(grep -o '"reason":' "$posts" | wc -l | tr -d ' ')"
+  first_done="$(wc -l < "$SKIPS_DONE" | tr -d ' ')"
+  : > "$posts"; SKIPS_SENT=0; send_skips
+  local second
+  second="$(grep -o '"path":"[^"]*\(\\"[^"]*\)*","reason":"[a-z_]*"' "$posts" | tr '\n' ';')"
+  sed -i.bak 's/^\(Halden Foods\/2026\/scan 7.png.\)-.file_type/\116777216\ttoo_large/' "$SKIPLIST"
+  : > "$posts"; SKIPS_SENT=0; send_skips
+  local third
+  third="$(grep -o '"reason":"[a-z_]*"' "$posts" | tr '\n' ';')"
+  : > "$posts"; STUB_STATUS=500; rm -f "$SKIPS_DONE"; SKIPS_SENT=0; send_skips
+  local failed_done=0
+  [ ! -f "$SKIPS_DONE" ] || failed_done="$(wc -l < "$SKIPS_DONE" | tr -d ' ')"
+  SKIPLIST=""
+  (expect "groups of 200" 3 "$first_posts"
+   expect "every row sent" 402 "$first_rows"
+   expect "walk skips remembered, outcomes not" 401 "$first_done"
+   expect "second run" '"path":"Halden Foods/2026/PD.pdf","reason":"refused";' "$second"
+   expect "changed reason sent again" '"reason":"too_large";"reason":"refused";' "$third"
+   expect "a failed send is not remembered" 0 "$failed_done"
+   expect "sent pointer moved" 402 "$SKIPS_SENT") | head -1
+}
+check "scale walk skips are sent once and remembered, outcomes every time, a changed reason again" case_scale_send_skips_once
 
 case_scale_progress() {
   (expect "running" "Sent 5 of 10 files   1.00 GB of 2.00 GB   about 2 min left" "$(progress_line 5 10 1073741824 2147483648 100)"

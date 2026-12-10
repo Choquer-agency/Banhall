@@ -11,6 +11,8 @@ import {
   planPick,
   readPick,
   tickedByDefault,
+  checklistNote,
+  freshFile,
   walkFolderHandle,
   yearLabelOk,
   type FolderHandle,
@@ -50,6 +52,56 @@ describe("reading a pick", () => {
     expect(needsChecklist(roots)).toBe(true);
     expect(needsCompany(roots)).toBe(true);
     expect(needsCompany(readPick(entries(["Northgate Labs/2024 - Jun 30/PD.docx"])))).toBe(false);
+  });
+
+  it("never reads a company whose name holds a year as a fiscal year folder", () => {
+    const names = ["1020195 Ontario Inc", "Studio 2020 Inc", "Halden Foods (2019) Inc"];
+    for (const name of names) {
+      expect(isYearFolder(name), name).toBe(false);
+      expect(tickedByDefault(name), name).toBe(true);
+      expect(checklistNote(name), name).toBeNull();
+    }
+    // In a folder of companies, each is listed, ticked, and its files go in.
+    const roots = readPick(
+      entries([
+        "Applications/1020195 Ontario Inc/2025 - Mar 31/Submitted/PD.docx",
+        "Applications/Studio 2020 Inc/2024 - Jun 30/Submitted/PD.docx",
+        "Applications/Halden Foods (2019) Inc/2026 - Jul 31/Drafts/plan.docx",
+        "Applications/Cedarline Systems/2025 - Dec 31/Submitted/PD.docx",
+      ])
+    );
+    expect(roots.map((root) => root.kind)).toEqual(["container"]);
+    expect(roots[0]!.companies).toEqual(["1020195 Ontario Inc", "Cedarline Systems", "Halden Foods (2019) Inc", "Studio 2020 Inc"]);
+    const ticked = new Map([["Applications", new Set(roots[0]!.companies!.filter(tickedByDefault))]]);
+    const plan = planPick(roots, ticked, null);
+    expect(plan.excluded).toEqual([]);
+    expect(plan.files.map((entry) => entry.path)).toContain("Studio 2020 Inc/2024 - Jun 30/Submitted/PD.docx");
+    // Picked alone, each is one company's folder, its paths as they are.
+    for (const name of names) {
+      const alone = readPick(entries([`${name}/2025 - Mar 31/Submitted/PD.docx`]));
+      expect(alone.map((root) => root.kind), name).toEqual(["company"]);
+      expect(needsCompany(alone), name).toBe(false);
+    }
+  });
+
+  it("lists a folder that looks like a fiscal year in the checklist, unticked with a note", () => {
+    const roots = readPick(
+      entries([
+        "Applications/Halden Foods/2025 - Mar 31/Submitted/PD.docx",
+        "Applications/Cedarline Systems/2025 - Dec 31/Submitted/PD.docx",
+        "Applications/2024 - Jun 30/Submitted/PD.docx",
+      ])
+    );
+    expect(roots[0]!.kind).toBe("container");
+    expect(roots[0]!.companies).toEqual(["2024 - Jun 30", "Cedarline Systems", "Halden Foods"]);
+    expect(tickedByDefault("2024 - Jun 30")).toBe(false);
+    expect(checklistNote("2024 - Jun 30")).toBe("Looks like a fiscal year folder, not a company");
+    const ticked = new Map([["Applications", new Set(roots[0]!.companies!.filter(tickedByDefault))]]);
+    const plan = planPick(roots, ticked, null);
+    expect(plan.excluded.map((entry) => entry.path)).toEqual(["Applications/2024 - Jun 30/Submitted/PD.docx"]);
+    // Ticked by hand, it goes in like any other folder.
+    const all = planPick(roots, new Map([["Applications", new Set(roots[0]!.companies!)]]), null);
+    expect(all.excluded).toEqual([]);
   });
 
   it("leaves the client template, potential clients and archives unticked at first", () => {
@@ -114,5 +166,30 @@ describe("walking a folder picked with folder access", () => {
     const files = await walkFolderHandle(root, (count) => counts.push(count));
     expect(files.map((entry) => entry.path).sort()).toEqual(["Applications/Halden Foods/2025 - Mar 31/PD.docx", "Applications/Read me.txt"]);
     expect(counts.at(-1)).toBe(2);
+  });
+});
+
+describe("a file taken fresh from a picked folder", () => {
+  const leaf = (name: string, body: string) => ({ kind: "file" as const, name, getFile: async () => new File([body], name) });
+  const folder = (name: string, children: Array<FolderHandle | ReturnType<typeof leaf>>): FolderHandle => ({
+    kind: "directory",
+    name,
+    values: async function* () {
+      yield* children;
+    },
+  });
+
+  it("finds it by the path it had in the pick, and gives null when it is gone", async () => {
+    const root = folder("Applications", [folder("Studio 2020 Inc", [folder("2025 - Mar 31", [leaf("PD.docx", "now")])])]);
+    const found = await freshFile(root, "Applications/Studio 2020 Inc/2025 - Mar 31/PD.docx");
+    expect(await found?.text()).toBe("now");
+    expect(await freshFile(root, "Applications/Studio 2020 Inc/2025 - Mar 31/Gone.docx")).toBeNull();
+    expect(await freshFile(root, "Elsewhere/PD.docx")).toBeNull();
+  });
+
+  it("keeps the path a file had in the pick when the plan changes it", () => {
+    const roots = readPick(entries(["Applications/Halden Foods/2025 - Mar 31/PD.docx", "Applications/Cedarline Systems/2025 - Dec 31/PD.docx"]));
+    const { files } = planPick(roots, null, null);
+    expect(files.map((entry) => [entry.path, entry.from])).toContainEqual(["Halden Foods/2025 - Mar 31/PD.docx", "Applications/Halden Foods/2025 - Mar 31/PD.docx"]);
   });
 });

@@ -25,7 +25,9 @@
 #   4. List every file left out, with the reason, in skipped-files.csv and
 #      in Banhall (/ingestion/skips).
 # Finished files are remembered in upload-done-<server>.txt next to this
-# script, so a run that was stopped picks up where it left off. A server
+# script, so a run that was stopped picks up where it left off, and files
+# left out that Banhall already heard about in skips-sent-<server>.txt, so
+# they are not sent again. A server
 # that has no /ingestion/check yet gets the old one-file-at-a-time route
 # (/ingestion/upload).
 #
@@ -34,7 +36,8 @@
 #
 # Security posture:
 #   - Read-only on your files. The files written are upload-log.txt,
-#     skipped-files.csv and upload-done-<server>.txt next to this script.
+#     skipped-files.csv, upload-done-<server>.txt and skips-sent-<server>.txt
+#     next to this script.
 #     With "freeUpSpace" on (the default), a file that was online-only
 #     before the run is marked online-only again after it is sent, so
 #     OneDrive drops the local copy it downloaded; its contents never change.
@@ -224,6 +227,7 @@ if ($config.PSObject.Properties['excludeFolders']) { $excludeFolders = @(Convert
 $onWindows = ($env:OS -eq "Windows_NT")
 $skipListPath = Join-Path $scriptDir "skipped-files.csv"
 $resumePath = Join-Path $scriptDir (Get-ResumeLogName $appUrl)
+$sentSkipsPath = Join-Path $scriptDir (Get-SentSkipsLogName $appUrl)
 
 Write-Host ""
 Write-Host "Banhall document uploader" -ForegroundColor Cyan
@@ -279,14 +283,28 @@ function Write-SkipList {
     } catch { return $false }
 }
 
-# Send the skips not sent yet to Banhall. Only for a server with the new
-# routes; best effort.
+# Send the skips not sent yet to Banhall, less those an earlier run already
+# sent with the same reason. Only for a server with the new routes; best
+# effort. The ones Banhall recorded are remembered in skips-sent-<server>.txt.
+$script:sentSkipKeys = $null
 function Send-NewSkips {
     if ($script:skipsSent -ge $script:skips.Count) { return }
-    $fresh = @()
-    for ($i = $script:skipsSent; $i -lt $script:skips.Count; $i++) { $fresh += $script:skips[$i] }
-    [void](Send-ImportSkips $appUrl $key $script:batchKey $fresh)
+    if ($null -eq $script:sentSkipKeys) {
+        $sentText = @()
+        try { if (Test-Path -LiteralPath $sentSkipsPath) { $sentText = @(Get-Content -LiteralPath $sentSkipsPath -Encoding UTF8) } } catch {}
+        $script:sentSkipKeys = Read-SentSkipKeys $sentText $appUrl
+    }
+    $fresh = $script:skips.GetRange($script:skipsSent, $script:skips.Count - $script:skipsSent).ToArray()
     $script:skipsSent = $script:skips.Count
+    $toSend = (Select-SkipsToSend $fresh $script:sentSkipKeys).ToArray()
+    if ($toSend.Count -eq 0) { return }
+    [void](Send-ImportSkips $appUrl $key $script:batchKey $toSend {
+        param($sent)
+        $lines = (Get-SentSkipLines $sent $appUrl).ToArray()
+        if ($lines.Count -eq 0) { return }
+        try { Add-Content -LiteralPath $sentSkipsPath -Value $lines -Encoding UTF8 } catch {}
+        foreach ($s in $sent) { [void]$script:sentSkipKeys.Add((Get-SentSkipKey "$($s.Path)" "$($s.Reason)")) }
+    })
 }
 
 # Finished files for the resume log, written in small groups.
@@ -478,6 +496,9 @@ if ($companies.Count -gt 1) {
             $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
             foreach ($n in @($pick.Names)) { [void]$keep.Add($n) }
             $entries = @($entries | Where-Object { $keep.Contains((Get-CompanyOf $_.Rel)) })
+            # Files left out in company folders that were not picked are not
+            # part of this run: not listed, not sent to Banhall.
+            $script:skips = Select-SkipsForCompanies $script:skips $keep
             Write-Host ("Sending {0} file(s) from {1} company folder(s)." -f @($entries).Count, $keep.Count)
         }
     }
@@ -520,6 +541,9 @@ if (@($entries).Count -gt $testCap) {
     # uploading everything.
     if ("$mode" -match "^[Tt]") {
         $entries = @($entries | Select-Object -First $testCap)
+        # A test batch tells Banhall only about the files it sends: the files
+        # the walk left out across the tree wait for a full run.
+        $script:skipsSent = $script:skips.Count
         Write-Host ("Test mode: uploading the first {0} documents. Run again later and choose 'a' for the rest." -f $testCap)
     } elseif ("$mode" -notmatch "^[Aa]") {
         Write-Host "Cancelled. Nothing was uploaded."
@@ -673,7 +697,9 @@ if ($check.Mode -eq "old") {
             Add-Resume $item "here"
             Write-Log ("HERE`t" + $item.Rel)
         } else {
-            if ($outcome -eq "in_deleted" -or $outcome -eq "refused") { Add-Resume $item $outcome }
+            # A refusal for a passing reason (the upload went missing, the
+            # bytes were not there yet, ...) is tried again next run.
+            if ($outcome -eq "in_deleted" -or ($outcome -eq "refused" -and (Test-LastingRefusal $detail))) { Add-Resume $item $outcome }
             Add-Skip $item.Rel $item.Size $code $detail
             Write-Log ("NOT_TAKEN`t{0}`t{1}`t{2}" -f $item.Rel, $code, $detail)
         }

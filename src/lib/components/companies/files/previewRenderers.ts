@@ -68,6 +68,21 @@ async function drawPage(pdf: PdfDoc, number: number, canvas: HTMLCanvasElement, 
 }
 
 /**
+ * The first page's width over its height. When the page cannot be read the
+ * document is closed before the error goes on, so its worker never stays
+ * behind (2026-12-10).
+ */
+export async function firstPageAspect(pdf: Pick<PdfDoc, "getPage" | "destroy">): Promise<number> {
+  try {
+    const first = (await pdf.getPage(1)).getViewport({ scale: 1 });
+    return first.width / first.height;
+  } catch (error) {
+    void pdf.destroy();
+    throw error;
+  }
+}
+
+/**
  * Draws a PDF's pages into `container`, each as wide as the container, and
  * returns how many pages it has. The worker is pdf.js's own build, bundled
  * by Vite, so it always matches the library and needs no copy in static/.
@@ -112,8 +127,7 @@ export async function renderPdfPages(
     void pdf.destroy();
     return { pageCount: pdf.numPages, drawn };
   }
-  const first = (await pdf.getPage(1)).getViewport({ scale: 1 });
-  const aspect = first.width / first.height;
+  const aspect = await firstPageAspect(pdf);
   const canvases: HTMLCanvasElement[] = [];
   for (let number = 1; number <= drawn; number++) canvases.push(pageCanvas(number, aspect));
   container.append(...canvases);

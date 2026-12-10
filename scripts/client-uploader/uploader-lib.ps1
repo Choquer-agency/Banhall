@@ -364,8 +364,9 @@ function Get-AllowedExtensions { return @(".docx", ".doc", ".pdf", ".txt", ".vtt
 # Used when the server has no /ingestion/check yet (an older deployment).
 function Get-OldRouteExtensions { return @(".docx", ".doc", ".pdf", ".txt", ".vtt") }
 
-# Size limit for one file. Through upload URLs, PDFs and spreadsheets may be
-# up to 50 MB and every other type 15 MB; the old route is 15 MB for all.
+# Size limit for one file. Through upload URLs, PDFs may be up to 50 MB and
+# every other type 15 MB (a big workbook is unzipped whole on the server, so
+# spreadsheets stay at 15 MB); the old route is 15 MB for all.
 function Get-MaxUploadBytes([string]$extension, [bool]$viaUploadUrl) {
     if ($viaUploadUrl -and ((Get-LargeUploadExtensions) -contains "$extension".ToLower())) { return 50MB }
     return 15MB
@@ -373,7 +374,7 @@ function Get-MaxUploadBytes([string]$extension, [bool]$viaUploadUrl) {
 
 # The types allowed 50 MB through upload URLs: LARGE_FILE_EXTENSIONS on the
 # server.
-function Get-LargeUploadExtensions { return @(".pdf", ".xlsx", ".xls", ".csv") }
+function Get-LargeUploadExtensions { return @(".pdf") }
 
 # --- Import at scale: folders left out ---------------------------------------
 # Folder names that are left out unless the admin changes the list: a folder
@@ -492,7 +493,7 @@ function Get-ScanSkipCode([string]$scanReason) {
 function Get-SkipReasonText([string]$code) {
     switch ($code) {
         "file_type" { return "This type of file is not taken in" }
-        "too_large" { return "Too large (over 15 MB, or 50 MB for PDFs and spreadsheets)" }
+        "too_large" { return "Too large (over 15 MB, or 50 MB for PDFs)" }
         "empty" { return "The file is empty" }
         "junk" { return "A system, temporary or link file" }
         "excluded_folder" { return "In a folder that is left out" }
@@ -539,8 +540,17 @@ function ConvertTo-JsonString([string]$s) {
 
 # Outcomes that mean a file is finished: a re-run skips it before asking the
 # server. A file that failed or could not be read is not finished and is
-# tried again.
+# tried again. "refused" is written only for a lasting reason (see
+# Test-LastingRefusal).
 function Get-FinishedOutcomes { return @("added", "here", "in_deleted", "refused") }
+
+# Reasons /ingestion/stage refuses a file for that sending it again would not
+# change: the type, the size, a junk name, an empty file, a bad path, a path
+# another file holds. Every other reason (missing, not_this_batch, in_use,
+# bytes_missing, hash, or one this kit does not know) can pass, so the file
+# is not finished and the next run tries it again.
+function Get-LastingRefusalReasons { return @("type", "size", "junk", "empty", "path", "path_taken") }
+function Test-LastingRefusal([string]$reason) { return ((Get-LastingRefusalReasons) -ccontains "$reason") }
 
 # One resume-log line per finished file.
 function Format-ResumeLine([string]$path, [long]$size, [long]$mtime, [string]$outcome, [string]$server) {
@@ -574,6 +584,70 @@ function Read-ResumeKeys($lines, [string]$server) {
 # Last-changed time in milliseconds since 1970, as the server stores it.
 function Get-FileMtimeMs($file) {
     return [DateTimeOffset]::new($file.LastWriteTimeUtc, [TimeSpan]::Zero).ToUnixTimeMilliseconds()
+}
+
+# --- Import at scale: files not taken in that Banhall already has -----------
+# Reasons found by the walk itself, before anything is sent: they come back
+# on every run, so each one is sent to Banhall once and remembered in
+# skips-sent-<server>.txt next to the script. It is sent again only when its
+# reason changes. Outcomes of files sent this run are always sent.
+function Get-RememberedSkipReasons { return @("file_type", "junk", "excluded_folder", "empty", "too_large") }
+
+# One remembered-skip line, JSON like the resume log.
+function Format-SentSkipLine([string]$path, [string]$reason, [string]$server) {
+    return '{"path":' + (ConvertTo-JsonString $path) + ',"reason":' + (ConvertTo-JsonString $reason) +
+        ',"server":' + (ConvertTo-JsonString $server) + '}'
+}
+
+function Get-SentSkipKey([string]$path, [string]$reason) {
+    return (ConvertTo-JsonString $path) + "|" + $reason
+}
+
+# The keys of every remembered skip in $lines for this server only. A torn
+# last line is ignored.
+function Read-SentSkipKeys($lines, [string]$server) {
+    $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $wantServer = ConvertTo-JsonString $server
+    $pattern = '^\{"path":("(?:[^"\\]|\\.)*"),"reason":"([a-z_]+)","server":("(?:[^"\\]|\\.)*")\}\s*$'
+    foreach ($line in @($lines)) {
+        if ($null -eq $line) { continue }
+        if ("$line" -notmatch $pattern) { continue }
+        if ($Matches[3] -ne $wantServer) { continue }
+        [void]$keys.Add($Matches[1] + "|" + $Matches[2])
+    }
+    return ,$keys
+}
+
+# The skips in $skips that still need sending: every one whose reason is not
+# remembered, and remembered ones Banhall has not had with that reason yet.
+function Select-SkipsToSend($skips, $sentKeys) {
+    $remembered = Get-RememberedSkipReasons
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($s in $skips) {
+        if ($remembered -ccontains "$($s.Reason)" -and $null -ne $sentKeys -and
+            $sentKeys.Contains((Get-SentSkipKey "$($s.Path)" "$($s.Reason)"))) { continue }
+        $out.Add($s)
+    }
+    return ,$out
+}
+
+# The remembered-skip lines for the skips in $skips that Banhall recorded.
+function Get-SentSkipLines($skips, [string]$server) {
+    $remembered = Get-RememberedSkipReasons
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $skips) {
+        if ($remembered -ccontains "$($s.Reason)") { $out.Add((Format-SentSkipLine "$($s.Path)" "$($s.Reason)" $server)) }
+    }
+    return ,$out
+}
+
+# The skips that belong to the company folders in $keep (a set of names):
+# when the admin picks some companies, the files left out elsewhere in the
+# tree are not part of this run.
+function Select-SkipsForCompanies($skips, $keep) {
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($s in $skips) { if ($keep.Contains((Get-CompanyOf "$($s.Path)"))) { $out.Add($s) } }
+    return ,$out
 }
 
 # One run id for every call of this run, so the server lists the run as one
@@ -1008,8 +1082,9 @@ function Invoke-StageBuffer([string]$base, [string]$key, [string]$batchKey, $buf
 
 # Send the files not taken in to Banhall's "not taken in" list, 200 at a
 # time. Best effort: returns how many the server recorded; a failure here
-# never stops the run (skipped-files.csv still lists them).
-function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips) {
+# never stops the run (skipped-files.csv still lists them). $onSent, when
+# given, runs with the skips of each group the server accepted.
+function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips, [scriptblock]$onSent) {
     $list = @($skips)
     $recorded = 0
     for ($start = 0; $start -lt $list.Count; $start += 200) {
@@ -1032,6 +1107,7 @@ function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips
             $n = 0
             if ($null -ne $res.Data -and $null -ne $res.Data.recorded) { $n = [int]$res.Data.recorded } else { $n = $rows.Count }
             $recorded += $n
+            if ($onSent) { & $onSent @($list[$start..$end]) }
         }
     }
     return $recorded
@@ -1040,8 +1116,18 @@ function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips
 # The resume log for one server, next to the script: one file per server URL
 # so a test deployment's log never skips files on the live one.
 function Get-ResumeLogName([string]$server) {
+    return "upload-done-" + (Get-ServerTag $server) + ".txt"
+}
+
+# The skips already sent to one server, next to the resume log.
+function Get-SentSkipsLogName([string]$server) {
+    return "skips-sent-" + (Get-ServerTag $server) + ".txt"
+}
+
+# 10 hex characters that name one server URL in file names.
+function Get-ServerTag([string]$server) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$server".TrimEnd("/").ToLower())) } finally { $sha.Dispose() }
     $hex = (($digest | ForEach-Object { $_.ToString("x2") }) -join "")
-    return "upload-done-" + $hex.Substring(0, 10) + ".txt"
+    return $hex.Substring(0, 10)
 }

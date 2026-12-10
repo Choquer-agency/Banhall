@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-svelte";
 import { page, userEvent } from "vitest/browser";
 import ImportPage from "./ImportPage.svelte";
-import { ImportUploads, importUploads, type UploadDeps } from "./importUploads.svelte";
+import { ADD_AGAIN_DETAIL, ImportUploads, importUploads, type UploadDeps } from "./importUploads.svelte";
 import { fileKey, MemoryRunStore } from "./importRunStore";
 import type { FilesHereRow, StageFile, StageRow } from "./importContract";
-import type { PlannedFile } from "./importPick";
+import type { FileEntryHandle, FolderHandle, PlannedFile } from "./importPick";
 import {
   __clientQueryCalls,
   __mutationCalls,
@@ -99,12 +99,13 @@ describe("the sender at scale", () => {
     expect(uploads.alreadyHere).toBe(1);
     expect(uploads.skips).toEqual([{ path: "Halden Foods/b.pdf", size: 18, reason: "in_deleted", itemId: "item-1" }]);
     expect(calls.skips).toEqual([{ path: "Halden Foods/b.pdf", size: 18, reason: "in_deleted" }]);
-    expect(calls.finish).toEqual([{ batchId: "batch-1", failed: 0 }]);
+    // The batch is told of the file already here.
+    expect(calls.finish).toEqual([{ batchId: "batch-1", failed: 0, alreadyHere: 1 }]);
   });
 
   it("lists a refused file with the server's reason, and a file it could not send or read, for Try again", async () => {
     const { uploads, calls } = sender({
-      stage: (file) => (file.path.endsWith("refused.pdf") ? { path: file.path, outcome: "refused", reason: "hash_mismatch" } : { path: file.path, outcome: "staged" }),
+      stage: (file) => (file.path.endsWith("refused.pdf") ? { path: file.path, outcome: "refused", reason: "hash" } : { path: file.path, outcome: "staged" }),
       failUpload: (body) => body.includes("offline"),
     });
     const unreadable = planned("Cedarline Systems/locked.pdf");
@@ -114,13 +115,13 @@ describe("the sender at scale", () => {
     expect(uploads.skips.map((skip) => [skip.path, skip.reason, skip.detail ?? null]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))).toEqual([
       ["Cedarline Systems/locked.pdf", "unreadable", null],
       ["Cedarline Systems/offline.pdf", "upload_failed", "The connection dropped while sending the file."],
-      ["Cedarline Systems/refused.pdf", "refused", "hash_mismatch"],
+      ["Cedarline Systems/refused.pdf", "refused", "hash"],
     ]);
     // Four tries for the file whose upload failed, each with the bytes read once.
     expect(calls.uploads.filter((body) => body.includes("offline"))).toHaveLength(4);
     expect(calls.reads.filter((text) => text.includes("offline"))).toHaveLength(1);
     expect(uploads.failed.map((file) => file.path).sort()).toEqual(["Cedarline Systems/locked.pdf", "Cedarline Systems/offline.pdf", "Cedarline Systems/refused.pdf"]);
-    expect(calls.finish).toEqual([{ batchId: "batch-1", failed: 3 }]);
+    expect(calls.finish).toEqual([{ batchId: "batch-1", failed: 3, alreadyHere: 0 }]);
     expect(error).not.toHaveBeenCalled();
     error.mockRestore();
   });
@@ -178,6 +179,91 @@ describe("the sender at scale", () => {
     // Finished: nothing left to carry on.
     expect(await store.load()).toBeNull();
     expect(fileKey({ path: "Halden Foods/b.pdf", size: 18, lastModified: 1_700_000_000_000 })).toContain("Halden Foods/b.pdf");
+  });
+
+  it("uploads and stages again, once, a file whose stored copy went missing between the check and staging", async () => {
+    let refusals = 0;
+    const { uploads, calls } = sender({
+      here: (file) => (file.path.endsWith("known.pdf") ? "bytes_known" : "new"),
+      stage: (file) => {
+        if (file.path.endsWith("known.pdf") && !file.storageId) {
+          refusals += 1;
+          return { path: file.path, outcome: "refused", reason: "bytes_missing" };
+        }
+        return { path: file.path, outcome: "staged" };
+      },
+    });
+    await uploads.add({ files: [planned("Halden Foods/known.pdf"), planned("Halden Foods/new.pdf")] });
+    expect(refusals).toBe(1);
+    // Read twice (the check, then the upload), sent once, staged with its upload.
+    expect(calls.reads.filter((text) => text.includes("known.pdf"))).toHaveLength(2);
+    expect(calls.uploads).toEqual(["Halden Foods/new.pdf", "Halden Foods/known.pdf"]);
+    expect(calls.stage.flat().filter((file) => file.path.endsWith("known.pdf")).map((file) => file.storageId ?? null)).toEqual([null, "storage-2"]);
+    expect(uploads.skips).toEqual([]);
+    expect(uploads.sent).toBe(2);
+    expect(calls.finish).toEqual([{ batchId: "batch-1", failed: 0, alreadyHere: 0 }]);
+  });
+
+  it("lists a file refused for missing bytes after its own upload, and never sends it a third time", async () => {
+    const { uploads, calls } = sender({
+      here: () => "bytes_known",
+      stage: (file) => ({ path: file.path, outcome: "refused", reason: "bytes_missing" }),
+    });
+    await uploads.add({ files: [planned("Cedarline Systems/gone.pdf")] });
+    expect(calls.stage.flat().map((file) => file.storageId ?? null)).toEqual([null, "storage-1"]);
+    expect(uploads.skips.map((skip) => [skip.reason, skip.detail])).toEqual([["refused", "bytes_missing"]]);
+  });
+
+  it("takes each file fresh from the picked folder on Try again, since a File read before may no longer be readable", async () => {
+    let offline = true;
+    const { uploads, calls } = sender({ failUpload: () => offline });
+    const stale = planned("Halden Foods/2025 - Mar 31/PD.pdf", "old bytes");
+    // The folder as it is now: OneDrive has changed the file since it was picked.
+    const freshBytes = new File(["new bytes"], "PD.pdf", { type: "application/pdf" });
+    const fileHandle: FileEntryHandle = { kind: "file", name: "PD.pdf", getFile: async () => freshBytes };
+    const year: FolderHandle = { kind: "directory", name: "2025 - Mar 31", values: async function* () { yield fileHandle; } };
+    // The browser still lets the page read the folder it picked.
+    const company = { kind: "directory", name: "Halden Foods", values: async function* () { yield year; }, queryPermission: async () => "granted" } as FolderHandle;
+    await uploads.add({ files: [stale], handle: company, folderName: "Halden Foods" });
+    expect(uploads.failed.map((file) => file.path)).toEqual(["Halden Foods/2025 - Mar 31/PD.pdf"]);
+    // The held File can no longer be read; the folder's own can.
+    Object.defineProperty(stale.file, "arrayBuffer", { value: () => Promise.reject(new DOMException("changed", "NotReadableError")) });
+    offline = false;
+    await uploads.retry();
+    expect(calls.reads.at(-1)).toBe("new bytes");
+    expect(calls.uploads.at(-1)).toBe("new bytes");
+    expect(uploads.skips).toEqual([]);
+    expect(uploads.failed).toEqual([]);
+  });
+
+  it("asks for a file to be added again when Try again cannot read it and no folder was kept", async () => {
+    const { uploads, calls } = sender({ failUpload: () => true });
+    const dropped = planned("Cedarline Systems/notes.pdf");
+    await uploads.add({ files: [dropped] });
+    expect(uploads.failed).toHaveLength(1);
+    Object.defineProperty(dropped.file, "arrayBuffer", { value: () => Promise.reject(new DOMException("changed", "NotReadableError")) });
+    let addAgain = 0;
+    await uploads.retry({ onAddAgain: (count) => (addAgain = count) });
+    expect(addAgain).toBe(1);
+    expect(uploads.skips.map((skip) => [skip.path, skip.reason, skip.detail])).toEqual([["Cedarline Systems/notes.pdf", "unreadable", ADD_AGAIN_DETAIL]]);
+    // Try again cannot help it any more.
+    expect(uploads.failed).toEqual([]);
+    expect(calls.finish.at(-1)).toEqual({ batchId: "batch-1", failed: 0, alreadyHere: 0 });
+  });
+
+  it("offers no Resume for a run this tab still holds, and forgets the kept run once Try again finishes it", async () => {
+    let offline = true;
+    const { uploads, store, deps } = sender({ failUpload: () => offline });
+    await uploads.add({ files: [planned("Halden Foods/a.pdf")], folderName: "Halden Foods", plan: { roots: [{ name: "Halden Foods", kind: "company" }] } });
+    expect(await store.load()).not.toBeNull();
+    // The page mounts again: the run is this tab's own (Try again), not one to resume.
+    uploads.connect(deps);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(uploads.saved).toBeNull();
+    offline = false;
+    await uploads.retry();
+    expect(await store.load()).toBeNull();
+    expect(uploads.saved).toBeNull();
   });
 });
 
@@ -293,6 +379,80 @@ describe("a pick below company level", () => {
     await expect.poll(() => one("[data-import-status-text]")?.textContent).toBe("1 file added. 0 read so far. 2 files not taken in.");
     await userEvent.click(page.getByRole("button", { name: "See which" }));
     await expect.poll(() => all("[data-import-skip]").length).toBe(2);
+  });
+});
+
+describe("the company checklist and Resume (fix round 1)", () => {
+  it("lists every company folder, a company with a year in its name ticked, and a year folder unticked with a note", async () => {
+    answerSends();
+    await render(ImportPage);
+    await expect.poll(() => one("[data-import-page]")).not.toBeNull();
+    pickFolder([
+      "Applications/1020195 Ontario Inc/2025 - Mar 31/Submitted/PD.pdf",
+      "Applications/Studio 2020 Inc/2024 - Jun 30/Submitted/PD.pdf",
+      "Applications/Halden Foods (2019) Inc/2026 - Jul 31/Drafts/plan.pdf",
+      "Applications/2024 - Jun 30/Submitted/PD.pdf",
+    ]);
+    await expect.element(page.getByRole("heading", { name: "Which company folders should go in?" })).toBeVisible();
+    const box = (name: string) => one(`[data-import-pick-company-folder="${name}"]`)!;
+    for (const name of ["1020195 Ontario Inc", "Studio 2020 Inc", "Halden Foods (2019) Inc"]) expect(box(name).getAttribute("data-state"), name).toBe("checked");
+    expect(box("2024 - Jun 30").getAttribute("data-state")).toBe("unchecked");
+    expect(all("[data-import-pick-folder-note]").map((note) => note.textContent?.trim())).toEqual(["Looks like a fiscal year folder, not a company"]);
+    await userEvent.click(page.getByRole("button", { name: "Add the files" }));
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toHaveLength(1);
+    expect(staged().map((file) => file.path).sort()).toEqual([
+      "1020195 Ontario Inc/2025 - Mar 31/Submitted/PD.pdf",
+      "Halden Foods (2019) Inc/2026 - Jul 31/Drafts/plan.pdf",
+      "Studio 2020 Inc/2024 - Jun 30/Submitted/PD.pdf",
+    ]);
+  });
+
+  /** Shows the Resume line for a kept run once the page has looked for one itself. */
+  async function offerResume(kind: "loose" | "container") {
+    await render(ImportPage);
+    await expect.poll(() => one("[data-import-page]")).not.toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    importUploads.saved = {
+      left: 2,
+      folderName: kind === "loose" ? null : "Applications",
+      handle: null,
+      plan: { roots: [kind === "loose" ? { name: "", kind: "loose" } : { name: "Applications", kind: "container" }], checklist: kind === "loose" ? undefined : { Applications: ["Halden Foods"] } },
+    };
+    await expect.element(page.getByRole("button", { name: "Resume the run (2 files left)" })).toBeVisible();
+  }
+
+  it("resumes a run of loose files with the file picker, not the folder picker", async () => {
+    answerSends();
+    const clicked: string[] = [];
+    vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(function (this: HTMLInputElement) {
+      clicked.push(this.hasAttribute("data-import-files-input") ? "files" : this.hasAttribute("data-import-folder-input") ? "folder" : "other");
+    });
+    const directoryPicker = vi.fn();
+    vi.stubGlobal("showDirectoryPicker", directoryPicker);
+    await offerResume("loose");
+    await userEvent.click(page.getByRole("button", { name: "Resume the run (2 files left)" }));
+    await expect.poll(() => clicked).toEqual(["files"]);
+    expect(directoryPicker).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("does not join the next pick to the kept run when the folder picker was closed with nothing picked", async () => {
+    answerSends();
+    const clicked: string[] = [];
+    vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(function (this: HTMLInputElement) {
+      clicked.push(this.hasAttribute("data-import-folder-input") ? "folder" : "other");
+    });
+    // No folder access here: Resume falls back to the one-folder input.
+    vi.stubGlobal("showDirectoryPicker", undefined);
+    await offerResume("container");
+    await userEvent.click(page.getByRole("button", { name: "Resume the run (2 files left)" }));
+    await expect.poll(() => clicked).toEqual(["folder"]);
+    one("[data-import-folder-input]")!.dispatchEvent(new Event("cancel"));
+    vi.unstubAllGlobals();
+    // An unrelated pick is a new run: its checklist is asked, not taken from the kept run.
+    pickFolder(["Applications/Cedarline Systems/2025 - Dec 31/Submitted/PD.pdf", "Applications/Northgate Labs/2025 - Jun 30/Submitted/PD.pdf"]);
+    await expect.element(page.getByRole("heading", { name: "Which company folders should go in?" })).toBeVisible();
+    expect(__mutationCalls("ingestion:stageImportFiles")).toHaveLength(0);
   });
 });
 

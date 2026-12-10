@@ -37,6 +37,7 @@ import { graphConfiguration } from "./lib/providerConfig";
 import { chatDisplayName } from "./lib/chatAuthors";
 import { deleteStorageIfUnreferenced, FRESH_UPLOAD_MS, isStorageReferenced, uploadClaimFor } from "./lib/storage";
 import {
+  contextCompanyName,
   contextPath,
   extensionOf,
   INGEST_EXTENSIONS,
@@ -139,6 +140,7 @@ import {
   sheetTabValidator,
   writerChoiceValidator,
   writerNameSourceValidator,
+  type EditableLabel,
 } from "./lib/ingestionSheetValidators";
 import {
   activeClientAfterMerges,
@@ -6073,8 +6075,10 @@ const NEW_CLEAR_BATCH = 100;
  * Where a file arrived from, for upsertDiscovered. `storageId` (2026-12-10):
  * its bytes are already stored, so a row that needs reading is written as
  * "fetched" with them in the same write and its read is scheduled
- * `readDelayMs` from now. `category`: the category the page knows, which
- * wins over the path unless a person already set one on the row.
+ * `readDelayMs` from now. `category` and `companyName`: the category and
+ * company the page knows, which win over the path (and over a company a
+ * scheme-named file's own name gives) unless a person already set that
+ * label on the row.
  */
 type Arrival = {
   batchId?: Id<"importBatches">;
@@ -6083,31 +6087,39 @@ type Arrival = {
   storageId?: Id<"_storage">;
   readDelayMs?: number;
   category?: IngestionCategory;
+  companyName?: string;
 };
 
 /**
- * The labels a row keeps through pathFieldsFor, with the page's category
- * added as one a person set (the admin picked it), unless a person already
- * set the row's category.
+ * The labels a row keeps through pathFieldsFor, with the page's category and
+ * company added as labels a person set (the admin picked them), each unless
+ * a person already set that label on the row.
  */
-function keptWithCategory(
+function keptWithContext(
   existing: Doc<"ingestionItems"> | null,
-  category: IngestionCategory | undefined
-): Pick<IngestionItemFields, "editedLabels" | "category"> | Doc<"ingestionItems"> | null {
-  if (!category || existing?.editedLabels?.includes("category")) return existing;
-  return {
-    ...(existing ?? {}),
-    category,
-    editedLabels: mergeEditedLabels(existing?.editedLabels, ["category"]),
-  };
+  arrival: Pick<Arrival, "category" | "companyName">
+): Pick<IngestionItemFields, "editedLabels" | "category" | "clientName"> | Doc<"ingestionItems"> | null {
+  const edited = existing?.editedLabels ?? [];
+  const added: EditableLabel[] = [];
+  const set: Pick<Partial<IngestionItemFields>, "category" | "clientName"> = {};
+  if (arrival.category && !edited.includes("category")) {
+    set.category = arrival.category;
+    added.push("category");
+  }
+  if (arrival.companyName && !edited.includes("company")) {
+    set.clientName = arrival.companyName;
+    added.push("company");
+  }
+  if (added.length === 0) return existing;
+  return { ...(existing ?? {}), ...set, editedLabels: mergeEditedLabels(existing?.editedLabels, added) };
 }
 
-/** The editedLabels a write stores when the page's category was applied. */
+/** The editedLabels a write stores when the page's category or company was applied. */
 function contextLabels(
   kept: Pick<IngestionItemFields, "editedLabels"> | null,
-  category: IngestionCategory | undefined
+  arrival: Pick<Arrival, "category" | "companyName">
 ): Partial<IngestionItemFields> {
-  return category && kept?.editedLabels ? { editedLabels: kept.editedLabels } : {};
+  return (arrival.category || arrival.companyName) && kept?.editedLabels ? { editedLabels: kept.editedLabels } : {};
 }
 
 /**
@@ -6146,7 +6158,73 @@ function toReadFields(
 
 type BatchChange = Partial<Record<"added" | "alreadyHere" | "read" | "couldNotRead", number>>;
 
-/** Moves a batch's counters (missing batch: nothing). `arrived` moves lastFileAt too. */
+/**
+ * Rows a batch's read counts are spread over (importBatchReadCounts), so
+ * reads that finish at once rarely write the same row (2026-12-10, Import
+ * fix round 1: one batch of 15,000 files had every read write its batch row).
+ */
+const READ_COUNT_SHARDS = 16;
+
+/**
+ * Adds finished reads to one of a batch's read-count rows, picked at random.
+ * The batch row itself is neither read nor written, so a read never
+ * conflicts with files still arriving in the batch.
+ */
+async function addBatchReads(
+  ctx: MutationCtx,
+  batchId: Id<"importBatches">,
+  read: number,
+  couldNotRead: number,
+  now: number
+) {
+  if (read <= 0 && couldNotRead <= 0) return;
+  const shard = Math.floor(Math.random() * READ_COUNT_SHARDS);
+  const row = await ctx.db
+    .query("importBatchReadCounts")
+    .withIndex("by_batchId_and_shard", (q) => q.eq("batchId", batchId).eq("shard", shard))
+    .first();
+  if (row) {
+    await ctx.db.patch(row._id, {
+      read: row.read + Math.max(0, read),
+      couldNotRead: row.couldNotRead + Math.max(0, couldNotRead),
+      lastReadAt: Math.max(row.lastReadAt, now),
+    });
+  } else {
+    await ctx.db.insert("importBatchReadCounts", {
+      batchId,
+      shard,
+      read: Math.max(0, read),
+      couldNotRead: Math.max(0, couldNotRead),
+      lastReadAt: now,
+    });
+  }
+}
+
+/**
+ * A batch's read counts: those on its own row (batches from before the
+ * read-count rows) plus its read-count rows'.
+ */
+async function batchReadTotals(
+  ctx: QueryCtx,
+  batch: Doc<"importBatches">
+): Promise<{ read: number; couldNotRead: number; lastReadAt: number | undefined }> {
+  const shards = await ctx.db
+    .query("importBatchReadCounts")
+    .withIndex("by_batchId_and_shard", (q) => q.eq("batchId", batch._id))
+    .take(READ_COUNT_SHARDS * 2);
+  let { read, couldNotRead, lastReadAt } = batch;
+  for (const shard of shards) {
+    read += shard.read;
+    couldNotRead += shard.couldNotRead;
+    lastReadAt = Math.max(lastReadAt ?? 0, shard.lastReadAt);
+  }
+  return { read, couldNotRead, lastReadAt };
+}
+
+/**
+ * Moves a batch's counters (missing batch: nothing). `arrived` moves
+ * lastFileAt too. Finished reads go to its read-count rows (addBatchReads).
+ */
 async function changeBatch(
   ctx: MutationCtx,
   batchId: Id<"importBatches"> | undefined,
@@ -6155,15 +6233,16 @@ async function changeBatch(
   arrived: boolean
 ) {
   if (!batchId) return;
+  await addBatchReads(ctx, batchId, change.read ?? 0, change.couldNotRead ?? 0, now);
+  const by = { added: change.added ?? 0, alreadyHere: change.alreadyHere ?? 0 };
+  if (by.added === 0 && by.alreadyHere === 0 && !arrived) return;
   const batch = await ctx.db.get(batchId);
   if (!batch) return;
   const patch: Partial<Doc<"importBatches">> = {};
-  for (const key of ["added", "alreadyHere", "read", "couldNotRead"] as const) {
-    const by = change[key] ?? 0;
-    if (by !== 0) patch[key] = Math.max(0, batch[key] + by);
+  for (const key of ["added", "alreadyHere"] as const) {
+    if (by[key] !== 0) patch[key] = Math.max(0, batch[key] + by[key]);
   }
   if (arrived) patch.lastFileAt = Math.max(batch.lastFileAt, now);
-  if ((change.read ?? 0) > 0) patch.lastReadAt = now;
   if (Object.keys(patch).length > 0) await ctx.db.patch(batchId, patch);
 }
 
@@ -6225,9 +6304,9 @@ async function upsertDiscovered(
     .query("ingestionItems")
     .withIndex("by_driveItemId", (q) => q.eq("driveItemId", args.driveItemId))
     .unique();
-  const kept = existing?.status === "approved" ? existing : keptWithCategory(existing, arrival.category);
+  const kept = existing?.status === "approved" ? existing : keptWithContext(existing, arrival);
   const fromPath = pathFieldsFor(args.path, args.name, kept);
-  const labels = existing?.status === "approved" ? {} : contextLabels(kept, arrival.category);
+  const labels = existing?.status === "approved" ? {} : contextLabels(kept, arrival);
   if (!existing) {
     // One write: a file whose bytes are stored is "fetched" from the start.
     const id = await insertItem(ctx, {
@@ -6313,10 +6392,14 @@ async function upsertDiscovered(
   if (existing.status === "approved") {
     // Never silently reset an approved item: its brainSources row would go
     // stale with no revocation. Flag it for the admin instead.
+    // The changed bytes' size and hash are kept, so a check for them says
+    // "here" and the uploader stops sending them on every run.
     const { after } = await patchItem(ctx, existing, {
       extractNote:
         "Content changed in OneDrive after approval - re-review; the Brain still holds the earlier version",
       lastModifiedAt: args.lastModifiedAt,
+      changedAfterApprovalSize: args.size,
+      changedAfterApprovalHash: args.contentHash,
       updatedAt: Date.now(),
     });
     noteGroups(after);
@@ -6858,8 +6941,27 @@ function pageKeys(relPath: string, hash: string): string[] {
 }
 
 /**
+ * True for an approved row whose bytes changed after approval to exactly
+ * these (2026-12-10, Import fix round 1): the change is already flagged for
+ * review, so the same changed bytes are "here", not sent again.
+ */
+function changedAfterApprovalTo(
+  row: Doc<"ingestionItems">,
+  seen: { hash?: string; size: number; mtime?: number }
+): boolean {
+  if (row.status !== "approved" || row.changedAfterApprovalHash === undefined) return false;
+  if (seen.hash) return row.changedAfterApprovalHash === seen.hash;
+  return (
+    row.changedAfterApprovalSize === seen.size &&
+    seen.mtime !== undefined &&
+    Math.abs(row.lastModifiedAt - seen.mtime) < SAME_MTIME_MS
+  );
+}
+
+/**
  * The row this path and these bytes are already staged as on the page, or
  * null. Walks pageItemKey's keys in order and stops at the first free one.
+ * An approved row whose bytes changed to these ones counts as theirs.
  */
 async function pageRowFor(ctx: QueryCtx | MutationCtx, relPath: string, hash: string) {
   for (const key of pageKeys(relPath, hash)) {
@@ -6868,7 +6970,7 @@ async function pageRowFor(ctx: QueryCtx | MutationCtx, relPath: string, hash: st
       .withIndex("by_driveItemId", (q) => q.eq("driveItemId", key))
       .unique();
     if (!row) return null;
-    if (row.contentHash === hash) return row;
+    if (row.contentHash === hash || changedAfterApprovalTo(row, { hash, size: row.size })) return row;
   }
   return null;
 }
@@ -7115,6 +7217,7 @@ async function stageOne(ctx: MutationCtx, source: StageSource, file: StageFile, 
     storageId,
     readDelayMs,
     category: file.context?.category,
+    companyName: contextCompanyName(file.context),
   });
   if (id === null) {
     // Same path, same bytes: already here. The upload is not needed.
@@ -7213,7 +7316,8 @@ const SAME_MTIME_MS = 2_000;
  * it was read or is being read; "in_deleted" for the same file on the
  * Deleted tab; "changed" for anything else at that path (other bytes, a
  * file that could not be read, an upload that never finished); "new" for a
- * path with no row.
+ * path with no row. An approved file whose bytes changed to these ones is
+ * "here": the change is already flagged for review (changedAfterApprovalTo).
  */
 export const uploaderCheck = internalQuery({
   args: { files: v.array(v.object({ path: v.string(), size: v.number(), mtime: v.number(), hash: v.optional(v.string()) })) },
@@ -7237,7 +7341,9 @@ export const uploaderCheck = internalQuery({
         ? row.contentHash === hash
         : row.size === file.size && Math.abs(row.lastModifiedAt - file.mtime) < SAME_MTIME_MS;
       const state = !same
-        ? "changed"
+        ? changedAfterApprovalTo(row, { hash, size: file.size, mtime: file.mtime })
+          ? "here"
+          : "changed"
         : onDeletedTab(row)
           ? "in_deleted"
           : row.status === "failed" || waitsForBytes(row)
@@ -7314,48 +7420,90 @@ const importSkipInputValidator = v.object({
   detail: v.optional(v.string()),
 });
 
+/** Rows with a page file's own keys (pageItemKey) looked at for an in_deleted skip. */
+const SKIP_PAGE_KEYS_READ = 10;
+
 /**
- * Records files a batch did not take in, with why (2026-12-10), and adds
- * them to the batch's `skipped`. A path is stored as cleaned (or as sent,
- * cut short, when nothing safe remains) and only ever shown back to an admin.
+ * The row a file left out as "in_deleted" stands for (2026-12-10, Import fix
+ * round 1): under its plain key ("local:<path>") or a page file's own key
+ * for that path ("local:<path>#<hash>", pageItemKey). The skip has no hash,
+ * so a row on the Deleted tab is preferred; else the first row found.
+ */
+async function skippedItemAt(ctx: MutationCtx, path: string): Promise<Doc<"ingestionItems"> | null> {
+  const plain = `local:${path}`;
+  const rows = [
+    ...(await ctx.db
+      .query("ingestionItems")
+      .withIndex("by_driveItemId", (q) => q.eq("driveItemId", plain))
+      .take(1)),
+    // Every key that starts with "<plain>#": "$" is the character after "#".
+    ...(await ctx.db
+      .query("ingestionItems")
+      .withIndex("by_driveItemId", (q) => q.gt("driveItemId", `${plain}#`).lt("driveItemId", `${plain}$`))
+      .take(SKIP_PAGE_KEYS_READ)),
+  ];
+  return rows.find(onDeletedTab) ?? rows[0] ?? null;
+}
+
+/**
+ * Records files a batch did not take in, with why (2026-12-10). A path is
+ * stored as cleaned (or as sent, cut short, when nothing safe remains) and
+ * only ever shown back to an admin. One row is kept per source ("page" or
+ * "uploader") and path (Import fix round 1: every uploader run used to add
+ * a row for every file it left out): a file left out again updates its row,
+ * which moves to this batch. The batch's `skipped` counts the rows it holds,
+ * so a row that moves here leaves its earlier batch's count. Returns how
+ * many skips were recorded.
  */
 async function recordSkips(
   ctx: MutationCtx,
   batchId: Id<"importBatches">,
   skips: Array<Infer<typeof importSkipInputValidator>>
 ): Promise<number> {
+  const batch = await ctx.db.get(batchId);
+  if (!batch) return 0;
   const now = Date.now();
   let recorded = 0;
+  let joined = 0;
+  const left = new Map<Id<"importBatches">, number>();
   for (const skip of skips.slice(0, SKIPS_MAX)) {
     const path = sanitizeRelPath(skip.path) ?? (skip.path.trim().slice(0, 1024) || "(no name)");
     const name = path.split("/").pop() ?? path;
-    const itemKey = `local:${path}`;
-    const item =
-      skip.reason === "in_deleted"
-        ? await ctx.db
-            .query("ingestionItems")
-            .withIndex("by_driveItemId", (q) => q.eq("driveItemId", itemKey))
-            .unique()
-        : null;
-    await ctx.db.insert(
-      "importSkips",
-      definedFields({
-        batchId,
-        path,
-        name,
-        extension: extensionOf(name),
-        size: skip.size !== undefined && Number.isFinite(skip.size) && skip.size >= 0 ? skip.size : undefined,
-        reason: skip.reason,
-        detail: skip.detail?.trim().slice(0, 500) || undefined,
-        itemId: item?._id,
-        createdAt: now,
-      })
-    );
+    const item = skip.reason === "in_deleted" ? await skippedItemAt(ctx, path) : null;
+    const row = definedFields({
+      batchId,
+      source: batch.source,
+      path,
+      name,
+      extension: extensionOf(name),
+      size: skip.size !== undefined && Number.isFinite(skip.size) && skip.size >= 0 ? skip.size : undefined,
+      reason: skip.reason,
+      detail: skip.detail?.trim().slice(0, 500) || undefined,
+      itemId: item?._id,
+      createdAt: now,
+    });
+    const existing = await ctx.db
+      .query("importSkips")
+      .withIndex("by_source_and_path", (q) => q.eq("source", batch.source).eq("path", path))
+      .first();
+    if (existing) {
+      await ctx.db.replace(existing._id, row);
+      if (existing.batchId !== batchId) {
+        left.set(existing.batchId, (left.get(existing.batchId) ?? 0) + 1);
+        joined += 1;
+      }
+    } else {
+      await ctx.db.insert("importSkips", row);
+      joined += 1;
+    }
     recorded += 1;
   }
+  for (const [earlierId, count] of left) {
+    const earlier = await ctx.db.get(earlierId);
+    if (earlier) await ctx.db.patch(earlierId, { skipped: Math.max(0, (earlier.skipped ?? 0) - count) });
+  }
   if (recorded > 0) {
-    const batch = await ctx.db.get(batchId);
-    if (batch) await ctx.db.patch(batchId, { skipped: (batch.skipped ?? 0) + recorded, lastFileAt: Math.max(batch.lastFileAt, now) });
+    await ctx.db.patch(batchId, { skipped: (batch.skipped ?? 0) + joined, lastFileAt: Math.max(batch.lastFileAt, now) });
   }
   return recorded;
 }
@@ -7440,17 +7588,22 @@ export const importSkips = query({
 /**
  * The browser has finished sending its batch: `failed` files could not be
  * sent (it keeps them for "Try again", which reopens the batch).
+ * `alreadyHere` (optional, Import fix round 1): files it found already here
+ * after the batch started (a run sent page by page asks as it goes), added
+ * to the batch's count.
  */
 export const finishImportBatch = mutation({
-  args: { batchId: v.id("importBatches"), failed: v.number() },
+  args: { batchId: v.id("importBatches"), failed: v.number(), alreadyHere: v.optional(v.number()) },
   returns: v.null(),
   handler: async (ctx, args) => {
     const admin = await assertAdmin(ctx);
-    await ownPageBatch(ctx, args.batchId, admin);
+    const batch = await ownPageBatch(ctx, args.batchId, admin);
+    const alreadyHere = args.alreadyHere === undefined ? 0 : countArg(args.alreadyHere, PAGE_BATCH_MAX_FILES);
     await ctx.db.patch(args.batchId, {
       sendingDone: true,
       failed: countArg(args.failed, PAGE_BATCH_MAX_FILES),
       lastFileAt: Date.now(),
+      ...(alreadyHere > 0 ? { alreadyHere: batch.alreadyHere + alreadyHere } : {}),
     });
     return null;
   },
@@ -7516,6 +7669,7 @@ export const importActivity = query({
     const batches = await ctx.db.query("importBatches").withIndex("by_lastFileAt").order("desc").take(ACTIVITY_BATCHES);
     const rows = [];
     for (const batch of batches) {
+      const reads = await batchReadTotals(ctx, batch);
       rows.push(
         definedFields({
           _id: batch._id,
@@ -7529,9 +7683,9 @@ export const importActivity = query({
           added: batch.added,
           alreadyHere: batch.alreadyHere,
           failed: batch.failed,
-          read: batch.read,
-          couldNotRead: batch.couldNotRead,
-          lastReadAt: batch.lastReadAt,
+          read: reads.read,
+          couldNotRead: reads.couldNotRead,
+          lastReadAt: reads.lastReadAt,
           skipped: batch.skipped ?? 0,
         })
       );
@@ -7658,7 +7812,7 @@ export const importHistory = query({
         who: await addedByName(ctx, batch.addedBy),
         added: batch.added,
         alreadyHere: batch.alreadyHere,
-        couldNotRead: batch.couldNotRead,
+        couldNotRead: (await batchReadTotals(ctx, batch)).couldNotRead,
         notSent: batch.failed,
         skipped: batch.skipped ?? 0,
       });
@@ -8294,10 +8448,6 @@ export const rebuildImportFinalPdCounts = internalMutation({
   },
 });
 
-/**
- * Recompute pairing for the given groups: the first two in this mutation,
- * then it schedules itself for the rest, so each run reads at most two groups.
- */
 /** How long after a read its group's recheck waits, so reads finishing together share one. */
 const PAIR_RECHECK_DELAY_MS = 30_000;
 /** A waiting recheck this far past due is taken as lost and scheduled again. */
@@ -8348,6 +8498,10 @@ export const recheckPairGroups = internalMutation({
   },
 });
 
+/**
+ * Recompute pairing for the given groups: the first two in this mutation,
+ * then it schedules itself for the rest, so each run reads at most two groups.
+ */
 export const recomputePairs = internalMutation({
   args: { groupKeys: v.array(v.string()) },
   returns: v.null(),

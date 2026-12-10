@@ -4,8 +4,10 @@
 
   - A folder of companies (the Applications folder): its company folders,
     each with a tick. The client template, potential clients and archives
-    start unticked. Unticked folders are not sent; they are listed under
-    "Not taken in" as "Its company folder was not ticked".
+    start unticked. So does a folder that looks like a fiscal year folder
+    (it is listed with a plain note, never hidden). Unticked folders are not
+    sent; they are listed under "Not taken in" as "Its company folder was
+    not ticked".
   - A fiscal year folder ("2026 - Jul 31"), a stage folder ("Submitted") or
     loose files: "Which company is this folder from?", a company picker that
     also takes a new company's name, the fiscal year where no folder or file
@@ -25,6 +27,7 @@
   import { CATEGORY_LABELS, formatCount, plural } from "./importFormat";
   import type { ImportCategory } from "./importContract";
   import {
+    checklistNote,
     closestCompany,
     companyQuestion,
     needsChecklist,
@@ -226,13 +229,17 @@
         <div class="max-h-[18rem] overflow-y-auto rounded-lg border border-line-soft px-3 py-2">
           <ul class="flex flex-col gap-1.5">
             {#each names as name (name)}
+              {@const note = checklistNote(name)}
               <li>
                 <Checkbox
                   checked={(ticked[root.name] ?? []).includes(name)}
                   onCheckedChange={(on) => setTicked(root.name, name, on === true)}
-                  labelText={name}
                   data-import-pick-company-folder={name}
-                />
+                >
+                  {#snippet label()}
+                    {name}{#if note}<span data-import-pick-folder-note class="ml-1.5 text-[0.8125rem] leading-[calc(18/13)] text-ink-muted">{note}</span>{/if}
+                  {/snippet}
+                </Checkbox>
               </li>
             {/each}
           </ul>

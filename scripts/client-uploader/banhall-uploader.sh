@@ -17,9 +17,9 @@
 #
 # Uses only tools that ship with macOS: bash 3.2, find, shasum, curl, stat,
 # awk. Configuration comes from uploader-config.json next to this script.
-# The files written are upload-log.txt, skipped-files.csv and
-# upload-done-<server>.txt next to this script (and the remembered root in
-# uploader-config.json).
+# The files written are upload-log.txt, skipped-files.csv,
+# upload-done-<server>.txt and skips-sent-<server>.txt next to this script
+# (and the remembered root in uploader-config.json).
 #
 # A run asks Banhall first which files it already has (path, size and date
 # only), so a file Banhall has is never read. See "Import at scale" below.
@@ -394,7 +394,7 @@ collect_candidates() {
         [ -z "$EXCLUDE_FOLDERS" ] || find_excluded_folder "$rel_local" "$EXCLUDE_FOLDERS"
         if [ -n "$EXCLUDED_HIT" ]; then
           EXCLUDED_COUNT=$((EXCLUDED_COUNT + 1))
-          [ -z "${SKIPLIST:-}" ] || printf '%s\t\texcluded_folder\tfolder: %s\n' "$prefix$rel_local" "$EXCLUDED_HIT" >> "$SKIPLIST"
+          [ -z "${SKIPLIST:-}" ] || printf '%s\t-\texcluded_folder\tfolder: %s\n' "$prefix$rel_local" "$EXCLUDED_HIT" >> "$SKIPLIST"
         else
           printf '%s\t%s\n' "$prefix$rel_local" "$f" >> "$FILELIST"
         fi
@@ -404,7 +404,7 @@ collect_candidates() {
     # Every file left out is listed with its reason when a skip list is kept.
     if [ -n "${SKIPLIST:-}" ]; then
       code="junk"; [ "$reason" = "extension" ] && code="file_type"
-      printf '%s\t\t%s\t%s\n' "$prefix$rel_local" "$code" "$reason" >> "$SKIPLIST"
+      printf '%s\t-\t%s\t%s\n' "$prefix$rel_local" "$code" "$reason" >> "$SKIPLIST"
     fi
   done < <(find "$root" \( -type f -o -type l \) -print 2>"$errfile")
   SCAN_ERRORS="$(wc -l < "$errfile" | tr -d ' ')"
@@ -563,19 +563,31 @@ upload_one() {
 # upload-done-<server>.txt so a stopped run carries on. A server without
 # /ingestion/check gets the old one-file route (upload_one above).
 
-# Through upload URLs, PDFs and spreadsheets may be up to 50 MB, other types
-# 15 MB; the old route is 15 MB for all and takes the first five types only.
+# Through upload URLs, PDFs may be up to 50 MB, other types 15 MB (a big
+# workbook is unzipped whole on the server, so spreadsheets stay at 15 MB);
+# the old route is 15 MB for all and takes the first five types only.
 # These match INGEST_EXTENSIONS, MAX_LARGE_FILE_BYTES and
 # LARGE_FILE_EXTENSIONS in convex/lib/ingestionClassify.ts; the harness fails
 # on drift.
 OLD_ROUTE_EXT=".docx .doc .pdf .txt .vtt"
-LARGE_EXT=".pdf .xlsx .xls .csv"
+LARGE_EXT=".pdf"
 LARGE_MAX_BYTES=$((50 * 1024 * 1024))
 PARALLEL=5
 # A folder whose name contains one of these (any case) is left out, unless
 # "excludeFolders" in uploader-config.json says otherwise ("none" = none).
 DEFAULT_EXCLUDE_FOLDERS="template, potential, archive"
 EXCLUDE_FOLDERS="$DEFAULT_EXCLUDE_FOLDERS"
+# Reasons found by the walk itself, before anything is sent: they come back
+# on every run, so each one is sent to Banhall once and remembered in
+# skips-sent-<server>.txt. It is sent again only when its reason changes.
+# Outcomes of files sent this run are always sent.
+REMEMBERED_SKIP_REASONS="file_type junk excluded_folder empty too_large"
+
+# The skip list ($SKIPLIST) has one line per file left out:
+# path<TAB>size<TAB>reason code<TAB>detail. The size is "-" when it is not
+# known, never empty: IFS=$'\t' read treats a run of tabs as one, so an empty
+# field would shift the reason into the size column. Lines are read back
+# with tabs turned into \037 (not whitespace, so empty fields stay put).
 
 # Size limit in bytes for an extension; $2 is 1 through upload URLs.
 max_bytes_for() {
@@ -635,7 +647,7 @@ find_excluded_folder() {
 skip_reason_text() {
   case "$1" in
     file_type) echo "This type of file is not taken in" ;;
-    too_large) echo "Too large (over 15 MB, or 50 MB for PDFs and spreadsheets)" ;;
+    too_large) echo "Too large (over 15 MB, or 50 MB for PDFs)" ;;
     empty) echo "The file is empty" ;;
     junk) echo "A system, temporary or link file" ;;
     excluded_folder) echo "In a folder that is left out" ;;
@@ -727,11 +739,22 @@ join_answers() {
 # The resume log for one server: one file per server URL, the same name the
 # Windows uploader uses.
 resume_log_name() {
+  printf 'upload-done-%s.txt' "$(server_tag "$1")"
+}
+
+# The skips already sent to one server, next to the resume log (the same
+# name the Windows uploader uses).
+skips_sent_name() {
+  printf 'skips-sent-%s.txt' "$(server_tag "$1")"
+}
+
+# 10 hex characters that name one server URL in file names.
+server_tag() {
   local lower hex
   lower="$(printf '%s' "${1%/}" | tr '[:upper:]' '[:lower:]')"
   hex="$(printf '%s' "$lower" | shasum -a 256 2>/dev/null | cut -c1-10)"
   [ -n "$hex" ] || hex="$(printf '%s' "$lower" | sha256sum | cut -c1-10)"
-  printf 'upload-done-%s.txt' "$hex"
+  printf '%s' "$hex"
 }
 
 # One resume-log line: path, size, date, outcome, server (JSON, like Windows).
@@ -742,7 +765,8 @@ resume_line() {
 
 # "path<tab>size<tab>mtime" (path JSON-escaped, as written) for every
 # finished file in the resume log $1 for server $2. A torn last line is
-# ignored. Finished: added, here, in_deleted, refused.
+# ignored. Finished: added, here, in_deleted, refused (written only for a
+# lasting reason, see is_lasting_refusal).
 resume_keys() {
   [ -f "$1" ] || return 0
   local want
@@ -758,6 +782,43 @@ resume_keys() {
         printf "%s\t%s\t%s\n", p, parts[3], parts[5]
       }
     }' "$1"
+}
+
+# A refusal from /ingestion/stage that sending again would not change: the
+# type, the size, a junk name, an empty file, a bad path, a path another
+# file holds. Only these count as finished in the resume log; every other
+# reason (missing, not_this_batch, in_use, bytes_missing, hash, or one this
+# kit does not know) can pass, so the next run tries the file again.
+is_lasting_refusal() {
+  case "$1" in type|size|junk|empty|path|path_taken) return 0 ;; esac
+  return 1
+}
+
+# "path<tab>reason" (path JSON-escaped, as written) for every skip in the
+# remembered-skips file $1 for server $2. A torn last line is ignored.
+sent_skip_keys() {
+  [ -f "$1" ] || return 0
+  local want
+  want="\"server\":\"$(json_escape "$2")\"}"
+  LC_ALL=C awk -v want="$want" '
+    index($0, "{\"path\":\"") == 1 && substr($0, length($0) - length(want) + 1) == want {
+      rest = substr($0, 10)
+      j = 1; p = ""
+      while (j <= length(rest)) { c = substr(rest, j, 1); if (c == "\\") { p = p c substr(rest, j + 1, 1); j += 2; continue } if (c == "\"") break; p = p c; j++ }
+      tail = substr(rest, j)
+      if (match(tail, /^","reason":"[a-z_]+"/)) printf "%s\t%s\n", p, substr(tail, 13, RLENGTH - 13)
+    }' "$1"
+}
+
+# The skip-list lines on stdin less those already sent with the same reason;
+# $1 is a file of sent_skip_keys lines.
+unsent_skips() {
+  local in="$1.in"
+  cat > "$in"
+  cut -f1 "$in" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | paste - "$in" |
+    LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { sent[$1 "\t" $2] = 1; next }
+      !(($1 "\t" $4) in sent) { print $2 "\t" $3 "\t" $4 "\t" $5 }' "$1" -
+  rm -f "$in"
 }
 
 # POST the JSON file $2 to route $1 with the bearer key; the answer goes to
@@ -830,32 +891,47 @@ write_skip_list() {
   if [ ! -s "$SKIPLIST" ]; then rm -f "$csv" 2>/dev/null; return 1; fi
   {
     echo "Path,Size (bytes),Why it was not taken in,Reason code,Detail"
-    while IFS=$'\t' read -r rel size code detail; do
+    tr '\t' '\037' < "$SKIPLIST" | while IFS=$'\037' read -r rel size code detail; do
+      [ "$size" != "-" ] || size=""
       printf '%s,%s,%s,%s,%s\n' "$(csv_field "$rel")" "$size" "$(csv_field "$(skip_reason_text "$code")")" "$code" "$(csv_field "$detail")"
-    done < "$SKIPLIST"
+    done
   } > "$csv" 2>/dev/null || return 1
   return 0
 }
 
-# Send the skip-list lines not sent yet to Banhall, 200 at a time. Best
-# effort: skipped-files.csv lists them either way.
+# Send the skip-list lines not sent yet to Banhall, 200 at a time, less
+# those an earlier run already sent with the same reason. Best effort:
+# skipped-files.csv lists them either way. The ones Banhall recorded are
+# remembered in $SKIPS_DONE.
 send_skips() {
-  local total from req
+  local total part req pending
   total="$(wc -l < "$SKIPLIST" | tr -d ' ')"
-  while [ "$SKIPS_SENT" -lt "$total" ]; do
-    from=$((SKIPS_SENT + 1))
-    req="$WORK/skips.json"
-    sed -n "${from},$((from + 199))p" "$SKIPLIST" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
-      LC_ALL=C awk -F'\t' -v bk="$BATCH_KEY" '
-        BEGIN { printf "{\"batchKey\":\"%s\",\"skips\":[", bk }
+  [ "$SKIPS_SENT" -lt "$total" ] || return 0
+  sent_skip_keys "$SKIPS_DONE" "$APP_URL" > "$WORK/sent-keys.tsv"
+  tail -n "+$((SKIPS_SENT + 1))" "$SKIPLIST" | head -n "$((total - SKIPS_SENT))" |
+    unsent_skips "$WORK/sent-keys.tsv" > "$WORK/skips-new.tsv"
+  SKIPS_SENT="$total"
+  rm -f "$WORK"/skp.*
+  [ -s "$WORK/skips-new.tsv" ] || return 0
+  split -l 200 "$WORK/skips-new.tsv" "$WORK/skp."
+  for part in "$WORK"/skp.*; do
+    [ -f "$part" ] || continue
+    req="$WORK/skips.json"; pending="$WORK/skips-sent.pending"
+    sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$part" |
+      SERVER_JSON="$(json_escape "$APP_URL")" LC_ALL=C awk -F'\t' -v bk="$BATCH_KEY" \
+        -v remember=" $REMEMBERED_SKIP_REASONS " -v pend="$pending" '
+        BEGIN { printf "{\"batchKey\":\"%s\",\"skips\":[", bk; printf "" > pend }
         { printf "%s{\"path\":\"%s\",\"reason\":\"%s\"", (NR > 1 ? "," : ""), $1, $3
-          if ($2 != "") printf ",\"size\":%s", $2
+          if ($2 != "" && $2 != "-") printf ",\"size\":%s", $2
           if ($4 != "") printf ",\"detail\":\"%s\"", substr($4, 1, 300)
-          printf "}" }
+          printf "}"
+          if (index(remember, " " $3 " ") > 0)
+            printf "{\"path\":\"%s\",\"reason\":\"%s\",\"server\":\"%s\"}\n", $1, $3, ENVIRON["SERVER_JSON"] > pend }
         END { print "]}" }' > "$req"
-    api_post /ingestion/skips "$req" "$WORK/skips-resp.json" >/dev/null
-    SKIPS_SENT=$((SKIPS_SENT + 200))
-    [ "$SKIPS_SENT" -le "$total" ] || SKIPS_SENT="$total"
+    case "$(api_post /ingestion/skips "$req" "$WORK/skips-resp.json")" in
+      2??) [ ! -s "$pending" ] || cat "$pending" >> "$SKIPS_DONE" 2>/dev/null ;;
+    esac
+    rm -f "$part" "$pending"
   done
 }
 
@@ -1126,6 +1202,7 @@ LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { sz[$3] = $1; mt[$3] = $2; next }
 # Files finished in an earlier run (same path, size and date) are not even
 # asked about again.
 RESUME="$SCRIPT_DIR/$(resume_log_name "$APP_URL")"
+SKIPS_DONE="$SCRIPT_DIR/$(skips_sent_name "$APP_URL")"
 resume_keys "$RESUME" "$APP_URL" > "$WORK/done.tsv"
 cut -f1 "$META" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' > "$WORK/esc.txt"
 paste "$WORK/esc.txt" "$META" | LC_ALL=C awk -F'\t' -v out="$WORK/resumed.txt" '
@@ -1156,6 +1233,7 @@ fi
 # Big first runs: offer a small test batch so the review queue can be checked
 # before committing to a full historical ingestion. Re-running later sends
 # the rest; files already sent are skipped.
+TEST_BATCH=0
 if [ "$COUNT" -gt "$TEST_CAP" ]; then
   read -r -p "Upload ALL $COUNT, or just the first $TEST_CAP as a TEST batch? (a = all / t = test $TEST_CAP / n = cancel) " MODE || MODE=""
   # Only an explicit answer proceeds: Enter, typos, and closed stdin all
@@ -1165,6 +1243,7 @@ if [ "$COUNT" -gt "$TEST_CAP" ]; then
     t|T|test|TEST)
       head -n "$TEST_CAP" "$META" > "$WORK/meta2.tsv"
       mv "$WORK/meta2.tsv" "$META"
+      TEST_BATCH=1
       echo "Test mode: uploading the first $TEST_CAP documents. Run again later and choose 'a' for the rest."
       ;;
     *) echo "Cancelled. Nothing was uploaded."; pause_exit 0 ;;
@@ -1180,7 +1259,11 @@ fi
 # One run id for the whole run, so Banhall lists it as one batch.
 BATCH_KEY="uploader-$(date -u +%Y%m%d-%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 log_line "RUN	$BATCH_KEY"
-ADDED=0; HERE=0; SKIPS_SENT=0
+ADDED=0; HERE=0
+# A test batch tells Banhall only about the files it sends: the files the
+# walk left out across the tree wait for a full run.
+SKIPS_SENT=0
+[ "$TEST_BATCH" -eq 0 ] || SKIPS_SENT="$(wc -l < "$SKIPLIST" | tr -d ' ')"
 
 # Ask first: which of these does Banhall already have? 500 at a time, by
 # path, size and date. STATES: rel<TAB>full<TAB>size<TAB>mtime<TAB>state.
@@ -1309,7 +1392,9 @@ else
       else
         awk -F'\t' -v s="$status" '{ print $0 "\t\tcould not be filed: HTTP " s }' "$WORK/ok.tsv" > "$WORK/staged.tsv"
       fi
-      while IFS=$'\t' read -r REL SIZE MTIME _hash _sid OUTCOME REASON; do
+      # \037, not a tab: an empty outcome must not pull the reason into its place.
+      tr '\t' '\037' < "$WORK/staged.tsv" > "$WORK/staged.usv"
+      while IFS=$'\037' read -r REL SIZE MTIME _hash _sid OUTCOME REASON; do
         case "$OUTCOME" in
           staged)
             ADDED=$((ADDED + 1)); log_line "STAGED	$REL"
@@ -1320,13 +1405,16 @@ else
           in_deleted|refused)
             printf '%s\t%s\t%s\t%s\n' "$REL" "$SIZE" "$OUTCOME" "$REASON" >> "$SKIPLIST"
             log_line "NOT_TAKEN	$REL	$OUTCOME	$REASON"
-            resume_line "$REL" "$SIZE" "$MTIME" "$OUTCOME" "$APP_URL" >> "$RESUME" 2>/dev/null ;;
+            # A refusal for a passing reason is tried again next run.
+            if [ "$OUTCOME" = "in_deleted" ] || is_lasting_refusal "$REASON"; then
+              resume_line "$REL" "$SIZE" "$MTIME" "$OUTCOME" "$APP_URL" >> "$RESUME" 2>/dev/null
+            fi ;;
           *)
             printf '%s\t%s\tupload_failed\t%s\n' "$REL" "$SIZE" "${REASON:-no answer for this file}" >> "$SKIPLIST"
             log_line "NOT_TAKEN	$REL	upload_failed	$REASON" ;;
         esac
         DONE_FILES=$((DONE_FILES + 1)); DONE_BYTES=$((DONE_BYTES + SIZE))
-      done < "$WORK/staged.tsv"
+      done < "$WORK/staged.usv"
     fi
     printf '\r%-79s' "$(progress_line "$DONE_FILES" "$TOTAL_FILES" "$DONE_BYTES" "$TOTAL_BYTES" "$((SECONDS - STARTED))")"
     rm -f "$chunk"

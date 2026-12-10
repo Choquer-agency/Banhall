@@ -13,13 +13,24 @@ describe("the Import file rules", () => {
     expect([...(serverList as Set<string>)].sort()).toEqual([...IMPORT_EXTENSIONS].sort());
   });
 
-  it("keep the 15 MB limit for other files, and 50 MB for PDFs and spreadsheets", () => {
+  it("keep the 15 MB limit for other files, spreadsheets included, and 50 MB for PDFs only", () => {
     expect(server.MAX_FILE_BYTES).toBe(SMALL_MAX_BYTES);
     expect(SMALL_MAX_BYTES).toBe(15 * 1024 * 1024);
     expect(LARGE_MAX_BYTES).toBe(50 * 1024 * 1024);
-    expect([...LARGE_EXTENSIONS].sort()).toEqual(["csv", "pdf", "xls", "xlsx"]);
+    expect([...LARGE_EXTENSIONS]).toEqual(["pdf"]);
     expect(maxBytesFor("Scan.PDF")).toBe(LARGE_MAX_BYTES);
-    expect(maxBytesFor("Budget.xlsx")).toBe(LARGE_MAX_BYTES);
+    // A big workbook is unzipped whole when it is read: spreadsheets stay at 15 MB.
+    expect(maxBytesFor("Budget.xlsx")).toBe(SMALL_MAX_BYTES);
+    expect(maxBytesFor("Halden Foods timesheet.csv")).toBe(SMALL_MAX_BYTES);
+    expect(maxBytesFor("Ledger.xls")).toBe(SMALL_MAX_BYTES);
+  });
+
+  it("match the server's list of types that may use the larger limit", () => {
+    const serverLarge = (server as Record<string, unknown>).LARGE_FILE_EXTENSIONS as Set<string>;
+    expect([...serverLarge].sort()).toEqual([...LARGE_EXTENSIONS].sort());
+    for (const name of ["Scan.pdf", "Budget.xlsx", "Ledger.xls", "Hours.csv", "PD.docx"]) {
+      expect(server.maxFileBytesFor(name, "upload_url")).toBe(maxBytesFor(name));
+    }
     expect(maxBytesFor("PD.docx")).toBe(SMALL_MAX_BYTES);
   });
 

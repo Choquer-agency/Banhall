@@ -50,8 +50,8 @@ unset or shorter than 32 chars.
 
 ## Behavior notes
 
-- Files over the size limit (50 MB for PDFs and spreadsheets through upload
-  URLs, 15 MB otherwise and on the old route), unsupported extensions, `~$` Word temp files, dotfiles, and
+- Files over the size limit (50 MB for PDFs through upload URLs, 15 MB for
+  every other type, spreadsheets included, and on the old route), unsupported extensions, `~$` Word temp files, dotfiles, and
   real links are skipped client-side; the server re-validates all of it.
   "Real link" means `LinkType` is `SymbolicLink` or `Junction`. A OneDrive
   Files On-Demand placeholder also carries the `ReparsePoint` attribute but
@@ -190,7 +190,8 @@ unset or shorter than 32 chars.
 - Corrupt/unreadable files land in the Failed tab and are retried on each
   re-run (cheap; visible to the admin).
 - Files either script writes beside itself: `upload-log.txt`,
-  `skipped-files.csv`, `upload-done-<10 hex>.txt` (the resume log) and the
+  `skipped-files.csv`, `upload-done-<10 hex>.txt` (the resume log),
+  `skips-sent-<10 hex>.txt` (skips Banhall already has) and the
   remembered `root` in `uploader-config.json`. Windows also runs
   `attrib.exe +U -P` on files that were online-only before the run (see
   below); that changes OneDrive's pin state, never a file's contents.
@@ -206,7 +207,9 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
    large) go on the skip list.
 2. Drop files already in the resume log `upload-done-<hash of server
    URL>.txt` with the same path, size and mtime (outcomes added, here,
-   in_deleted, refused). One file per server URL, same name on both
+   in_deleted, refused). "refused" is written only for a lasting reason
+   (type, size, junk, empty, path, path_taken); a passing one (missing,
+   not_this_batch, in_use, bytes_missing, hash) is tried again next run. One file per server URL, same name on both
    platforms (`Get-ResumeLogName` / `resume_log_name`); a torn last line is
    ignored.
 3. `POST /ingestion/check`, 500 files a call, path + size + mtime, no hash.
@@ -231,8 +234,13 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
    reason). Finished files are appended to the resume log as they finish.
 6. `POST /ingestion/skips`, 200 a call, best effort, with reason codes
    file_type, too_large, empty, junk, unreadable, upload_failed, refused,
-   in_deleted, excluded_folder. `skipped-files.csv` lists the same rows
-   locally with plain-language reasons.
+   in_deleted, excluded_folder. Only skips for the company folders picked
+   this run are kept (Windows; the Mac has no pick), and a test batch sends
+   none of the walk's skips, only outcomes of the files it sent. Walk
+   skips (file_type, junk, excluded_folder, empty, too_large) that the
+   server recorded are remembered in `skips-sent-<hash of server URL>.txt`
+   and not sent again unless the reason changes. `skipped-files.csv` lists
+   the run's rows locally with plain-language reasons.
 7. Abort rules: 401/403 (key) and 503 (intake off) stop at once; no answer,
    408, 429 and other 5xx are tried 4 times with 1, 2, 4 s waits. A stopped
    run loses nothing: re-running carries on.

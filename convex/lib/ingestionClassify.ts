@@ -30,13 +30,17 @@ export const INGEST_EXTENSIONS: ReadonlySet<string> = new Set([
  */
 export const MAX_FILE_BYTES = 15 * 1024 * 1024;
 /**
- * The size limit for a PDF or a spreadsheet sent through an upload URL (the
- * Import page and the uploader's /ingestion/upload-url route): their bytes
- * go straight to storage, never through a function's memory.
+ * The size limit for a PDF sent through an upload URL (the Import page and
+ * the uploader's /ingestion/upload-url route): its bytes go straight to
+ * storage, never through a function's memory.
  */
 export const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
-/** Types that may use MAX_LARGE_FILE_BYTES through an upload URL. */
-export const LARGE_FILE_EXTENSIONS: ReadonlySet<string> = new Set(["pdf", ...SPREADSHEET_EXTENSIONS]);
+/**
+ * Types that may use MAX_LARGE_FILE_BYTES through an upload URL: PDFs only.
+ * A spreadsheet keeps the 15 MB limit, because the reader unzips a workbook
+ * whole and a big one can run it out of memory.
+ */
+export const LARGE_FILE_EXTENSIONS: ReadonlySet<string> = new Set(["pdf"]);
 /** Rows per sheet the server reads from an imported spreadsheet. */
 export const SPREADSHEET_MAX_ROWS = 5_000;
 
@@ -167,12 +171,14 @@ const STAGE_FOLDER_RULES: ReadonlyArray<{
 /**
  * Folders of money papers (2026-12-10): "Financial Info", "Invoices", "Tax
  * returns", "Payroll". A file under one is a supporting file, never a draft
- * or a review copy, whatever folder holds that folder.
+ * or a review copy, whatever folder holds that folder. Whole words or
+ * phrases only, so "SR&ED Tax Credit" and "Taxonomy" are not money folders:
+ * "tax" on its own says nothing.
  */
+const FINANCIAL_FOLDER =
+  /\b(?:financ(?:e|es|ial|ials)|financial info|invoices?|tax returns?|taxes|accounting|payroll|receipts?|expenses?|bank statements?)\b/;
 function isFinancialFolder(name: string): boolean {
-  return ["financ", "invoice", "tax", "accounting", "payroll", "receipt", "expense", "bank statement"].some(
-    (word) => startsWord(name, word)
-  );
+  return FINANCIAL_FOLDER.test(name);
 }
 
 /** Facts about a path that the category rules read. */
@@ -204,7 +210,9 @@ const CATEGORY_RULES: ReadonlyArray<{
 }> = [
   { category: "transcript", when: (f) => f.docKind === "transcript" },
   { category: "final_pd", when: (f) => f.docKind === "pd" },
-  { category: "unknown", when: (f) => f.clientName === undefined },
+  // A path that starts at a fiscal year folder has a year but no company: it
+  // keeps the stage its folders give and waits for a person to set the company.
+  { category: "unknown", when: (f) => f.clientName === undefined && f.fiscalYear === undefined },
   { category: "company_file", when: (f) => f.fiscalYear === undefined },
   { category: "review_copy", when: (f) => f.nearestStage === "review" },
   { category: "draft", when: (f) => f.nearestStage === "draft" },
@@ -222,15 +230,16 @@ function stageFolderName(segment: string): string {
 }
 
 /**
- * Walk the folders below the fiscal year folder, nearest to the file first.
+ * Walk the folders below the fiscal year folder (which is at `yearIndex`),
+ * nearest to the file first.
  * A spreadsheet has no stage (it is never a PD). A folder of money papers
  * stops the walk with no stage. A PDF under a work-in-progress folder
  * ("WIP/Financial Info", "WIP") is an invoice or a return far more often
  * than a draft, so that folder gives it no stage; a "Drafts" folder still does.
  */
-function nearestStage(segments: string[], ext: string): FolderStage | undefined {
+function nearestStage(segments: string[], ext: string, yearIndex = 1): FolderStage | undefined {
   if (SPREADSHEET_EXTENSIONS.has(ext)) return undefined;
-  for (let i = segments.length - 1; i >= 2; i--) {
+  for (let i = segments.length - 1; i > yearIndex; i--) {
     const name = stageFolderName(segments[i]);
     if (isFinancialFolder(name)) return undefined;
     const rule = STAGE_FOLDER_RULES.find((r) => r.test(name));
@@ -298,6 +307,16 @@ export function classify(
   let clientName: string | undefined = segments[0];
   let fiscalYearLabel: string | undefined = segments[1];
   let fiscalYear = fiscalYearOfLabel(fiscalYearLabel);
+  // A path that starts at a fiscal year folder ("2026 - Jul 31/Drafts/x.docx",
+  // a folder picked inside a company with no company given): that folder is
+  // the year, never a company. The company is the one a scheme-named file
+  // gives, or none, and the file waits for a person to set it.
+  const yearIndex = segments[0] !== undefined && isFiscalYearFolderName(segments[0]) ? 0 : 1;
+  if (yearIndex === 0) {
+    fiscalYearLabel = segments[0];
+    fiscalYear = fiscalYearOfLabel(fiscalYearLabel);
+    clientName = parsed?.clientName ? cleanFilenameClientName(parsed.clientName) || undefined : undefined;
+  }
 
   // Flat folder ("Sample PDs for scraper/<file>") or loose file ("<file>") with
   // no `<Client>/<Fiscal year>` folder hierarchy: read client and fiscal year
@@ -332,7 +351,7 @@ export function classify(
     versionCategory = "draft";
   } else if (isSubmitFolder(parent) && (ext === "docx" || ext === "doc")) {
     docKind = "pd";
-  } else if (!clientName || !fiscalYearLabel) {
+  } else if (yearIndex === 1 && (!clientName || !fiscalYearLabel)) {
     docKind = "unknown";
   }
 
@@ -340,7 +359,7 @@ export function classify(
     clientName,
     fiscalYear,
     docKind,
-    nearestStage: nearestStage(segments, ext),
+    nearestStage: nearestStage(segments, ext, yearIndex),
   };
   // A category a person set wins; otherwise a scheme version code (T/S/R/W)
   // decides before falling back to folder-based stage rules.
@@ -720,6 +739,15 @@ function folderName(raw: string | undefined): string | undefined {
 }
 
 /**
+ * The company name contextPath puts a file under, or undefined when the page
+ * gave none. The row stores it as a company a person set, so it wins over
+ * whatever classify reads from the path or the file name.
+ */
+export function contextCompanyName(context: ImportContext | undefined): string | undefined {
+  return folderName(context?.companyName);
+}
+
+/**
  * The path a file is classified and stored under, given what the page knows
  * (2026-12-10). With a company: a path that already starts with that company
  * (or with a folder above a fiscal year folder, the company under another
@@ -728,7 +756,8 @@ function folderName(raw: string | undefined): string | undefined {
  * goes inside the company, so its fiscal year folder stays its year and
  * never becomes a company. With a fiscal year too: the path's fiscal year
  * folder is replaced by it, or it is put in under the company. A fiscal year
- * with no company applies only to a path that has a company folder.
+ * with no company replaces a path's first folder when that folder is a
+ * fiscal year, and otherwise applies only to a path that has a company folder.
  * Null when nothing safe remains (sanitizeRelPath).
  */
 export function contextPath(relPath: string, context: ImportContext | undefined): string | null {
@@ -749,6 +778,10 @@ export function contextPath(relPath: string, context: ImportContext | undefined)
     folders = [company, ...(startsWithCompany ? folders.slice(1) : folders)];
   } else if (folders.length === 0) {
     return sanitizeRelPath(relPath);
+  } else if (isFiscalYearFolderName(folders[0]!)) {
+    // No company and the path starts at a fiscal year folder: the year the
+    // page knows replaces it, and the path still has no company folder.
+    return sanitizeRelPath([year, ...folders.slice(1), file].join("/"));
   }
   if (year) {
     const [owner, next, ...below] = folders;

@@ -461,7 +461,7 @@ describe("Files 1: dropping files on the Import page", () => {
     drag("drop", target, transfer);
     // Loose files: the page asks which company they are from.
     await sortLater();
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0 }]);
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0, alreadyHere: 1 }]);
     // Asked by path, hash and size just before sending; only the two new files went up.
     expect(__clientQueryCalls("ingestion:importFilesHere")).toHaveLength(1);
     const asked = (__clientQueryCalls("ingestion:importFilesHere")[0] as { files: Array<{ path: string; hash: string; size: number }> }).files;
@@ -499,7 +499,7 @@ describe("Files 1: dropping files on the Import page", () => {
     ];
     Object.defineProperty(input, "files", { value: transferOf(picked).files, configurable: true });
     input.dispatchEvent(new Event("change", { bubbles: true }));
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0 }]);
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0, alreadyHere: 0 }]);
     expect(uploads).toHaveLength(12);
     const calls = __mutationCalls("ingestion:stageImportFiles") as Array<{ files: Array<{ path: string }> }>;
     // Staged 25 at most a call, every path from the picked folder.
@@ -518,7 +518,7 @@ describe("Files 1: dropping files on the Import page", () => {
     const target = one("[data-import-page]")!;
     drag("drop", target, transfer);
     await sortLater();
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 1 }]);
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 1, alreadyHere: 0 }]);
     // Tried four times, then listed with its reason, never as an app error.
     expect(__mutationCalls("ingestion:recordImportSkips")).toEqual([
       { batchId: "batch-1", skips: [{ path: "broken.pdf", size: 10, reason: "upload_failed", detail: "The upload was refused (HTTP 500)." }] },
@@ -536,7 +536,7 @@ describe("Files 1: dropping files on the Import page", () => {
     // Try again from the list sends it again (the status line has it too).
     await userEvent.click(one("[data-import-skips-retry]")!);
     await expect.poll(() => __mutationCalls("ingestion:reopenImportBatch")).toEqual([{ batchId: "batch-1" }]);
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch").at(-1)).toEqual({ batchId: "batch-1", failed: 0 });
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch").at(-1)).toEqual({ batchId: "batch-1", failed: 0, alreadyHere: 0 });
     const staged = __mutationCalls("ingestion:stageImportFiles").at(-1) as { files: Array<{ path: string }> };
     expect(staged.files.map((entry) => entry.path)).toEqual(["broken.pdf"]);
   });
@@ -549,11 +549,11 @@ describe("Files 1: dropping files on the Import page", () => {
     const target = one("[data-import-page]")!;
     drag("drop", target, transferOf([pdf("good.pdf"), pdf("broken.pdf")]));
     await sortLater();
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 1 }]);
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 1, alreadyHere: 0 }]);
     // A second drop, all of it sent, before anyone presses Try again.
     drag("drop", target, transferOf([pdf("later.pdf")]));
     await sortLater();
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch").at(-1)).toEqual({ batchId: "batch-2", failed: 0 });
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch").at(-1)).toEqual({ batchId: "batch-2", failed: 0, alreadyHere: 0 });
     const at = Date.now();
     __setQueryData("ingestion:importActivity", [
       { _id: "batch-2", source: "page", mine: true, addedByName: "Jordan Ellis", startedAt: at, lastFileAt: at, toSend: 1, sendingDone: true, added: 1, alreadyHere: 0, failed: 0, read: 0, couldNotRead: 0 },
@@ -566,7 +566,7 @@ describe("Files 1: dropping files on the Import page", () => {
     await userEvent.click(page.getByRole("button", { name: "Try again" }));
     // Back into its own batch, not the later one.
     await expect.poll(() => __mutationCalls("ingestion:reopenImportBatch")).toEqual([{ batchId: "batch-1" }]);
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch").at(-1)).toEqual({ batchId: "batch-1", failed: 0 });
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch").at(-1)).toEqual({ batchId: "batch-1", failed: 0, alreadyHere: 0 });
     const staged = __mutationCalls("ingestion:stageImportFiles").at(-1) as { batchId: string; files: Array<{ path: string }> };
     expect(staged).toMatchObject({ batchId: "batch-1", files: [{ path: "broken.pdf" }] });
     await expect.poll(() => one("[data-import-status-retry]")).toBeNull();
@@ -605,7 +605,7 @@ describe("Files 1: dropping files on the Import page", () => {
     expect(one("[data-import-page]")).toBeNull();
     expect(closing()).toBe(true);
     release();
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0 }]);
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0, alreadyHere: 0 }]);
     expect(closing()).toBe(false);
   });
 
@@ -616,7 +616,7 @@ describe("Files 1: dropping files on the Import page", () => {
     const transfer = transferOf([pdf("Report.pdf", "Halden Foods report"), pdf("Report.pdf", "Northgate Labs report")]);
     drag("drop", one("[data-import-page]")!, transfer);
     await sortLater();
-    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0 }]);
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toEqual([{ batchId: "batch-1", failed: 0, alreadyHere: 0 }]);
     expect(__mutationCalls("ingestion:startImportBatch")).toEqual([{ toSend: 2, alreadyHere: 0 }]);
     expect(uploads.sort()).toEqual(["Halden Foods report", "Northgate Labs report"]);
     const staged = __mutationCalls("ingestion:stageImportFiles").flatMap((call) => (call as { files: Array<{ path: string; hash: string }> }).files);

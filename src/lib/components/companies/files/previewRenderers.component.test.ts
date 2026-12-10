@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  firstPageAspect,
   firstSheetTable,
   previewKind,
   readEmail,
@@ -125,6 +126,28 @@ describe("PDFs", () => {
     expect(host.querySelectorAll("canvas")).toHaveLength(0);
     expect(pages.every((canvas) => canvas.width === 0 && canvas.height === 0)).toBe(true);
     host.remove();
+  });
+  it("close the document when its first page cannot be read, so the worker does not stay behind", async () => {
+    let destroyed = 0;
+    const broken = {
+      getPage: () => Promise.reject(new Error("Invalid page request.")),
+      destroy: () => {
+        destroyed += 1;
+        return Promise.resolve();
+      },
+    } as unknown as Parameters<typeof firstPageAspect>[0];
+    await expect(firstPageAspect(broken)).rejects.toThrow("Invalid page request.");
+    expect(destroyed).toBe(1);
+    // A readable first page leaves the document open.
+    const fine = {
+      getPage: () => Promise.resolve({ getViewport: () => ({ width: 612, height: 792 }) }),
+      destroy: () => {
+        destroyed += 1;
+        return Promise.resolve();
+      },
+    } as unknown as Parameters<typeof firstPageAspect>[0];
+    expect(await firstPageAspect(fine)).toBeCloseTo(612 / 792);
+    expect(destroyed).toBe(1);
   });
 });
 

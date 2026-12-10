@@ -4870,7 +4870,28 @@ export default defineSchema({
     detail: v.optional(v.string()),
     itemId: v.optional(v.id("ingestionItems")),
     createdAt: v.number(),
-  }).index("by_batchId", ["batchId"]),
+    // 2026-12-10 widen (Import fix round 1): the source of the batch that
+    // last left this file out ("page" or "uploader"). One row is kept per
+    // source and path: a later skip of the same file updates it. Rows from
+    // before have none and are left as they are.
+    source: v.optional(v.union(v.literal("page"), v.literal("uploader"), v.literal("onedrive"))),
+  })
+    .index("by_batchId", ["batchId"])
+    .index("by_source_and_path", ["source", "path"]),
+
+  // 2026-12-10 (Import fix round 1): how many of a batch's files finished
+  // being read, kept in a few rows per batch (shards) instead of on the
+  // importBatches row, so reads finishing at once (thousands in one run) do
+  // not all write the same row. A batch's read count is its row's own (from
+  // before) plus its shards'. Written by ingestion.finishBatchRead; read by
+  // importActivity and importHistory.
+  importBatchReadCounts: defineTable({
+    batchId: v.id("importBatches"),
+    shard: v.number(),
+    read: v.number(),
+    couldNotRead: v.number(),
+    lastReadAt: v.number(),
+  }).index("by_batchId_and_shard", ["batchId", "shard"]),
 
   ingestionItems: defineTable({
     driveItemId: v.string(), // Graph item id — stable upsert key
@@ -5137,6 +5158,13 @@ export default defineSchema({
     // it back to be read once.
     readJobId: v.optional(v.id("_scheduled_functions")),
     readRetriedAt: v.optional(v.number()),
+    // 2026-12-10 widen (Import fix round 1): an approved file whose bytes
+    // changed on the drive keeps its approved bytes and is flagged
+    // (extractNote). These are the size and hash of the changed bytes seen
+    // then, so the uploader's check (and the page's) says "here" for them
+    // instead of sending them again on every run.
+    changedAfterApprovalSize: v.optional(v.number()),
+    changedAfterApprovalHash: v.optional(v.string()),
     updatedAt: v.number(),
   })
     .index("by_storageId", ["storageId"])

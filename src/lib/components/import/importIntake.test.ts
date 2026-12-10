@@ -78,8 +78,10 @@ describe("what a drop brings in", () => {
     expect(intakeVerdict("Halden Foods/.hidden/notes.docx", 10)).toBe("junk");
     expect(intakeVerdict("Halden Foods/2025/notes.docx", 0)).toBe("empty");
     expect(intakeVerdict("Halden Foods/2025/photo.png", 10)).toBe("type");
-    // 2026-12-10: PDFs and spreadsheets up to 50 MB, other files up to 15 MB.
+    // 2026-12-10: PDFs up to 50 MB, other files (spreadsheets too) up to 15 MB.
     expect(intakeVerdict("Halden Foods/2025/scan.pdf", 15 * 1024 * 1024 + 1)).toBe("add");
+    expect(intakeVerdict("Halden Foods/2025/hours.xlsx", 15 * 1024 * 1024 + 1)).toBe("size");
+    expect(intakeVerdict("Halden Foods/2025/hours.csv", 15 * 1024 * 1024)).toBe("add");
     expect(intakeVerdict("Halden Foods/2025/scan.pdf", 50 * 1024 * 1024 + 1)).toBe("size");
     expect(intakeVerdict("Halden Foods/2025/notes.docx", 15 * 1024 * 1024 + 1)).toBe("size");
     for (const name of ["a.docx", "a.doc", "a.PDF", "a.txt", "a.vtt", "a.xlsx", "a.xls", "a.csv"]) expect(intakeVerdict(`X/${name}`, 10), name).toBe("add");

@@ -103,7 +103,7 @@ export function sortIntake<T extends IntakeFile>(files: readonly T[]): SortedInt
 
 /**
  * "3 files were left out: 2 are not a type Banhall reads, 1 is too large."
- * (PDFs and spreadsheets may be up to 50 MB, other files 15 MB.)
+ * (PDFs may be up to 50 MB, other files 15 MB.)
  * Junk (hidden and system files, Office lock files) is left out without a
  * word: nobody meant to add it. Null when nothing worth saying was left out.
  */

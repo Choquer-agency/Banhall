@@ -35,15 +35,25 @@ export const SKIP_REASON_TEXT: Record<ImportSkipReason, string> = {
   excluded_folder: "Its company folder was not ticked",
 };
 
-/** Server refusal codes in plain words; anything else is shown as it came. */
-const REFUSAL_TEXT: Record<string, string> = {
+/**
+ * The codes stageImportFiles refuses a file with (convex/ingestion.ts
+ * stageOne), in plain words; anything else is shown as it came.
+ * "bytes_missing" (the stored copy went away between the check and
+ * staging) is sent again once by itself, so a person sees it only when
+ * that did not help.
+ */
+export const REFUSAL_TEXT: Record<string, string> = {
   missing: "The upload was lost before it could be stored.",
   not_this_batch: "The upload belonged to another run.",
   in_use: "The upload is already used by another file.",
-  hash_mismatch: "The file changed while it was being sent.",
-  too_large: "The file is too large.",
-  file_type: "Banhall does not read this type of file.",
+  path: "Its folder path cannot be used.",
   junk: "It is a system or hidden file.",
+  type: "Banhall does not read this type of file.",
+  hash: "The file changed while it was being sent.",
+  empty: "The file is empty.",
+  size: "The file is too large.",
+  path_taken: "Other files already use this path.",
+  bytes_missing: "The stored copy of the file went missing.",
 };
 
 /** The reason a row shows: the reason, then the detail when it adds something. */

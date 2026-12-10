@@ -14,6 +14,7 @@ import {
   contextPath,
   INGEST_EXTENSIONS,
   isFiscalYearFolderName,
+  LARGE_FILE_EXTENSIONS,
   MAX_FILE_BYTES,
   MAX_LARGE_FILE_BYTES,
   maxFileBytesFor,
@@ -84,9 +85,13 @@ async function stored(t: T, id: Id<"_storage">) {
 }
 
 describe("file types, sizes and classification (2026-12-10)", () => {
-  it("takes spreadsheets as supporting files and allows 50 MB for PDFs and spreadsheets through upload URLs", () => {
+  it("takes spreadsheets as supporting files and allows 50 MB for PDFs only through upload URLs", () => {
     for (const ext of ["xlsx", "xls", "csv"]) expect(INGEST_EXTENSIONS.has(ext)).toBe(true);
-    expect(maxFileBytesFor("Budget.xlsx", "upload_url")).toBe(MAX_LARGE_FILE_BYTES);
+    // A big workbook is unzipped whole and can run the reader out of memory: 15 MB.
+    expect([...LARGE_FILE_EXTENSIONS]).toEqual(["pdf"]);
+    for (const name of ["Budget.xlsx", "Hours.xls", "Hours.csv"]) {
+      expect(maxFileBytesFor(name, "upload_url")).toBe(MAX_FILE_BYTES);
+    }
     expect(maxFileBytesFor("Scan.pdf", "upload_url")).toBe(MAX_LARGE_FILE_BYTES);
     expect(maxFileBytesFor("Notes.docx", "upload_url")).toBe(MAX_FILE_BYTES);
     expect(maxFileBytesFor("Scan.pdf", "body")).toBe(MAX_FILE_BYTES);
@@ -133,8 +138,10 @@ describe("file types, sizes and classification (2026-12-10)", () => {
     );
     expect(contextPath("a.docx", { fiscalYearLabel: "2024" })).toBe("a.docx");
     expect(contextPath("x/a.docx", { companyName: "Bad/Name" })).toBe("Bad - Name/x/a.docx");
-    // Without the company the year folder became a company (the bug).
-    expect(classify("2026 - Jul 31", "a.docx").clientName).toBe("2026 - Jul 31");
+    // Without a company the year folder stays the year and is never a company.
+    expect(classify("2026 - Jul 31", "a.docx").clientName).toBeUndefined();
+    // A fiscal year with no company replaces a path's first folder when it is a year.
+    expect(contextPath("2026 - Jul 31/Drafts/a.docx", { fiscalYearLabel: "2025 - Mar 31" })).toBe("2025 - Mar 31/Drafts/a.docx");
     expect(classify("Halden Foods/2026 - Jul 31", "a.docx")).toMatchObject({ clientName: "Halden Foods", fiscalYear: 2026 });
   });
 });
@@ -245,7 +252,8 @@ describe("importFilesHere and stageImportFiles (the page's contract)", () => {
       clientName: "Northgate Labs",
       fiscalYear: 2026,
       category: "supporting",
-      editedLabels: ["category"],
+      // The company and category the admin picked are kept as set by a person.
+      editedLabels: ["company", "category"],
     });
     // The page asks with the path it sent.
     expect(
@@ -455,7 +463,8 @@ describe("reads that stopped", () => {
     vi.setSystemTime(Date.now() + 11 * 60_000);
     await t.mutation(internal.ingestion.reapStuckReads, {});
     expect(await row()).toMatchObject({ status: "failed", error: READING_STOPPED });
-    expect((await t.run((ctx) => ctx.db.get(batchId)))!).toMatchObject({ read: 1, couldNotRead: 1 });
+    const activity = await admin.query(api.ingestion.importActivity, {});
+    expect(activity!.find((batch) => batch._id === batchId)).toMatchObject({ read: 1, couldNotRead: 1 });
   });
 });
 
@@ -487,3 +496,217 @@ describe("pairing after reads", () => {
   });
 });
 
+
+describe("fix round 1 (2026-12-10)", () => {
+  const post = (t: T, route: string, body: unknown) =>
+    t.fetch(route, { method: "POST", headers: { Authorization: `Bearer ${KEY}` }, body: JSON.stringify(body) });
+
+  it("reads the year from a path that starts at a fiscal year folder and leaves the company unset", async () => {
+    expect(classify("2026 - Jul 31/Drafts", "plan.docx").companyKey).toBeUndefined();
+    expect(classify("2026 - Jul 31/Drafts", "plan.docx")).toMatchObject({
+      clientName: undefined,
+      fiscalYear: 2026,
+      fiscalYearLabel: "2026 - Jul 31",
+      fiscalYearEnd: Date.UTC(2026, 6, 31),
+      category: "draft",
+    });
+    expect(classify("2026 - Jul 31/Submitted", "Brining.docx")).toMatchObject({
+      clientName: undefined,
+      fiscalYear: 2026,
+      category: "final_pd",
+    });
+    expect(classify("FY2025", "notes.docx")).toMatchObject({ clientName: undefined, fiscalYear: 2025, category: "supporting" });
+    // A scheme-named file names its own company.
+    expect(classify("2025 - Mar 31/Drafts", "04 CedarlineSystems 2025-03-31 W1.DW.PN ColdChainSensorDrift.docx")).toMatchObject({
+      clientName: "Cedarline Systems",
+      fiscalYear: 2025,
+      category: "draft",
+    });
+    // A company folder is still a company folder.
+    expect(classify("Halden Foods/2026 - Jul 31/Drafts", "plan.docx")).toMatchObject({ clientName: "Halden Foods", category: "draft" });
+    expect(classify("", "loose.docx")).toMatchObject({ clientName: undefined, category: "unknown" });
+
+    const { t, admin } = await setup();
+    const bytes = await upload(t, "Halden plan with no company folder");
+    const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: 1, alreadyHere: 0 });
+    const path = "2026 - Jul 31/Drafts/plan.docx";
+    const [outcome] = await admin.mutation(api.ingestion.stageImportFiles, { batchId, files: [file(path, bytes)] });
+    expect(outcome.outcome).toBe("staged");
+    const row = (await rowAt(t, `local:${path}`))!;
+    expect(row.clientName).toBeUndefined();
+    expect(row.companyKey).toBeUndefined();
+    expect(row).toMatchObject({ fiscalYear: 2026, category: "draft" });
+    const companies = await t.run(async (ctx) => ({
+      clients: await ctx.db.query("clients").collect(),
+      bands: (await ctx.db.query("importCompanies").collect()).map((band) => band.displayName),
+    }));
+    expect(companies.clients).toEqual([]);
+    expect(companies.bands.some((name) => /2026/.test(name))).toBe(false);
+  });
+
+  it("files money folders by whole words, so a tax credit or taxonomy folder keeps its drafts", () => {
+    expect(classify(`${HALDEN_FY}/SR&ED Tax Credit/Drafts`, "x.docx").category).toBe("draft");
+    expect(classify(`${HALDEN_FY}/Drafts/SR&ED Tax Credit`, "x.docx").category).toBe("draft");
+    expect(classify(`${HALDEN_FY}/Drafts/Taxonomy`, "x.docx").category).toBe("draft");
+    expect(classify(`${HALDEN_FY}/In Review/Taxation notes`, "x.docx").category).toBe("review_copy");
+    for (const folder of ["Tax returns", "Tax Return", "Taxes", "Financial Info", "Financials", "Invoices", "Payroll", "Bank statements", "Expenses", "Receipts"]) {
+      expect(classify(`${HALDEN_FY}/Drafts/${folder}`, "x.docx").category, folder).toBe("supporting");
+    }
+  });
+
+  it("says here for an approved file's changed bytes once flagged, so the uploader stops sending them", async () => {
+    const { t, admin } = await setup();
+    vi.stubEnv("INGEST_API_KEY", KEY);
+    const path = "Cedarline Systems/2025 - Mar 31/Drafts/approved.docx";
+    const v1 = await upload(t, "Cedarline approved text");
+    await post(t, "/ingestion/stage", { batchKey: "run-1", files: [{ path, size: v1.size, mtime: 5, hash: v1.hash, storageId: v1.storageId }] });
+    const row = (await rowAt(t, `local:${path}`))!;
+    await t.run((ctx) => ctx.db.patch(row._id, { status: "approved" }));
+
+    // The file changed on the laptop: flagged once, its bytes not kept.
+    const v2 = await upload(t, "Cedarline approved text, edited after approval");
+    expect(
+      await (await post(t, "/ingestion/stage", { batchKey: "run-2", files: [{ path, size: v2.size, mtime: 9, hash: v2.hash, storageId: v2.storageId }] })).json()
+    ).toEqual({ results: [{ path, outcome: "unchanged" }] });
+    expect(await stored(t, v2.storageId)).toBeNull();
+    expect((await rowAt(t, `local:${path}`))!).toMatchObject({
+      status: "approved",
+      contentHash: v1.hash,
+      changedAfterApprovalSize: v2.size,
+      changedAfterApprovalHash: v2.hash,
+    });
+
+    // The next run: the same changed file is here, by size and time or by hash.
+    const v3 = await sha256Hex("Cedarline approved text, edited again");
+    expect(
+      await (
+        await post(t, "/ingestion/check", {
+          files: [
+            { path, size: v2.size, mtime: 9 },
+            { path, size: 0, mtime: 0, hash: v2.hash },
+            { path, size: v2.size + 7, mtime: 12 },
+            { path, size: 0, mtime: 0, hash: v3 },
+          ],
+        })
+      ).json()
+    ).toEqual({
+      results: [
+        { path, state: "here" },
+        { path, state: "here" },
+        { path, state: "changed" },
+        { path, state: "changed" },
+      ],
+    });
+    // The page asks the same way.
+    expect(await admin.query(api.ingestion.importFilesHere, { files: [{ path, hash: v2.hash, size: v2.size }] })).toEqual([
+      { path, state: "here", itemId: row._id },
+    ]);
+  });
+
+  it("keeps the company the admin picked for a loose scheme-named PD whose name gives another company", async () => {
+    const { t, admin } = await setup();
+    const bytes = await upload(t, "A final PD named for another company");
+    const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: 1, alreadyHere: 0 });
+    const name = "04 CedarlineSystems 2025-03-31 T0.DW ColdChain.docx";
+    const [outcome] = await admin.mutation(api.ingestion.stageImportFiles, {
+      batchId,
+      files: [file(name, bytes, { context: { companyName: "Halden Foods" } })],
+    });
+    expect(outcome.outcome).toBe("staged");
+    expect((await rowAt(t, `local:${name}`))!).toMatchObject({
+      path: `Halden Foods/${name}`,
+      clientName: "Halden Foods",
+      companyKey: "halden foods",
+      fiscalYear: 2025,
+      category: "final_pd",
+      pdNumber: "4",
+      pairGroupKey: "halden foods::2025",
+      editedLabels: ["company"],
+    });
+  });
+
+  it("adds files found already here while sending to the batch when it finishes", async () => {
+    const { t, admin } = await setup();
+    const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: 10, alreadyHere: 2 });
+    await admin.mutation(api.ingestion.finishImportBatch, { batchId, failed: 1, alreadyHere: 5 });
+    expect((await t.run((ctx) => ctx.db.get(batchId)))!).toMatchObject({ alreadyHere: 7, failed: 1, sendingDone: true });
+    await admin.mutation(api.ingestion.reopenImportBatch, { batchId });
+    await admin.mutation(api.ingestion.finishImportBatch, { batchId, failed: 0 });
+    expect((await t.run((ctx) => ctx.db.get(batchId)))!).toMatchObject({ alreadyHere: 7, failed: 0 });
+  });
+
+  it("keeps one skip row per source and path, moving it to the latest batch", async () => {
+    const { t, admin } = await setup();
+    vi.stubEnv("INGEST_API_KEY", KEY);
+    const path = "Cedarline Systems/model.dwg";
+    await post(t, "/ingestion/skips", { batchKey: "run-1", skips: [{ path, size: 10, reason: "file_type" }] });
+    vi.advanceTimersByTime(1000);
+    // The same path twice in one call, and again in the next run.
+    await post(t, "/ingestion/skips", {
+      batchKey: "run-2",
+      skips: [
+        { path, size: 12, reason: "too_large", detail: "Over 15 MB" },
+        { path, size: 12, reason: "too_large", detail: "Over 15 MB" },
+      ],
+    });
+    const rows = await t.run((ctx) => ctx.db.query("importSkips").collect());
+    expect(rows).toHaveLength(1);
+    const batches = await t.run((ctx) => ctx.db.query("importBatches").collect());
+    const run1 = batches.find((batch) => batch.batchKey === "run-1")!;
+    const run2 = batches.find((batch) => batch.batchKey === "run-2")!;
+    expect(rows[0]).toMatchObject({ batchId: run2._id, source: "uploader", reason: "too_large", size: 12, detail: "Over 15 MB" });
+    expect([run1.skipped, run2.skipped]).toEqual([0, 1]);
+
+    // The page keeps its own row for the same path.
+    const pageBatch = await admin.mutation(api.ingestion.startImportBatch, { toSend: 0, alreadyHere: 0 });
+    await admin.mutation(api.ingestion.recordImportSkips, { batchId: pageBatch, skips: [{ path, reason: "file_type" }] });
+    const after = await t.run((ctx) => ctx.db.query("importSkips").collect());
+    expect(after.map((row) => row.source).sort()).toEqual(["page", "uploader"]);
+    // The run's list shows the row that moved there.
+    const listed = await admin.query(api.ingestion.importSkips, { batchId: run2._id, paginationOpts: { numItems: 10, cursor: null } });
+    expect(listed.page.map((row) => row.path)).toEqual([path]);
+  });
+
+  it("finds the deleted file an in_deleted skip names under a page file's own key", async () => {
+    const { t, admin } = await setup();
+    const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: 2, alreadyHere: 0 });
+    const path = `${HALDEN_FY}/Drafts/report.docx`;
+    const first = await upload(t, "Halden report, first file");
+    const second = await upload(t, "Halden report, another file with the same name");
+    const [a] = await admin.mutation(api.ingestion.stageImportFiles, { batchId, files: [file(path, first)] });
+    const [b] = await admin.mutation(api.ingestion.stageImportFiles, { batchId, files: [file(path, second)] });
+    const bRow = (await t.run((ctx) => ctx.db.get(b.itemId!)))!;
+    expect(bRow.driveItemId).toBe(`local:${path}#${second.hash.slice(0, 12)}`);
+    await t.mutation(internal.ingestion.markItemProcessed, { itemId: b.itemId!, storageId: second.storageId, text: "report" });
+    await admin.mutation(api.ingestion.removeItems, { ids: [b.itemId!] });
+    await admin.mutation(api.ingestion.recordImportSkips, { batchId, skips: [{ path, reason: "in_deleted" }] });
+    const [skip] = await t.run((ctx) => ctx.db.query("importSkips").collect());
+    expect(skip.itemId).toBe(b.itemId);
+    expect(skip.itemId).not.toBe(a.itemId);
+  });
+
+  it("counts finished reads off the batch row and adds them up for Activity and History", async () => {
+    const { t, admin } = await setup();
+    const texts = Array.from({ length: 6 }, (_, n) => `Halden transcript ${n}`);
+    const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: texts.length, alreadyHere: 0 });
+    const uploads = await Promise.all(texts.map((text) => upload(t, text)));
+    const staged = await admin.mutation(api.ingestion.stageImportFiles, {
+      batchId,
+      files: uploads.map((bytes, n) => file(`${HALDEN_FY}/WIP/Technical/Audio/${n}.vtt`, bytes)),
+    });
+    for (const [n, outcome] of staged.slice(0, 5).entries()) {
+      await t.mutation(internal.ingestion.markItemProcessed, { itemId: outcome.itemId!, storageId: uploads[n].storageId, text: "t" });
+    }
+    await t.mutation(internal.ingestion.markItemFailed, { itemId: staged[5].itemId!, error: "Could not read" });
+    // The batch row is not written by reads.
+    expect((await t.run((ctx) => ctx.db.get(batchId)))!).toMatchObject({ added: 6, read: 0, couldNotRead: 0 });
+    const shards = await t.run((ctx) => ctx.db.query("importBatchReadCounts").collect());
+    expect(shards.length).toBeGreaterThan(0);
+    expect(shards.length).toBeLessThanOrEqual(16);
+    const activity = await admin.query(api.ingestion.importActivity, {});
+    expect(activity!.find((batch) => batch._id === batchId)).toMatchObject({ added: 6, read: 6, couldNotRead: 1 });
+    expect(activity!.find((batch) => batch._id === batchId)!.lastReadAt).toBeDefined();
+    const history = await admin.query(api.ingestion.importHistory, { paginationOpts: { numItems: 10, cursor: null } });
+    expect(history.page.find((row) => row.key === batchId)).toMatchObject({ added: 6, couldNotRead: 1 });
+  });
+});

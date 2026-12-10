@@ -4912,10 +4912,21 @@ function pageFile(
   };
 }
 
+/** A batch row with its read counts added up from its read-count rows (importBatchReadCounts). */
 async function batchOf(t: T, id: Id<"importBatches">) {
-  const batch = await t.run((ctx) => ctx.db.get(id));
+  const { batch, shards } = await t.run(async (ctx) => ({
+    batch: await ctx.db.get(id),
+    shards: await ctx.db
+      .query("importBatchReadCounts")
+      .withIndex("by_batchId_and_shard", (q) => q.eq("batchId", id))
+      .collect(),
+  }));
   if (!batch) throw new Error("batch missing");
-  return batch;
+  return {
+    ...batch,
+    read: batch.read + shards.reduce((sum, shard) => sum + shard.read, 0),
+    couldNotRead: batch.couldNotRead + shards.reduce((sum, shard) => sum + shard.couldNotRead, 0),
+  };
 }
 
 async function itemAt(t: T, path: string) {
@@ -5707,6 +5718,11 @@ describe("a file rejected or deleted while it is still being read", () => {
     await t.run(async (ctx) => {
       await ctx.db.patch(row._id, { batchReadPending: true });
       await ctx.db.patch(drop.batchId, { read: 0 });
+      const shards = await ctx.db
+        .query("importBatchReadCounts")
+        .withIndex("by_batchId_and_shard", (q) => q.eq("batchId", drop.batchId))
+        .collect();
+      for (const shard of shards) await ctx.db.delete(shard._id);
     });
     await admin.mutation(api.ingestion.removeItems, { ids: [row._id] });
     expect(await batchOf(t, drop.batchId)).toMatchObject({ added: 1, read: 1, couldNotRead: 0 });

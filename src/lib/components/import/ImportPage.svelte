@@ -255,6 +255,9 @@
       onlyNew = true;
     },
     onError: (error) => toast.error(userErrorMessage(error, "The files could not be added."), IMPORT_TOAST),
+    // Try again with no picked folder kept: the browser will not read these files again.
+    onAddAgain: (count) =>
+      toast(`${count === 1 ? "1 file" : `${formatCount(count)} files`} could not be read again. Add ${count === 1 ? "it" : "them"} again to send ${count === 1 ? "it" : "them"}.`, IMPORT_TOAST),
   };
 
   type PickSource = { handle?: FolderHandle | null; folderName?: string | null; resume?: boolean };
@@ -339,10 +342,22 @@
     return true;
   }
 
-  /** "Resume the run": the kept folder when the browser still lets the page read it, else the same folder picked again. */
+  /**
+   * "Resume the run": the kept folder when the browser still lets the page
+   * read it, else the same folder picked again. A run of loose files is
+   * picked again with the file picker: a folder would put its own name in
+   * front of every path, and no finished file would be known.
+   */
   async function resumeRun() {
     const saved = importUploads.saved;
     if (!saved) return;
+    const loose = saved.plan.roots.length > 0 && saved.plan.roots.every((root) => root.kind === "loose");
+    if (loose) {
+      resumeNext = true;
+      toast("Pick the same files again to carry on.", IMPORT_TOAST);
+      document.querySelector<HTMLInputElement>("[data-import-files-input]")?.click();
+      return;
+    }
     if (saved.handle && (await mayReadFolder(saved.handle))) {
       await walkAndTakeIn(saved.handle, true);
       return;
@@ -380,7 +395,8 @@
 <WorkspaceChrome title="Import" count={denied ? null : note} panel="flush" viewAsGate="admin">
   {#snippet actions()}
     {#if !denied && !loading}
-      <ImportHeaderActions onFiles={addFiles} onChooseFolders={chooseFolders} />
+      <!-- A picker closed with nothing picked: the next drop is a new run, not the kept one. -->
+      <ImportHeaderActions onFiles={addFiles} onChooseFolders={chooseFolders} onPickCancel={() => (resumeNext = false)} />
     {/if}
   {/snippet}
   {#if denied}

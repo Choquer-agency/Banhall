@@ -1304,11 +1304,13 @@ export const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
     (Expect "large MB" 50 (Get-ServerMb $sample "MAX_LARGE_FILE_BYTES")) |
         Where-Object { $_ } | Select-Object -First 1
 }
-Check "scale size limits: 50 MB for PDFs and spreadsheets through upload URLs, 15 MB otherwise and on the old route" {
+Check "scale size limits: 50 MB for PDFs through upload URLs, 15 MB for spreadsheets, other types and the old route" {
     (Expect "pdf new" 50MB (Get-MaxUploadBytes ".PDF" $true)),
-    (Expect "xlsx new" 50MB (Get-MaxUploadBytes ".xlsx" $true)),
-    (Expect "xls new" 50MB (Get-MaxUploadBytes ".xls" $true)),
-    (Expect "csv new" 50MB (Get-MaxUploadBytes ".csv" $true)),
+    (Expect "xlsx new" 15MB (Get-MaxUploadBytes ".xlsx" $true)),
+    (Expect "xls new" 15MB (Get-MaxUploadBytes ".xls" $true)),
+    (Expect "csv new" 15MB (Get-MaxUploadBytes ".csv" $true)),
+    (Expect "large types" ".pdf" (@(Get-LargeUploadExtensions) -join ",")),
+    (Expect "words" "Too large (over 15 MB, or 50 MB for PDFs)" (Get-SkipReasonText "too_large")),
     (Expect "docx new" 15MB (Get-MaxUploadBytes ".docx" $true)),
     (Expect "pdf old" 15MB (Get-MaxUploadBytes ".pdf" $false)) |
         Where-Object { $_ } | Select-Object -First 1
@@ -1429,6 +1431,76 @@ Check "scale each server gets its own resume log file" {
     (Expect "shape" $true ($a -match '^upload-done-[0-9a-f]{10}\.txt$')) |
         Where-Object { $_ } | Select-Object -First 1
 }
+Check "scale only a lasting refusal counts as finished; a passing one is tried again" {
+    foreach ($r in @("type", "size", "junk", "empty", "path", "path_taken")) {
+        if (-not (Test-LastingRefusal $r)) { return "$r should be lasting" }
+    }
+    foreach ($r in @("missing", "not_this_batch", "in_use", "bytes_missing", "hash", "", "Type", "something new")) {
+        if (Test-LastingRefusal $r) { return "'$r' should be passing" }
+    }
+    return $null
+}
+
+# --- import at scale: skips Banhall already has ------------------------------
+Check "scale a skip sent to one server is remembered by path and reason" {
+    $server = "https://halden.convex.site"
+    $lines = @(
+        (Format-SentSkipLine 'Société Halden/2026 - Jul 31/scan "a".png' "file_type" $server),
+        (Format-SentSkipLine "Cedarline Systems/2025/blank.pdf" "empty" $server),
+        (Format-SentSkipLine "Northgate Labs/2025/x.png" "file_type" "https://other.convex.site"),
+        '{"path":"Northgate Labs/2025/torn.png","reason":"fi'
+    )
+    $keys = Read-SentSkipKeys $lines $server
+    (Expect "count" 2 $keys.Count),
+    (Expect "accented, quoted" $true $keys.Contains((Get-SentSkipKey 'Société Halden/2026 - Jul 31/scan "a".png' "file_type"))),
+    (Expect "other reason" $false $keys.Contains((Get-SentSkipKey "Cedarline Systems/2025/blank.pdf" "too_large"))),
+    (Expect "other server" $false $keys.Contains((Get-SentSkipKey "Northgate Labs/2025/x.png" "file_type"))),
+    (Expect "file name" "skips-sent-c2db70767e.txt" (Get-SentSkipsLogName "https://halden.convex.site/")),
+    (Expect "same tag as the resume log" "upload-done-c2db70767e.txt" (Get-ResumeLogName "https://halden.convex.site/")) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale walk skips already sent are left out; a changed reason and this run's outcomes are sent" {
+    $server = "https://halden.convex.site"
+    $keys = Read-SentSkipKeys @(
+        (Format-SentSkipLine "Halden Foods/2026/scan.png" "file_type" $server),
+        (Format-SentSkipLine "Halden Foods/2026/big.pdf" "empty" $server),
+        (Format-SentSkipLine "Halden Foods/2026/PD.pdf" "refused" $server)
+    ) $server
+    $skips = @(
+        [pscustomobject]@{ Path = "Halden Foods/2026/scan.png"; Size = 1; Reason = "file_type"; Detail = "extension" },
+        [pscustomobject]@{ Path = "Halden Foods/2026/big.pdf"; Size = 60MB; Reason = "too_large"; Detail = "" },
+        [pscustomobject]@{ Path = "Halden Foods/2026/PD.pdf"; Size = 9; Reason = "refused"; Detail = "in_use" },
+        [pscustomobject]@{ Path = "Halden Foods/2026/new.png"; Size = 2; Reason = "file_type"; Detail = "extension" }
+    )
+    $send = (Select-SkipsToSend $skips $keys).ToArray()
+    $remember = (Get-SentSkipLines $skips $server).ToArray()
+    (Expect "sent" "Halden Foods/2026/big.pdf|Halden Foods/2026/PD.pdf|Halden Foods/2026/new.png" (@($send | ForEach-Object { $_.Path }) -join "|")),
+    (Expect "nothing remembered yet" 4 (Select-SkipsToSend $skips $null).Count),
+    (Expect "outcomes are not remembered" 3 $remember.Count),
+    (Expect "line" (Format-SentSkipLine "Halden Foods/2026/new.png" "file_type" $server) $remember[2]) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale picking companies keeps only their skips" {
+    $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    [void]$keep.Add("Halden Foods")
+    $all = New-Object System.Collections.Generic.List[object]
+    foreach ($p in @("Halden Foods/2026/a.png", "Cedarline Systems/2025/b.png", "loose.png", "Halden Foods Archive/2026/c.png")) {
+        $all.Add([pscustomobject]@{ Path = $p; Size = 1; Reason = "file_type"; Detail = "" })
+    }
+    $kept = Select-SkipsForCompanies $all $keep
+    (Expect "kept" "Halden Foods/2026/a.png" (@($kept | ForEach-Object { $_.Path }) -join "|")),
+    (Expect "still a list" $true ($kept -is [System.Collections.Generic.List[object]])) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+Check "scale the uploader builds the skips to send with GetRange, not +=, and filters them by company and test batch" {
+    $src = Get-Content -LiteralPath $uploaderPath -Raw
+    (Expect "GetRange" $true $src.Contains('$script:skips.GetRange(')),
+    (Expect "no += on the skips" $false ($src -match '\$fresh \+=')),
+    (Expect "company filter" $true $src.Contains('Select-SkipsForCompanies $script:skips $keep')),
+    (Expect "remembered" $true $src.Contains('Get-SentSkipsLogName $appUrl')) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
 Check "scale a run id looks like uploader-<date>-<time>-<8 hex>" {
     $k = New-BatchKey
     Expect "shape" $true ($k -match '^uploader-\d{8}-\d{6}-[0-9a-f]{8}$')
@@ -1541,7 +1613,9 @@ function Start-FakeBanhall($state) {
                     $state.Staged += @($body.files)
                     $state.BatchKeys += "$($body.batchKey)"
                     $results = @(@($body.files) | ForEach-Object {
-                        if ("$($_.path)" -like "*refuse*") { [ordered]@{ path = "$($_.path)"; outcome = "refused"; reason = "Not a document Banhall reads" } }
+                        if ("$($_.path)" -like "*refuse*") { [ordered]@{ path = "$($_.path)"; outcome = "refused"; reason = "type" } }
+                        elseif ("$($_.path)" -like "*retry*") { [ordered]@{ path = "$($_.path)"; outcome = "refused"; reason = "in_use" } }
+                        elseif ("$($_.path)" -like "*no answer*") { [ordered]@{ path = "$($_.path)"; reason = "still saving" } }
                         else { [ordered]@{ path = "$($_.path)"; outcome = "staged" } }
                     })
                     $out = ConvertTo-Json -InputObject ([ordered]@{ results = $results }) -Depth 5 -Compress
@@ -1667,7 +1741,7 @@ try {
     }
     Check "scale e2e a refused file comes back with the server's reason, a missing file as unreadable" {
         (Expect "refused" "refused" $done[$e2eItems[5].Rel].Outcome),
-        (Expect "reason" "Not a document Banhall reads" $done[$e2eItems[5].Rel].Detail),
+        (Expect "reason" "type" $done[$e2eItems[5].Rel].Detail),
         (Expect "unreadable" "unreadable" $done[$e2eItems[7].Rel].Code),
         (Expect "unreadable outcome" "skipped" $done[$e2eItems[7].Rel].Outcome),
         (Expect "here and deleted never sent" 0 @($e2eState.Staged | Where-Object { "$($_.path)" -like "*already*" -or "$($_.path)" -like "*deleted*" }).Count),
@@ -1676,13 +1750,21 @@ try {
             Where-Object { $_ } | Select-Object -First 1
     }
 
+    $script:e2eSentGroups = @()
     $recorded = Send-ImportSkips $base $e2eState.Key "uploader-test-run" @(
         [pscustomobject]@{ Path = "Halden Foods/2026/scan.png"; Size = 10; Reason = "file_type"; Detail = "extension" },
         [pscustomobject]@{ Path = "Halden Foods/2026/blank.pdf"; Size = $null; Reason = "empty"; Detail = "" }
-    )
+    ) { param($sent) $script:e2eSentGroups += ,@($sent) }
+    $badSent = 0
+    [void](Send-ImportSkips $base ("z" * 40) "uploader-test-run" @(
+        [pscustomobject]@{ Path = "Halden Foods/2026/x.png"; Size = 1; Reason = "file_type"; Detail = "" }
+    ) { param($sent) $script:badSent++ })
     Check "scale e2e files not taken in reach the skips route with their reasons" {
         $rows = @($e2eState.Skips)
         (Expect "recorded" 2 $recorded),
+        (Expect "one accepted group" 1 @($script:e2eSentGroups).Count),
+        (Expect "group holds both" 2 @($script:e2eSentGroups[0]).Count),
+        (Expect "a refused group is not reported as sent" 0 $script:badSent),
         (Expect "reason" "file_type" "$($rows[0].reason)"),
         (Expect "size" 10 ([long]$rows[0].size)),
         (Expect "no size when unknown" $null $rows[1].size),
@@ -1732,10 +1814,13 @@ try {
     $files = @{
         "Halden Foods/2026 - Jul 31/Submitted/PD final.pdf" = "halden pd"
         "Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx" = "halden hours"
+        "Halden Foods/2026 - Jul 31/Submitted/scan.png" = "halden scan"
         "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx" = "cedarline draft"
         "Cedarline Systems/2025 - Mar 31/Submitted/old.pdf" = "already there"
         "Cedarline Systems/2025 - Mar 31/Submitted/photo.png" = "not a document"
         "Cedarline Systems/2025 - Mar 31/Submitted/blank.pdf" = ""
+        "Cedarline Systems/2025 - Mar 31/Submitted/refuse me.txt" = "refused for good"
+        "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" = "refused for now"
         "Client Template/2026 - Jul 31/Submitted/template.docx" = "template"
     }
     foreach ($rel in $files.Keys) {
@@ -1752,18 +1837,24 @@ try {
     # BANHALL_TEST_VERBOSE=1 prints what the client would see.
     if ($env:BANHALL_TEST_VERBOSE) { Write-Host $first.Text }
     $doneLog = @(Get-ChildItem -LiteralPath $kit -Filter "upload-done-*.txt")
+    $sentLog = Join-Path $kit (Get-SentSkipsLogName $fullState.Base)
     $csvPath = Join-Path $kit "skipped-files.csv"
     Check "scale full run sends the new files, skips what Banhall has, and lists what it left out" {
         $staged = @($fullState.Staged | ForEach-Object { "$($_.path)" } | Sort-Object)
         $skipReasons = @($fullState.Skips | ForEach-Object { "$($_.reason)" } | Sort-Object)
+        $doneText = ""
+        if ($doneLog.Count -eq 1) { $doneText = Get-Content -LiteralPath $doneLog[0].FullName -Raw }
         $csv = ""
         if (Test-Path -LiteralPath $csvPath) { $csv = Get-Content -LiteralPath $csvPath -Raw }
         (Expect "exit" 0 $first.Exit),
-        (Expect "staged" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx" ($staged -join "|")),
-        (Expect "skips sent" "empty,excluded_folder,file_type" ($skipReasons -join ",")),
+        (Expect "staged" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Cedarline Systems/2025 - Mar 31/Submitted/refuse me.txt|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx" ($staged -join "|")),
+        (Expect "skips sent" "empty,excluded_folder,file_type,file_type,refused,refused" ($skipReasons -join ",")),
         (Expect "one batch key" 1 @($fullState.BatchKeys + @($fullState.Skips | ForEach-Object { "" }) | Where-Object { $_ } | Select-Object -Unique).Count),
-        (Expect "summary" $true $first.Text.Contains("Done. Added: 3   Already there: 1   Not taken in: 3")),
+        (Expect "summary" $true $first.Text.Contains("Done. Added: 3   Already there: 1   Not taken in: 6")),
         (Expect "resume log" 1 $doneLog.Count),
+        (Expect "lasting refusal finished" $true $doneText.Contains('refuse me.txt')),
+        (Expect "passing refusal not finished" $false $doneText.Contains('retry me.txt')),
+        (Expect "walk skips remembered" 4 @(Get-Content -LiteralPath $sentLog).Count),
         (Expect "csv lists the png" $true $csv.Contains("photo.png")),
         (Expect "csv lists the template" $true $csv.Contains("In a folder that is left out")),
         (Expect "server errors" "" (@($fullState.ServerErrors) -join ";")) |
@@ -1772,13 +1863,17 @@ try {
 
     $checkedBefore = @($fullState.Checked).Count
     $stagedBefore = @($fullState.Staged).Count
-    $second = Invoke-KitRun $kit $apps "a`n`n"
-    Check "scale full run a second run skips every finished file without asking Banhall" {
+    $skipsBefore = @($fullState.Skips).Count
+    $second = Invoke-KitRun $kit $apps "a`ny`n`n"
+    Check "scale full run a second run skips every finished file, tries a passing refusal again, and sends no skip twice" {
+        $newChecks = @(@($fullState.Checked) | Select-Object -Skip $checkedBefore | ForEach-Object { "$($_.path)" })
+        $newStaged = @(@($fullState.Staged) | Select-Object -Skip $stagedBefore | ForEach-Object { "$($_.path)" })
+        $newSkips = @(@($fullState.Skips) | Select-Object -Skip $skipsBefore | ForEach-Object { "$($_.path)=$($_.reason)" })
         (Expect "exit" 0 $second.Exit),
-        (Expect "resumed" $true $second.Text.Contains("4 file(s) were finished in an earlier run")),
-        (Expect "nothing new" $true $second.Text.Contains("Nothing new to send.")),
-        (Expect "no new check" $checkedBefore @($fullState.Checked).Count),
-        (Expect "no new stage" $stagedBefore @($fullState.Staged).Count) |
+        (Expect "resumed" $true $second.Text.Contains("5 file(s) were finished in an earlier run")),
+        (Expect "only the passing refusal is asked about" "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")),
+        (Expect "and sent again" "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newStaged -join "|")),
+        (Expect "only its outcome is sent, no walk skip again" "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt=refused" ($newSkips -join "|")) |
             Where-Object { $_ } | Select-Object -First 1
     }
 
@@ -1790,8 +1885,45 @@ try {
     Check "scale full run an older server gets the old route, without spreadsheets" {
         $paths = @($fullState.OldUploads | Sort-Object)
         (Expect "exit" 0 $third.Exit),
-        (Expect "old uploads" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Cedarline Systems/2025 - Mar 31/Submitted/old.pdf|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf" ($paths -join "|")),
+        (Expect "old uploads" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Cedarline Systems/2025 - Mar 31/Submitted/old.pdf|Cedarline Systems/2025 - Mar 31/Submitted/refuse me.txt|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf" ($paths -join "|")),
         (Expect "says so" $true $third.Text.Contains("older upload route")) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    # Picking one company sends only that company's skips. The remembered
+    # skips are cleared first, so only the pick keeps the others out.
+    $fullState.Old = $false
+    Remove-Item -LiteralPath $sentLog -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText((Join-Path $apps "Halden Foods/2026 - Jul 31/Submitted/new.docx"), "halden new")
+    $skipsBefore = @($fullState.Skips).Count
+    $fourth = Invoke-KitRun $kit $apps "p`nHalden Foods`ny`n`n"
+    Check "scale full run a company pick sends only that company's skips" {
+        $newSkips = @(@($fullState.Skips) | Select-Object -Skip $skipsBefore | ForEach-Object { "$($_.path)=$($_.reason)" })
+        $csv = ""
+        if (Test-Path -LiteralPath $csvPath) { $csv = Get-Content -LiteralPath $csvPath -Raw }
+        (Expect "exit" 0 $fourth.Exit),
+        (Expect "skips" "Halden Foods/2026 - Jul 31/Submitted/scan.png=file_type" ($newSkips -join "|")),
+        (Expect "csv leaves the other company out" $false $csv.Contains("Cedarline")),
+        (Expect "summary" $true $fourth.Text.Contains("Not taken in: 1")) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    # A test batch sends none of the walk's skips. A cap of 1 stands in for
+    # the 100-file test batch.
+    $capText = (Get-Content -LiteralPath $uploaderPath -Raw).Replace('if (-not $appUrl.StartsWith("https://")) {', 'if ($false) {').Replace('$testCap = 100', '$testCap = 1')
+    Set-Content -LiteralPath (Join-Path $kit "banhall-uploader.ps1") -Value $capText -Encoding UTF8
+    Remove-Item -LiteralPath $sentLog -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText((Join-Path $apps "Halden Foods/2026 - Jul 31/Submitted/new2.docx"), "halden new 2")
+    [IO.File]::WriteAllText((Join-Path $apps "Halden Foods/2026 - Jul 31/Submitted/new3.docx"), "halden new 3")
+    $skipsBefore = @($fullState.Skips).Count
+    $stagedBefore = @($fullState.Staged).Count
+    $fifth = Invoke-KitRun $kit $apps "a`nt`n`n"
+    Check "scale full run a test batch sends none of the walk's skips" {
+        (Expect "exit" 0 $fifth.Exit),
+        (Expect "test mode" $true $fifth.Text.Contains("Test mode: uploading the first 1 documents")),
+        (Expect "one file sent" 1 (@($fullState.Staged).Count - $stagedBefore)),
+        (Expect "no skips sent" 0 (@($fullState.Skips).Count - $skipsBefore)),
+        (Expect "nothing remembered" $false (Test-Path -LiteralPath $sentLog)) |
             Where-Object { $_ } | Select-Object -First 1
     }
 } finally {
@@ -1821,6 +1953,8 @@ if (-not $bashForKit) {
             "Cedarline Systems/2025 - Mar 31/Submitted/photo.png" = "not a document"
             "Cedarline Systems/2025 - Mar 31/Submitted/blank.pdf" = ""
             "Cedarline Systems/2025 - Mar 31/Submitted/refuse me.txt" = "refused"
+            "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" = "refused for now"
+            "Cedarline Systems/2025 - Mar 31/Submitted/no answer.txt" = "no outcome"
             "Client Template/2026 - Jul 31/Submitted/template.docx" = "template"
         }
         foreach ($rel in $files.Keys) {
@@ -1845,27 +1979,41 @@ if (-not $bashForKit) {
             $draftHash = Get-TestHash (Join-Path $apps 'Société Northgate/2025 - Dec 31/Drafts/PD "draft".docx')
             $csv = ""
             if (Test-Path -LiteralPath $csvPath) { $csv = Get-Content -LiteralPath $csvPath -Raw }
+            $doneText = ""
+            $doneFile = @(Get-ChildItem -LiteralPath $kit -Filter "upload-done-*.txt")
+            if ($doneFile.Count -eq 1) { $doneText = Get-Content -LiteralPath $doneFile[0].FullName -Raw }
+            $noAnswer = @($shState.Skips | Where-Object { "$($_.path)" -like "*no answer*" })
+            $photoRow = @(($csv -split "`n") | Where-Object { $_ -like "*photo.png*" })
             (Expect "exit" 0 $shExit),
-            (Expect "staged" 4 $staged.Count),
+            (Expect "staged" 6 $staged.Count),
             (Expect "accented, quoted path" 'Société Northgate/2025 - Dec 31/Drafts/PD "draft".docx' "$($draft[0].path)"),
             (Expect "hash" $draftHash "$($draft[0].hash)"),
             (Expect "storage holds the bytes" $draftHash $shState.Blobs["$($draft[0].storageId)"]),
             (Expect "retried after a failed upload" 1 $shState.Failed.Count),
-            (Expect "skips sent" "empty,excluded_folder,file_type,refused" ($skipReasons -join ",")),
+            (Expect "skips sent" "empty,excluded_folder,file_type,refused,refused,upload_failed" ($skipReasons -join ",")),
             (Expect "batch key" $true ("$($shState.BatchKeys[0])" -match '^uploader-\d{8}-\d{6}-[0-9a-f]{8}$')),
-            (Expect "summary" $true $shText1.Contains("Done. Added: 3   Already there: 1   Not taken in: 4")),
+            (Expect "summary" $true $shText1.Contains("Done. Added: 3   Already there: 1   Not taken in: 6")),
             (Expect "csv" $true $csv.Contains("Banhall refused it")),
+            (Expect "empty size stays empty, reason stays in its column" '"Cedarline Systems/2025 - Mar 31/Submitted/photo.png",,"This type of file is not taken in",file_type,"extension"' "$($photoRow[0])".Trim()),
+            (Expect "no size sent for a walk skip" $null @($shState.Skips | Where-Object { "$($_.path)" -like "*photo.png" })[0].size),
+            (Expect "a missing outcome keeps the server's words" "still saving" "$($noAnswer[0].detail)"),
+            (Expect "lasting refusal finished" $true $doneText.Contains('refuse me.txt')),
+            (Expect "passing refusal not finished" $false $doneText.Contains('retry me.txt')),
             (Expect "server errors" "" (@($shState.ServerErrors) -join ";")) |
                 Where-Object { $_ } | Select-Object -First 1
         }
         $checkedBefore = @($shState.Checked).Count
+        $skipsBefore = @($shState.Skips).Count
         $out2 = "y`n`n" | & $bashForKit.Source (Join-Path $kit "banhall-uploader.sh") $apps 2>&1
+        $shExit2 = $LASTEXITCODE
         $shText2 = (@($out2) -join "`n")
-        Check "scale full run (macOS shell) a second run skips every finished file" {
-            (Expect "exit" 0 $LASTEXITCODE),
+        Check "scale full run (macOS shell) a second run skips every finished file and sends no skip twice" {
+            $newChecks = @(@($shState.Checked) | Select-Object -Skip $checkedBefore | ForEach-Object { "$($_.path)" } | Sort-Object)
+            $newSkips = @(@($shState.Skips) | Select-Object -Skip $skipsBefore | ForEach-Object { "$($_.reason)" } | Sort-Object)
+            (Expect "exit" 0 $shExit2),
             (Expect "resumed" $true $shText2.Contains("5 file(s) were finished in an earlier run")),
-            (Expect "nothing new" $true $shText2.Contains("Nothing new to send.")),
-            (Expect "no new check" $checkedBefore @($shState.Checked).Count) |
+            (Expect "only unfinished files are asked about" "Cedarline Systems/2025 - Mar 31/Submitted/no answer.txt|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")),
+            (Expect "only their outcomes are sent" "refused,upload_failed" ($newSkips -join ",")) |
                 Where-Object { $_ } | Select-Object -First 1
         }
         Get-ChildItem -LiteralPath $kit -Filter "upload-done-*.txt" | Remove-Item
@@ -1876,7 +2024,30 @@ if (-not $bashForKit) {
             $paths = @($shState.OldUploads | Sort-Object)
             (Expect "says so" $true $shText3.Contains("older upload route")),
             (Expect "no xlsx" 0 @($paths | Where-Object { $_ -like "*.xlsx" }).Count),
-            (Expect "old uploads" 4 $paths.Count) |
+            (Expect "old uploads" 6 $paths.Count) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+
+        # A test batch sends none of the walk's skips. A cap of 1 stands in
+        # for the 100-file test batch.
+        $shState.Old = $false
+        [IO.File]::WriteAllText((Join-Path $kit "banhall-uploader.sh"), $shText.Replace('TEST_CAP=100', 'TEST_CAP=1'))
+        Get-ChildItem -LiteralPath $kit -Filter "upload-done-*.txt" | Remove-Item
+        Get-ChildItem -LiteralPath $kit -Filter "skips-sent-*.txt" | Remove-Item
+        $skipsBefore = @($shState.Skips).Count
+        $stagedBefore = @($shState.Staged).Count
+        $out4 = "t`n`n" | & $bashForKit.Source (Join-Path $kit "banhall-uploader.sh") $apps 2>&1
+        $shExit4 = $LASTEXITCODE
+        $shText4 = (@($out4) -join "`n")
+        Check "scale full run (macOS shell) a test batch sends none of the walk's skips" {
+            $newSkips = @(@($shState.Skips) | Select-Object -Skip $skipsBefore | ForEach-Object { "$($_.reason)" })
+            $walk = @($newSkips | Where-Object { @("file_type", "junk", "excluded_folder", "empty", "too_large") -contains $_ })
+            (Expect "exit" 0 $shExit4),
+            (Expect "test mode" $true $shText4.Contains("Test mode: uploading the first 1 documents")),
+            (Expect "one file sent" 1 (@($shState.Staged).Count - $stagedBefore)),
+            (Expect "no walk skips" 0 $walk.Count),
+            (Expect "only outcomes of the file it sent" $true (@($newSkips | Where-Object { @("refused", "upload_failed", "in_deleted", "unreadable") -notcontains $_ }).Count -eq 0)),
+            (Expect "nothing remembered" 0 @(Get-ChildItem -LiteralPath $kit -Filter "skips-sent-*.txt").Count) |
                 Where-Object { $_ } | Select-Object -First 1
         }
     } finally {

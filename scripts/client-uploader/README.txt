@@ -55,12 +55,14 @@ Files not taken in
   Every file it leaves out is listed in skipped-files.csv next to the script
   (open it in Excel) and in Banhall's Import page, with the reason:
     - a type Banhall does not take in (images, drawings, and so on)
-    - too large: over 50 MB for PDFs and spreadsheets, over 15 MB for others
+    - too large: over 50 MB for PDFs, over 15 MB for everything else
+      (spreadsheets included)
     - empty, or a system, temporary or link file
     - in a folder that is left out (see below)
     - could not be read on this computer, or could not be sent after 4 tries
       (these are tried again on the next run)
-    - refused by Banhall, with Banhall's reason
+    - refused by Banhall, with Banhall's reason (a reason that can pass,
+      such as a file still being saved, is tried again on the next run)
     - deleted or rejected earlier in Banhall: put it back from Deleted in
       the app instead of sending it again
 
@@ -115,6 +117,9 @@ Files it writes next to the script
   upload-done-....txt      the files already finished, so a re-run skips
                            them. Delete it to make the next run ask Banhall
                            about every file again.
+  skips-sent-....txt       the files left out that Banhall was already told
+                           about, so a re-run does not send the list again.
+                           Delete it to send the whole list again.
 
 Questions / anything unexpected
   Contact the dev team and send them upload-log.txt and skipped-files.csv

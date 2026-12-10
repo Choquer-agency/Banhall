@@ -12,7 +12,7 @@
  *   in front of each path, so the folders below the pick still say the
  *   category, and sends the choice as `context` on every file.
  */
-import { fiscalYearOfLabel } from "../../../../convex/lib/ingestionClassify";
+import { fiscalYearOfLabel, isFiscalYearFolderName } from "../../../../convex/lib/ingestionClassify";
 import { dashboardCompanyKey } from "../../../../shared/dashboardProjection";
 import { parsePdFilename } from "../../../../shared/pdFilename";
 import type { ImportCategory, ImportContext } from "./importContract";
@@ -68,9 +68,13 @@ export function isStageFolder(name: string): boolean {
   return STAGE_NAMES.has(folderWords(name));
 }
 
-/** A fiscal year folder: its name gives a year ("2026 - Jul 31", "FY2025"). */
+/**
+ * A fiscal year folder: its name is a year and nothing else ("2026 - Jul
+ * 31", "FY2025"), by the server's own test. A company whose name holds a
+ * year ("1020195 Ontario Inc", "Studio 2020 Inc") is not one.
+ */
 export function isYearFolder(name: string): boolean {
-  return fiscalYearOfLabel(name) !== undefined;
+  return isFiscalYearFolderName(name);
 }
 
 /**
@@ -115,8 +119,9 @@ export function readPick(files: readonly IntakeFile[]): PickRoot[] {
       else if (second !== undefined && isYearFolder(second)) companies.add(first);
     }
     if (companies.size > years.size) {
-      // Every folder right under it is a company, with year folders or not.
-      const names = [...children].filter((child) => !isYearFolder(child)).sort((a, b) => a.localeCompare(b));
+      // Every folder right under it is listed, with year folders or not. One
+      // that looks like a fiscal year starts unticked, with a note.
+      const names = [...children].sort((a, b) => a.localeCompare(b));
       roots.push({ name, kind: "container", files: list, companies: names });
     } else {
       roots.push({ name, kind: "company", files: list });
@@ -140,10 +145,16 @@ export function needsChecklist(roots: readonly PickRoot[]): boolean {
 /** Folder names left unticked at first: the client template, potential clients, engagements and archives. */
 const UNTICKED_WORDS = ["template", "potential", "engagement", "archive"];
 
-/** Whether a company folder starts ticked. */
+/** Whether a company folder starts ticked. A folder that looks like a fiscal year does not. */
 export function tickedByDefault(name: string): boolean {
+  if (isYearFolder(name)) return false;
   const lower = name.toLowerCase();
   return !UNTICKED_WORDS.some((word) => lower.includes(word));
+}
+
+/** The note under a checklist folder that looks like a fiscal year folder, not a company; null for the rest. */
+export function checklistNote(name: string): string | null {
+  return isYearFolder(name) ? "Looks like a fiscal year folder, not a company" : null;
 }
 
 // ─── The company question ───────────────────────────────────────────────────
@@ -256,8 +267,12 @@ export type CompanyAnswer = { companyName: string; fiscalYearLabel: string | nul
 /** The checklist's answer: the company folders ticked, per folder of companies. */
 export type ChecklistAnswer = Map<string, ReadonlySet<string>>;
 
-/** A file ready to send: its path as the server reads it, and what the admin chose. */
-export type PlannedFile = IntakeFile & { context?: ImportContext };
+/**
+ * A file ready to send: its path as the server reads it, what the admin
+ * chose, and (when the path was changed) the path it had in the pick, so
+ * "Try again" can find it in the picked folder again.
+ */
+export type PlannedFile = IntakeFile & { context?: ImportContext; from?: string };
 
 /** A file left out by the checklist. */
 export type ExcludedFile = IntakeFile;
@@ -289,7 +304,7 @@ export function planPick(
         const rest = entry.path.slice(root.name.length + 1);
         const companyFolder = rest.split("/")[0];
         if (ticked && !ticked.has(companyFolder)) excluded.push(entry);
-        else files.push({ file: entry.file, path: rest });
+        else files.push({ file: entry.file, path: rest, from: entry.path });
       }
       continue;
     }
@@ -307,7 +322,7 @@ export function planPick(
       prefix = `${company}/${year}`;
     }
     if (root.kind === "loose" && answer?.category) context.category = answer.category;
-    for (const entry of root.files) files.push({ file: entry.file, path: `${prefix}/${entry.path}`, context: { ...context } });
+    for (const entry of root.files) files.push({ file: entry.file, path: `${prefix}/${entry.path}`, context: { ...context }, from: entry.path });
   }
   return { files, excluded };
 }
@@ -330,8 +345,49 @@ export type FolderHandle = {
   kind: "directory";
   name: string;
   values(): AsyncIterable<FolderHandle | FileEntryHandle>;
+  getDirectoryHandle?(name: string): Promise<FolderHandle>;
+  getFileHandle?(name: string): Promise<FileEntryHandle>;
 };
 export type FileEntryHandle = { kind: "file"; name: string; getFile(): Promise<File> };
+
+/** A child of a picked folder by name and kind; null when it is gone, renamed, or no longer allowed. */
+async function childOf(folder: FolderHandle, name: string, kind: "directory"): Promise<FolderHandle | null>;
+async function childOf(folder: FolderHandle, name: string, kind: "file"): Promise<FileEntryHandle | null>;
+async function childOf(folder: FolderHandle, name: string, kind: "directory" | "file"): Promise<FolderHandle | FileEntryHandle | null> {
+  try {
+    if (kind === "directory" && folder.getDirectoryHandle) return await folder.getDirectoryHandle(name);
+    if (kind === "file" && folder.getFileHandle) return await folder.getFileHandle(name);
+    for await (const child of folder.values()) if (child.name === name && child.kind === kind) return child;
+  } catch {
+    // Gone, renamed, or no longer allowed.
+  }
+  return null;
+}
+
+/**
+ * The file at a pick path ("Applications/Halden Foods/.../PD.docx", starting
+ * with the folder's own name, as walkFolderHandle gives it), read fresh from
+ * the picked folder: a File the browser handed out earlier cannot be read
+ * once OneDrive has changed the file, a fresh one can. Null when it is no
+ * longer there.
+ */
+export async function freshFile(root: FolderHandle, path: string): Promise<File | null> {
+  const parts = path.split("/");
+  if (parts.length < 2 || parts[0] !== root.name) return null;
+  let folder: FolderHandle = root;
+  for (const name of parts.slice(1, -1)) {
+    const next = await childOf(folder, name, "directory");
+    if (!next) return null;
+    folder = next;
+  }
+  const entry = await childOf(folder, parts[parts.length - 1]!, "file");
+  if (!entry) return null;
+  try {
+    return await entry.getFile();
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Every file under a folder picked with showDirectoryPicker, each path

@@ -24,10 +24,13 @@
   let {
     onFiles,
     onChooseFolders,
+    onPickCancel,
   }: {
     onFiles: (files: IntakeFile[]) => void;
     /** Picks folders with the browser's folder access; false where it has none (the folder input opens instead). */
     onChooseFolders?: () => Promise<boolean>;
+    /** The file or folder picker was closed with nothing picked. */
+    onPickCancel?: () => void;
   } = $props();
 
   async function chooseFolders() {
@@ -47,6 +50,7 @@
     // The same files can be picked again later.
     input.value = "";
     if (files.length > 0) onFiles(files);
+    else onPickCancel?.();
   }
 
   const MENU_ITEM =
@@ -120,6 +124,7 @@
     data-import-files-input
     accept={IMPORT_ACCEPT}
     onchange={(event) => picked(event.currentTarget)}
+    oncancel={() => onPickCancel?.()}
   />
   <input
     bind:this={folderInput}
@@ -130,6 +135,7 @@
     webkitdirectory
     data-import-folder-input
     onchange={(event) => picked(event.currentTarget)}
+    oncancel={() => onPickCancel?.()}
   />
 </div>
 
