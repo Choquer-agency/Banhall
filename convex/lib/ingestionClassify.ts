@@ -194,18 +194,45 @@ const STAGE_ONLY_WORDS = new Set([
 ]);
 
 /**
+ * The words of a folder name for the stage folder tests, with short
+ * numbering ("2.", "01 -") left out; null when the name holds anything a
+ * stage folder never does. A letter of another script or an emoji
+ * ("株式会社 Submitted", "🚀 Drafts") and a number of three or more digits
+ * ("1020195 Review") are part of a company's name, so they are kept, never
+ * stripped. Punctuation and spaces of any script are only separators.
+ */
+function stageFolderWords(segment: string): string[] | null {
+  if (/[^\x00-\x7F\p{P}\p{Z}]/u.test(segment)) return null;
+  const words = stageFolderName(segment).split(" ").filter(Boolean);
+  if (words.some((word) => /^[0-9]{3,}$/.test(word))) return null;
+  return words.filter((word) => !/^[0-9]+$/.test(word));
+}
+
+/**
  * True when a folder name is a stage folder and nothing else: "Submitted",
- * "Drafts", "WIP", "In Review", "Audio", "2. To be submitted". A company
- * whose name starts with a stage word ("Draftline Foods", "Review Corp") is
- * not one: every word must be a stage word or a number.
+ * "Resubmitted", "Drafts", "WIP", "In Review", "Audio", "2. To be
+ * submitted". A company whose name starts with a stage word ("Draftline
+ * Foods", "Review Corp") is not one: every word must be a stage word, with
+ * at most short numbering in front (stageFolderWords).
  */
 export function isStageFolderName(segment: string): boolean {
-  const words = stageFolderName(segment).split(" ").filter(Boolean);
-  const named = words.filter((word) => !/^[0-9]+$/.test(word));
-  if (named.length === 0) return false;
+  if (isAudioFolder(segment)) return true;
+  const named = stageFolderWords(segment);
+  if (!named || named.length === 0) return false;
   if (!named.every((word) => STAGE_ONLY_WORDS.has(word))) return false;
   const name = named.join(" ");
-  return name === "audio" || STAGE_FOLDER_RULES.some((rule) => rule.test(name));
+  // "Resubmitted" and "Submissions" are stage folders too, though only a
+  // folder holding "submit" or "resubmit" makes a final PD (isSubmitFolder).
+  return /\b(?:re)?submi(?:t|ss)/.test(name) || STAGE_FOLDER_RULES.some((rule) => rule.test(name));
+}
+
+/**
+ * True when a folder is an Audio folder: "Audio", "AuDiO", "2. Audio", "01 -
+ * Audio". Its files are transcripts, at any depth. Lower case first, so a
+ * name in odd capitals is never split as CamelCase.
+ */
+function isAudioFolder(segment: string): boolean {
+  return stageFolderWords(segment.toLowerCase())?.join(" ") === "audio";
 }
 
 /**
@@ -342,10 +369,9 @@ export function classify(
   categoryOverride?: Classified["category"]
 ): Classified {
   const segments = relPath.split("/").filter(Boolean);
-  const lower = segments.map((s) => s.toLowerCase());
   const parent = segments[segments.length - 1] ?? "";
   const ext = extensionOf(fileName);
-  const isAudio = lower.includes("audio");
+  const isAudio = segments.some(isAudioFolder);
 
   // Always inspect scheme-named PD filenames for Word/PDF files outside Audio
   // so T0/S0 final equivalence, R/W draft separation, and flat/loose drops
@@ -757,15 +783,18 @@ export function uploadUpsertFields(
 /**
  * Normalize a client-supplied relative path: forward slashes, no leading
  * separators, no traversal segments, bounded length. Returns null when
- * nothing safe remains.
+ * nothing safe remains, or when the path ends in "." or ".." (a folder).
  */
 export function sanitizeRelPath(raw: string): string | null {
-  const cleaned = raw
+  const parts = raw
     .replace(/\\/g, "/")
     .split("/")
     .map((s) => s.trim())
-    .filter((s) => s.length > 0 && s !== "." && s !== "..")
-    .join("/");
+    .filter((s) => s.length > 0);
+  // A path that ends in "." or ".." names a folder, never a file.
+  const last = parts[parts.length - 1];
+  if (last === "." || last === "..") return null;
+  const cleaned = parts.filter((s) => s !== "." && s !== "..").join("/");
   if (!cleaned || cleaned.length > 1024) return null;
   return cleaned;
 }
@@ -780,7 +809,8 @@ const FISCAL_YEAR_FOLDER_WORDS =
  * a year in it ("Northgate Labs 2025") is not one.
  */
 export function isFiscalYearFolderName(segment: string): boolean {
-  const text = segment.toLowerCase();
+  // An underscore separates words ("2026_Jul_31", "FY_2026"), like a space.
+  const text = segment.toLowerCase().replace(/_/g, " ");
   if (!YEAR_IN_TEXT.test(text)) return false;
   // Only whole years and one or two digit days come out, never digits of a
   // longer number ("1020195 (2025)"); then punctuation and spaces. Anything
@@ -803,6 +833,15 @@ export type ImportContext = {
   fiscalYearLabel?: string;
   category?: IngestionCategory;
 };
+
+/**
+ * True when the page's context names a company or a fiscal year, so it
+ * decides where the file goes. A context with only a category, or with
+ * blank names, does not.
+ */
+export function contextPlacesFile(context: ImportContext | undefined): boolean {
+  return folderName(context?.companyName) !== undefined || folderName(context?.fiscalYearLabel) !== undefined;
+}
 
 /** A name used as one folder of a path: no slashes, trimmed, bounded. */
 function folderName(raw: string | undefined): string | undefined {
@@ -829,13 +868,15 @@ export function contextCompanyName(context: ImportContext | undefined): string |
  * never becomes a company. With a fiscal year too: the path's fiscal year
  * folder is replaced by it, or it is put in under the company. A fiscal year
  * with no company replaces a path's first folder when that folder is a
- * fiscal year, and otherwise applies only to a path that has a company folder.
- * Null when nothing safe remains (sanitizeRelPath).
+ * fiscal year, goes above it when that folder is a stage folder
+ * ("Submitted/x.docx" becomes "<year>/Submitted/x.docx"), and otherwise
+ * applies only to a path that has a company folder. A path that starts at a
+ * stage folder with a fiscal year folder right under it ("Drafts/2025 - Mar
+ * 31/x.docx") is read as that year's stage folder, year first, so the
+ * company, the year and the stage all count. Null when nothing safe remains
+ * (sanitizeRelPath).
  */
 export function contextPath(relPath: string, context: ImportContext | undefined): string | null {
-  // A path that ends in "." or ".." names no file.
-  const last = relPath.split(/[\\/]/).filter((s) => s.trim().length > 0).pop()?.trim();
-  if (last === undefined || last === "." || last === "..") return null;
   const clean = sanitizeRelPath(relPath);
   if (clean === null) return null;
   const segments = clean.split("/");
@@ -845,6 +886,9 @@ export function contextPath(relPath: string, context: ImportContext | undefined)
   const file = segments.pop();
   if (!file) return null;
   let folders = segments;
+  if (folders.length >= 2 && isStageFolderName(folders[0]!) && isFiscalYearFolderName(folders[1]!)) {
+    folders = [folders[1]!, folders[0]!, ...folders.slice(2)];
+  }
   if (company) {
     const first = folders[0];
     const startsWithCompany =
@@ -859,6 +903,10 @@ export function contextPath(relPath: string, context: ImportContext | undefined)
     // No company and the path starts at a fiscal year folder: the year the
     // page knows replaces it, and the path still has no company folder.
     return sanitizeRelPath([year, ...folders.slice(1), file].join("/"));
+  } else if (isStageFolderName(folders[0]!)) {
+    // No company and the path starts at a stage folder: the year goes above
+    // it, so the file gets the year and keeps its stage.
+    return sanitizeRelPath([year, ...folders, file].join("/"));
   }
   if (year) {
     const [owner, next, ...below] = folders;

@@ -138,6 +138,11 @@ export class IndexedDbRunStore implements RunStore {
     if (this.#db) return this.#db;
     const opening = new Promise<IDBDatabase>((resolve, reject) => {
       const open = indexedDB.open(DB_NAME, DB_VERSION);
+      /** Given up on (blocked): a connection that opens later is closed at once, never left open. */
+      let gaveUp = false;
+      const forget = () => {
+        if (this.#db === opening) this.#db = null;
+      };
       open.onupgradeneeded = () => {
         const db = open.result;
         if (db.objectStoreNames.contains(LEGACY_FILES)) {
@@ -149,17 +154,26 @@ export class IndexedDbRunStore implements RunStore {
       };
       open.onsuccess = () => {
         const db = open.result;
+        if (gaveUp) {
+          db.close();
+          return;
+        }
         // A newer page in another tab upgrades the store: let it, and open again next time.
         db.onversionchange = () => {
           db.close();
-          if (this.#db === opening) this.#db = null;
+          forget();
         };
+        // The browser closed it (site data cleared, a disk error): open again next time.
+        db.onclose = forget;
         resolve(db);
       };
       open.onerror = () => reject(open.error);
       // An older Import tab holds the store open and will not let it upgrade:
       // the run goes ahead unsaved instead of waiting for that tab to close.
-      open.onblocked = () => reject(new Error("The saved run is held by another Import tab."));
+      open.onblocked = () => {
+        gaveUp = true;
+        reject(new Error("The saved run is held by another Import tab."));
+      };
     });
     this.#db = opening;
     opening.catch(() => {

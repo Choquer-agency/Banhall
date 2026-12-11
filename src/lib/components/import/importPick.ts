@@ -16,7 +16,7 @@
  *   be a folder inside a company, so the page asks which company it is from,
  *   with its own name ready as a new company.
  */
-import { fiscalYearOfLabel, isFiscalYearFolderName } from "../../../../convex/lib/ingestionClassify";
+import { fiscalYearOfLabel, isFiscalYearFolderName, isJunkPath } from "../../../../convex/lib/ingestionClassify";
 import { dashboardCompanyKey } from "../../../../shared/dashboardProjection";
 import { parsePdFilename } from "../../../../shared/pdFilename";
 import type { ImportCategory, ImportContext } from "./importContract";
@@ -391,22 +391,32 @@ export function planPick(
 /**
  * Folders and files the walk could not open, with paths as the planned files
  * have them: under a folder of companies, without that folder's name, and
- * none under a company folder left unticked (nothing of it is sent). The
- * rest keep the path they had in the pick.
+ * none under a company folder the checklist offered and the admin left
+ * unticked (nothing of it is sent). A company folder that could not be
+ * opened at all has no files, so the checklist never offered it: it is still
+ * listed. The rest keep the path they had in the pick.
  */
 export function planWalkSkips(roots: readonly PickRoot[], checklist: ChecklistAnswer | null, skips: readonly SkipEntry[]): SkipEntry[] {
-  const containers = new Map(roots.filter((root) => root.kind === "container").map((root) => [root.name, root]));
+  const containers = new Map(
+    roots
+      .filter((root) => root.kind === "container")
+      .map((root) => [root.name, { root, offered: root.companies ? new Set(root.companies) : null }])
+  );
   const out: SkipEntry[] = [];
   for (const skip of skips) {
     const slash = skip.path.indexOf("/");
-    const root = slash === -1 ? undefined : containers.get(skip.path.slice(0, slash));
-    if (!root) {
+    const found = slash === -1 ? undefined : containers.get(skip.path.slice(0, slash));
+    if (!found) {
       out.push(skip);
       continue;
     }
+    const { root } = found;
     const rest = skip.path.slice(root.name.length + 1);
+    const top = rest.split("/")[0]!;
     const ticked = checklist?.get(root.name);
-    if (ticked && !ticked.has(rest.split("/")[0]!)) continue;
+    // Without the list of offered folders (a kept run read again with no files), any unticked one counts as offered.
+    const offered = found.offered ? found.offered.has(top) : true;
+    if (ticked && offered && !ticked.has(top)) continue;
     out.push({ ...skip, path: rest });
   }
   return out;
@@ -484,7 +494,10 @@ export const UNREADABLE_WALK_FILE_DETAIL =
 /**
  * Every file under a folder picked with showDirectoryPicker, each path
  * starting with the folder's own name (as a picked or dropped folder's
- * does). Hidden folders and files are not walked. A folder that cannot be
+ * does). Hidden folders and files, system files (Thumbs.db, desktop.ini,
+ * __MACOSX) and Office lock files ("~$PD.docx") are not walked, the same junk
+ * a drop leaves out (often locked, they would only be listed as unreadable).
+ * A folder that cannot be
  * listed and a file that cannot be opened are never dropped without a word:
  * each goes to `onSkip` as "unreadable", its detail saying folder or file,
  * so it is listed under "Not taken in". Yields to the page between folders,
@@ -501,7 +514,7 @@ export async function walkFolderHandle(
     const { handle, path } = queue.shift()!;
     try {
       for await (const child of handle.values()) {
-        if (child.name.startsWith(".")) continue;
+        if (isJunkPath(child.name)) continue;
         const childPath = `${path}/${child.name}`;
         if (child.kind === "directory") queue.push({ handle: child, path: childPath });
         else {

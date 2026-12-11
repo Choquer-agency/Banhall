@@ -30,12 +30,14 @@
   import Checkbox from "$lib/components/ui/Checkbox.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import { formCancel, formError, formField, formFieldAction, formLabel, formPrimary, formSelect } from "$lib/components/ui/formDialog";
+  import { dashboardCompanyKey } from "../../../../shared/dashboardProjection";
   import { CATEGORY_LABELS, formatCount, plural } from "./importFormat";
   import type { ImportCategory } from "./importContract";
   import {
     checklistNote,
     closestCompany,
     companyQuestion,
+    folderNameOf,
     needsChecklist,
     needsCompany,
     tickedByDefault,
@@ -92,26 +94,33 @@
     tried = false;
     company = "";
   });
-  // The guess, matched to a company that exists once the list has loaded.
+  /** Puts a name on the company list as a new company, once. */
+  function offer(name: string) {
+    untrack(() => {
+      if (!companyNames.includes(name)) created = [...created, name];
+    });
+  }
+  /** Folders Banhall could not place in this pick, whatever else was picked with them. */
+  const unplaced = $derived(roots.filter((root) => root.kind === "unknown").length);
   // A folder Banhall could not place offers its own name as a new company,
   // as it is (never matched to a company with a similar name: "Technical" is
-  // not "Technical Solutions"), but never picks it: "Financial Info" must
-  // not become a company with one click. Several folders asked about at once
-  // may be different companies, so nothing is picked for them either.
+  // not "Technical Solutions"), whether or not the company list loads, but
+  // never picks it: "Financial Info" must not become a company with one click.
+  $effect(() => {
+    const folderName = question?.folderName;
+    if (open && folderName) offer(folderName);
+  });
+  // The guess from the PD names, matched only to a company Banhall has once
+  // the list has loaded (never to a name offered here). Several folders asked
+  // about at once may be different companies, so nothing is picked for them.
   $effect(() => {
     const guess = question?.guess;
-    const folderName = question?.folderName;
-    if (!open || company || clientsQ.data === undefined) return;
-    const offer = (name: string) => {
-      if (!companyNames.includes(name) && !untrack(() => created).includes(name)) created = [...untrack(() => created), name];
-    };
-    // The folder's own name is always on the list, so it is one pick away.
-    if (folderName) offer(folderName);
-    if (!guess) return;
-    const match = closestCompany(guess, companyNames);
+    const folderName = question?.folderName ?? null;
+    if (!open || company || clientsQ.data === undefined || !guess) return;
+    const match = closestCompany(guess, (clientsQ.data ?? []).map((client) => client.displayName));
     if (!match) offer(guess);
-    const several = question?.what === "folder" && !folderName;
-    if (!several) company = match ?? guess;
+    const ownFolder = !match && folderName !== null && dashboardCompanyKey(guess) === dashboardCompanyKey(folderName);
+    if (unplaced <= 1 && !ownFolder) company = match ?? guess;
   });
 
   const fileCount = $derived(roots.reduce((sum, root) => sum + root.files.length, 0));
@@ -123,13 +132,14 @@
     if (!text) return question.yearRequired ? "Give the fiscal year, for example 2026 - Jul 31." : null;
     return yearLabelOk(text) ? null : "Write the fiscal year with its year, for example 2026 - Jul 31.";
   });
-  const companyProblem = $derived(askCompany && !company.trim() ? "Pick a company, or type a new company's name." : null);
+  // A name that cleans to nothing as a folder ("..") would be dropped without a word (importPick.ts planPick).
+  const companyProblem = $derived(askCompany && !folderNameOf(company) ? "Pick a company, or type a new company's name." : null);
 
   const title = $derived(
     askCompany
       ? question?.what === "loose"
         ? "Which company are these files from?"
-        : question?.what === "folder" && !question.folderName
+        : unplaced > 1
           ? "Which company are these folders from?"
           : "Which company is this folder from?"
       : "Which company folders should go in?"
@@ -138,11 +148,11 @@
     askCompany
       ? question?.what === "loose"
         ? `${plural(fileCount, "file")} in no company folder.`
-        : question?.what === "folder"
-          ? question.folderName
+        : unplaced > 1
+          ? "Banhall cannot tell which company these folders belong to."
+          : question?.what === "folder" && question.folderName
             ? `Banhall cannot tell which company "${question.folderName}" belongs to. If it is a new company's own folder, pick "${question.folderName}".`
-            : "Banhall cannot tell which company these folders belong to."
-          : `The folder you picked sits inside a company's folder (${roots.find((root) => root.kind === "year" || root.kind === "stage")?.name ?? ""}).`
+            : `The folder you picked sits inside a company's folder (${roots.find((root) => root.kind === "year" || root.kind === "stage")?.name ?? ""}).`
       : `${formatCount(tickedCount)} of ${plural(companyTotal, "company folder")} ticked.`
   );
 

@@ -203,15 +203,23 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
 500 GB laptop. A run, on both platforms:
 
 1. Walk the roots (names, sizes, dates; nothing is opened). Files left out
-   by the walk (type, junk, folders named like `excludeFolders`, empty, too
-   large) go on the skip list.
+   by the walk (type, junk, company folders named like `excludeFolders`,
+   empty, too large) go on the skip list.
 2. Drop files already in the resume log `upload-done-<hash of server
    URL>.txt` with the same path, size and mtime (outcomes added, here,
    in_deleted, refused). "refused" is written only for a lasting reason
    (type, size, junk, empty, path, path_taken); a passing one (missing,
    not_this_batch, in_use, bytes_missing, hash) is tried again next run. One file per server URL, same name on both
    platforms (`Get-ResumeLogName` / `resume_log_name`); a torn last line is
-   ignored.
+   ignored, and so is the byte-order mark Windows PowerShell 5.1 writes.
+   Files whose only logged outcome is "added" are then asked about again
+   (`Split-ResumedEntries` / `recheck_added`, `/ingestion/check`, 500 a
+   call, no bytes) before the count and the "all or test" question: a
+   server that failed to read one answers "changed" or "new", and it goes
+   back into the files to send. "here" and "in_deleted" are appended to the
+   resume log, so later runs skip them without asking. When the check
+   fails (no connection, 404 from an older server, 503), they stay skipped
+   and only the log notes it (`RECHECK`).
 3. `POST /ingestion/check`, 500 files a call, path + size + mtime, no hash.
    "here" is never opened, so OneDrive never hydrates it. "in_deleted" is
    listed (put it back from Deleted in the app). A 404 on the first call
@@ -268,8 +276,9 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
      3) stop the run as `stalled`. curl has connect, stall and total limits.
    - The resume log skips a file without a check only while path, size and
      mtime all match (`drop_resumed` on the Mac). A changed file is asked
-     about again; an unchanged file whose server read failed later is not
-     (see the server's answer for failed rows).
+     about again. Since fix round 3 an unchanged file logged only as
+     "added" is asked about again too (step 2), so a failed server read is
+     sent again.
    - Mac only: the walk forks nothing per file (20,000 files in about 14 s),
      reads names NUL separated, lists a name with a tab or line break as an
      `unreadable` skip, hashes from stdin (backslash and leading-dash
@@ -277,6 +286,20 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
      decodes `\uXXXX` in answers, cuts a skip detail before escaping it,
      reads CRLF and rejects run-together lines in the resume and skips
      files, and remembers skips only when the answer has `recorded`.
+
+9. Fix round 3 (2026-12-11):
+   - Mac: a name with any control character (a macOS "Icon\r") or broken
+     UTF-8 is an `unreadable` skip, never sent, so `/ingestion/check` gets
+     valid JSON; a tab or line break anywhere in the full path (the chosen
+     folder too) is caught. A lock pid of 0 or of this shell is taken over.
+     The stall stop is checked after each wave of `PARALLEL` reads, and what
+     was already uploaded is still staged before the run stops. A walk
+     error on the chosen folder itself keeps a path.
+   - Both: a run that finds nothing to send still writes
+     `skipped-files.csv`. Windows: an upload that runs out of time on its
+     last try still frees the OneDrive space it used, the closing count of
+     unopened folders follows the company pick, and skips count as sent
+     only when the answer has `recorded` (as on the Mac).
 
 Windows only:
 - `freeUpSpace` (default on): after a file that was online-only at walk time
@@ -292,8 +315,12 @@ Windows only:
 Both: `excludeFolders` in the config (comma list, or `"none"`); the default
 is `template, potential, archive` (`potential` covers "Potential client
 engagement" without catching a company's "Engagement letters"). Matching is
-on folder segments below the chosen folder, any case; choosing an Archive
-folder on purpose still sends it. The Mac `save_root` keeps
+on the company folder only, any case, as on the Import page's company
+checklist: the first folder below an Applications folder
+(`Get-ExcludedFolderMatch` / `find_excluded_folder`, given the root
+prefix). Folders inside a company are always sent, so a company's own
+"Archive" of past PDs is sent. When the chosen folder is a company or a
+folder inside one (the prefix is not empty), nothing is left out by name. The Mac `save_root` keeps
 `excludeFolders`, `parallel` and `freeUpSpace` when it rewrites the config.
 
 File rules: `Get-AllowedExtensions`, `Get-LargeUploadExtensions` and

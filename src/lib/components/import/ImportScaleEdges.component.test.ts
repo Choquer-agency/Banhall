@@ -633,7 +633,8 @@ describe("pick dialog: company folder checklist at 1, 2 and 344 companies", () =
     input.focus();
     await userEvent.type(input, "Company 287");
     await expect.element(page.getByRole("option", { name: "Company 287 Inc" })).toBeVisible();
-    await userEvent.keyboard("{ArrowDown}{Enter}");
+    // The first match is highlighted; ArrowDown now reaches the "+ Add" option after it (B-P13), ArrowUp comes back.
+    await userEvent.keyboard("{ArrowDown}{ArrowUp}{Enter}");
     await expect.poll(() => input.value).toBe("Company 287 Inc");
     await userEvent.click(one("[data-import-pick-done]")!);
     expect(done).toHaveBeenCalledWith({
@@ -673,7 +674,8 @@ describe("pick dialog: Which company is this folder from?", () => {
     const input = one('[data-testid="import-pick-dialog"] input[aria-label="Company"]') as HTMLInputElement;
     await userEvent.click(input);
     await userEvent.type(input, "  Briarwood Foundry  ");
-    await userEvent.click(page.getByRole("button", { name: /Add .*Briarwood Foundry/ }));
+    // "+ Add" is an option of the list (B-P13), so the arrow keys reach it too.
+    await userEvent.click(page.getByRole("option", { name: /Add .*Briarwood Foundry/ }));
     await expect.poll(() => input.value).toBe("Briarwood Foundry");
     await userEvent.click(one("[data-import-pick-done]")!);
     expect(done).toHaveBeenCalledWith({

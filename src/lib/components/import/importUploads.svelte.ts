@@ -334,6 +334,8 @@ export class ImportUploads {
   async #clearIfDone(batchId: Id<"importBatches">) {
     if (this.#storeBatch !== batchId) return;
     if (this.failedBatches.some((entry) => entry.batchId === batchId)) return;
+    // A look-up of the kept run started before must not bring its offer back.
+    this.#loadGeneration += 1;
     this.#storeBatch = null;
     this.saved = null;
     await this.#store?.clear();
@@ -393,6 +395,8 @@ export class ImportUploads {
           if (!(await reopened(deps, batchId))) {
             batchId = await deps.startBatch({ toSend: entry.files.length, alreadyHere: 0 });
             if (this.#storeBatch === entry.batchId) {
+              // The kept run changes hands: a look-up of it started before is stale.
+              this.#loadGeneration += 1;
               this.#storeBatch = batchId;
               await this.#store?.update({ batchId, updatedAt: Date.now() }, []);
             }
@@ -405,9 +409,13 @@ export class ImportUploads {
           this.#keepFailed(entry.batchId, []);
           const { files, stale, replaced } = await this.#refresh(entry);
           // A file taken fresh may have a new size or last change, so a new key in the kept
-          // run: its old entry is finished with, or Resume would offer it for ever.
+          // run: its old entry is finished with (or Resume would offer it for ever), and in
+          // the same write the new one is still to send (or a crash now would lose it).
           if (replaced.length > 0 && this.#store && this.#storeBatch === batchId) {
-            await this.#store.update({ updatedAt: Date.now() }, replaced.map((file) => savedOf(file, "done")));
+            await this.#store.update(
+              { updatedAt: Date.now() },
+              replaced.flatMap(({ before, after }) => [savedOf(before, "done"), savedOf(after, "pending")])
+            );
           }
           const before = this.skips.length;
           await this.#send(deps, batchId, files, callbacks, { handle: entry.handle ?? null, stale });
@@ -430,18 +438,20 @@ export class ImportUploads {
    * path it had in the pick. `stale`: the ones that could not be (no folder
    * kept, no permission, or no longer there), sent with the File held.
    */
-  async #refresh(entry: FailedBatch): Promise<{ files: PlannedFile[]; stale: Set<PlannedFile>; replaced: PlannedFile[] }> {
+  async #refresh(
+    entry: FailedBatch
+  ): Promise<{ files: PlannedFile[]; stale: Set<PlannedFile>; replaced: Array<{ before: PlannedFile; after: PlannedFile }> }> {
     const stale = new Set<PlannedFile>();
     const handle = entry.handle ?? null;
     const readable = handle ? await mayReadFolder(handle) : false;
     const files: PlannedFile[] = [];
-    /** The files as they were held, where the fresh one differs in size or last change. */
-    const replaced: PlannedFile[] = [];
+    /** The files as they were held and as taken fresh, where the fresh one differs in size or last change. */
+    const replaced: Array<{ before: PlannedFile; after: PlannedFile }> = [];
     for (const file of entry.files) {
       const fresh = readable && handle ? await freshFile(handle, file.from ?? file.path) : null;
       const next = fresh ? { ...file, file: fresh } : file;
       if (!fresh) stale.add(next);
-      else if (fresh.size !== file.file.size || fresh.lastModified !== file.file.lastModified) replaced.push(file);
+      else if (fresh.size !== file.file.size || fresh.lastModified !== file.file.lastModified) replaced.push({ before: file, after: next });
       files.push(next);
     }
     return { files, stale, replaced };
@@ -460,17 +470,22 @@ export class ImportUploads {
     let began = false;
     try {
       let files = [...input.files];
+      let skips = [...(input.skips ?? [])];
       let batchId: Id<"importBatches"> | null = null;
       const kept = input.resume ? await store.load() : null;
       if (kept) {
         const done = doneKeys(kept.files);
         files = files.filter((entry) => !done.has(fileKey({ path: entry.path, size: entry.file.size, lastModified: entry.file.lastModified })));
+        // A file this run finished that cannot be opened now (open in Word) is in already: not listed as not taken in.
+        const toDo = new Set(kept.files.filter(stillToDo).map((file) => file.path));
+        const finished = new Set(kept.files.filter((file) => !stillToDo(file) && !toDo.has(file.path)).map((file) => file.path));
+        skips = skips.filter((skip) => !finished.has(skip.path));
         batchId = (kept.run.batchId as Id<"importBatches"> | null) ?? null;
       }
       this.saved = null;
       this.batchId = null;
       this.alreadyHere = 0;
-      this.skips = [...(input.skips ?? [])];
+      this.skips = skips;
       if (files.length === 0 && this.skips.length === 0) {
         if (kept) await store.clear();
         this.batchId = earlier;

@@ -39,6 +39,7 @@ import { deleteStorageIfUnreferenced, FRESH_UPLOAD_MS, isStorageReferenced, uplo
 import {
   contextCompanyName,
   contextPath,
+  contextPlacesFile,
   extensionOf,
   INGEST_EXTENSIONS,
   isJunkPath,
@@ -6776,16 +6777,12 @@ export const markItemFailed = internalMutation({
 
 /**
  * Marks an in-flight file as not readable, with why; its batch counts it as
- * done. `pairing` "now" recomputes its pair group in this mutation; "later"
- * leaves it to the shared delayed recheck (schedulePairRecheck), for a
- * caller that fails many files in one mutation.
+ * done. Its pair group is left to the shared delayed recheck
+ * (schedulePairRecheck), never recomputed here: many reads can fail at
+ * once (a burst of bad files, the stuck-read sweep), and each recompute
+ * reads the whole group.
  */
-async function failRead(
-  ctx: MutationCtx,
-  item: Doc<"ingestionItems">,
-  error: string,
-  pairing: "now" | "later" = "now"
-) {
+async function failRead(ctx: MutationCtx, item: Doc<"ingestionItems">, error: string) {
   const { after } = await patchItem(ctx, item, {
     ...(await finishBatchRead(ctx, item, true)),
     status: "failed",
@@ -6797,8 +6794,7 @@ async function failRead(
   });
   // Failure changes the group's live membership: a failed lone PD must
   // surface the transcript's missing_pd gap, and vice versa.
-  if (pairing === "later") await schedulePairRecheck(ctx, [after.pairGroupKey, item.pairGroupKey]);
-  else await recomputeGroups(ctx, [after.pairGroupKey, item.pairGroupKey], ONE_ROW);
+  await schedulePairRecheck(ctx, [after.pairGroupKey, item.pairGroupKey]);
 }
 
 // ─── Reads that stopped (2026-12-10, Import at real scale) ─────────────────
@@ -6857,7 +6853,7 @@ export const reapStuckReads = internalMutation({
         await ctx.db.patch(item._id, { readRetriedAt: now, updatedAt: now });
         await scheduleRead(ctx, item._id, fixed * STAGED_PDF_SPACING_MS);
       } else {
-        await failRead(ctx, item, READING_STOPPED, "later");
+        await failRead(ctx, item, READING_STOPPED);
       }
     }
     if (fixed >= READ_SWEEP_FIXES) await ctx.scheduler.runAfter(0, internal.ingestion.reapStuckReads, {});
@@ -7255,11 +7251,14 @@ async function stageOne(ctx: MutationCtx, source: StageSource, file: StageFile, 
     if (ownUpload) await ctx.storage.delete(storageId);
     return { path: file.path, outcome: "in_deleted", itemId: existing._id };
   }
-  // The page sending the same bytes again with no context (a second drop
-  // of a loose file) keeps the path the row was staged under, so the
-  // company and year an earlier drop gave are not lost.
+  // The page sending the same bytes again with no company or year (a
+  // second drop of a loose file, a context with only a category or blank
+  // names) keeps the path the row was staged under, so the company and year
+  // an earlier drop gave are not lost.
   const storedPath =
-    source.via === "page" && !file.context && existing && existing.contentHash === hash ? existing.path : effectivePath;
+    source.via === "page" && !contextPlacesFile(file.context) && existing && existing.contentHash === hash
+      ? existing.path
+      : effectivePath;
   const fields = {
     ...uploadUpsertFields(storedPath, stored.size, file.lastModifiedAt, hash),
     driveItemId: key,

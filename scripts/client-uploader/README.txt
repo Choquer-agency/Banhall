@@ -46,7 +46,9 @@ How to run it
   4. It shows one progress line: files sent, how much data, and about how
      long is left. You can close the window or press Ctrl+C at any time.
      Run it again later and it carries on where it stopped: files already
-     finished are skipped without asking Banhall again.
+     finished are skipped without sending them again. It asks Banhall once
+     more about files it sent in an earlier run (names, sizes and dates
+     only), and sends again any file Banhall could not use.
   5. When it finishes, it prints a summary: how many files were added, how
      many Banhall already had, and how many were not taken in, with the
      reason for each.
@@ -66,21 +68,24 @@ Files not taken in
     - reading the file took over 10 minutes, for example while OneDrive is
       paused (tried again on the next run). When several files in a row do
       this, the run stops and asks you to check OneDrive first.
-    - on a Mac, a file whose name has a tab or a line break in it: rename it
-      and run again
+    - on a Mac, a file whose name has a tab, a line break or another
+      character Banhall cannot read in it: rename it and run again
     - refused by Banhall, with Banhall's reason (a reason that can pass,
       such as a file still being saved, is tried again on the next run)
     - deleted or rejected earlier in Banhall: put it back from Deleted in
       the app instead of sending it again
 
 Folders left out
-  Folders whose name contains "template", "potential" or "archive" are left
-  out (for example "Client Template", "Potential client engagement",
-  "Archive 2019"). To change that, open uploader-config.json in Notepad or
-  TextEdit and add a line such as
+  Company folders (the folders directly inside your Applications folder)
+  whose name contains "template", "potential" or "archive" are left out,
+  for example "Client Template" or "Potential client engagement". Folders
+  inside a company are always sent, so a company's own "Archive" folder of
+  past PDs is sent. To change the list, open uploader-config.json in
+  Notepad or TextEdit and add a line such as
     "excludeFolders": "template, archive",
   or  "excludeFolders": "none",  to send every folder.
-  Choosing an "Archive" folder on purpose still sends what is inside it.
+  When you choose one company folder (or a folder inside one), nothing in
+  it is left out by name, even when the company is called "Archive".
 
 Disk space (Windows, OneDrive "online only" files)
   When a file was online-only before the run, the uploader has to download

@@ -317,8 +317,12 @@
   async function takeIn(files: IntakeFile[], source: PickSource = {}) {
     const { files: clean } = cleanIntake(files);
     if (clean.length === 0) {
-      // Nothing could be opened: still say which folders and files were not.
-      if (source.walkSkips?.length && !source.resume) send([], null, null, source);
+      // Nothing could be opened: still say which folders and files were not
+      // (on Resume too, or the kept run would end without a word about them).
+      if (!source.walkSkips?.length) return;
+      const plan = source.resume ? importUploads.saved?.plan : undefined;
+      const roots: PickRoot[] = plan ? plan.roots.map((root) => ({ ...root, files: [] })) : [];
+      send(roots, checklistFromSaved(plan?.checklist), plan?.answer ?? null, source);
       return;
     }
     const read = readPick(clean, await (source.known ?? knownCompanies(topFolders(clean))));
@@ -341,12 +345,15 @@
   function send(roots: PickRoot[], checklist: ChecklistAnswer | null, answer: CompanyAnswer | null, source: PickSource) {
     const { files: planned, excluded } = planPick(roots, checklist, answer);
     const sorted = sortIntake(planned);
+    // On Resume the files left out were listed by the first run; what the walk
+    // could not open this time is listed again (the server keeps one row per path).
+    const walkSkips = planWalkSkips(roots, checklist, source.walkSkips ?? []);
     const skips: SkipEntry[] = source.resume
-      ? []
+      ? walkSkips
       : [
           ...sorted.skips,
           ...excluded.map((entry) => ({ path: entry.path, size: entry.file.size, reason: "excluded_folder" as const })),
-          ...planWalkSkips(roots, checklist, source.walkSkips ?? []),
+          ...walkSkips,
         ];
     if (sorted.add.length === 0 && skips.length === 0) return;
     const left = source.resume ? null : leftOutText(sorted.leftOut);

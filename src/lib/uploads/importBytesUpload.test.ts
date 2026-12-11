@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
-import { readFileOnce, retryDelayMs, UnreadableFileError, uploadBytes, UPLOAD_TRIES } from "./originalUpload";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileOnce, retryDelayMs, UnreadableFileError, uploadBytes, uploadDeadlineMs, UPLOAD_TRIES } from "./originalUpload";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /** Import uploads (2026-12-10): bytes read once, sent as a Blob, tried again after 1 s, 3 s and 9 s. */
 describe("uploadBytes", () => {
@@ -69,5 +73,52 @@ describe("retryDelayMs and readFileOnce", () => {
     const broken = { arrayBuffer: () => Promise.reject(new DOMException("NotReadableError")) } as unknown as Blob;
     await expect(readFileOnce(broken)).rejects.toBeInstanceOf(UnreadableFileError);
     expect(new Uint8Array(await readFileOnce(new Blob([new Uint8Array([7])])))).toEqual(new Uint8Array([7]));
+  });
+});
+
+/** FR-1 (2026-12-11): one try's deadline grows with the file, so a 50 MB PDF on a slow connection can finish. */
+describe("uploadDeadlineMs and a big file's upload", () => {
+  const MB = 1024 * 1024;
+
+  it("allows 120 s for a small file and the time a 50 KB a second connection needs for a big one", () => {
+    expect(uploadDeadlineMs(0)).toBe(120_000);
+    expect(uploadDeadlineMs(Number.NaN)).toBe(120_000);
+    expect(uploadDeadlineMs(1 * MB)).toBe(120_000);
+    expect(uploadDeadlineMs(6 * MB)).toBe(122_880);
+    // 50 MB at 50 KB a second: 1,024 s, about 17 minutes.
+    expect(uploadDeadlineMs(50 * MB)).toBe(1_024_000);
+  });
+
+  /** A fetch that answers after `ms`, and stops when its signal aborts (as the browser's does). */
+  function slowFetch(ms: number) {
+    return vi.fn<typeof globalThis.fetch>(
+      (_url, init) =>
+        new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(Response.json({ storageId: "storage-big" })), ms);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        })
+    );
+  }
+
+  it("lets a 50 MB upload that takes 10 minutes finish on its first try", async () => {
+    vi.useFakeTimers();
+    // Only its size is read here; the stand-in keeps 50 MB out of memory.
+    const big = { size: 50 * MB, type: "application/pdf" } as Blob;
+    const fetch = slowFetch(600_000);
+    const promise = uploadBytes({ body: big, nextUrl: async () => "https://upload.test/big", fetch, tries: 1 });
+    await vi.advanceTimersByTimeAsync(600_000);
+    await expect(promise).resolves.toEqual({ ok: true, storageId: "storage-big" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("still stops a small file's try after 120 s", async () => {
+    vi.useFakeTimers();
+    const small = new Blob([new Uint8Array([1, 2, 3])], { type: "application/pdf" });
+    const promise = uploadBytes({ body: small, nextUrl: async () => "https://upload.test/small", fetch: slowFetch(600_000), tries: 1 });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await expect(promise).resolves.toEqual({ ok: false, reason: "The upload took too long." });
   });
 });

@@ -410,7 +410,7 @@ foreach ($r in $roots) {
     foreach ($f in $scan.Candidates) {
         $relLocal = ($f.FullName.Substring($r.Length).TrimStart("\", "/") -replace "\\", "/")
         $rel = $prefix + $relLocal
-        $leftOut = Get-ExcludedFolderMatch $relLocal $excludeFolders
+        $leftOut = Get-ExcludedFolderMatch $relLocal $excludeFolders $prefix
         if ($leftOut) {
             if ($seenRel.Add($rel)) { $excludedCount++; Add-Skip $rel $f.Length "excluded_folder" "folder: $leftOut" }
             continue
@@ -450,7 +450,7 @@ if ($walkErrorCount -gt 0) {
     Write-Log ("WARN`t" + $note)
 }
 if ($excludedCount -gt 0) {
-    $note = "Left out: $excludedCount file(s) in folders whose name contains $($excludeFolders -join ', '). To send them, change ""excludeFolders"" in uploader-config.json."
+    $note = "Left out: $excludedCount file(s) in company folders whose name contains $($excludeFolders -join ', '). To send them, change ""excludeFolders"" in uploader-config.json."
     Write-Host ("  " + $note)
     Write-Log ("EXCLUDED`t" + $note)
 }
@@ -500,6 +500,9 @@ if (@($entries).Count -eq 0) {
     } else {
         Write-Host "Could not write upload-log.txt next to the script - send a screenshot of this window instead." -ForegroundColor Yellow
     }
+    # The files left out are listed even when none is left to send: the
+    # warning above already points at skipped-files.csv for unreadable folders.
+    if ((Write-SkipList) -and $walkErrorCount -eq 0) { Write-Host "Files not taken in are listed in $skipListPath" }
     Read-Host "Nothing to upload. Press Enter to close"
     exit 0
 }
@@ -530,6 +533,9 @@ if ($companies.Count -gt 1) {
             # Files left out in company folders that were not picked are not
             # part of this run: not listed, not sent to Banhall.
             $script:skips = Select-SkipsForCompanies $script:skips $keep
+            # The closing count of folders that could not be opened follows
+            # the pick too: only walk errors carry "unreadable" this early.
+            $walkErrorCount = @($script:skips | Where-Object { $_.Reason -eq "unreadable" }).Count
             Write-Host ("Sending {0} file(s) from {1} company folder(s)." -f @($entries).Count, $keep.Count)
         }
     }
@@ -540,9 +546,42 @@ if ($companies.Count -gt 1) {
 $resumeText = @()
 try { if (Test-Path -LiteralPath $resumePath) { $resumeText = @(Get-Content -LiteralPath $resumePath -Encoding UTF8) } } catch {}
 $doneKeys = Read-ResumeKeys $resumeText $appUrl
-$beforeResume = @($entries).Count
-$entries = @($entries | Where-Object { -not $doneKeys.Contains((Get-ResumeKey $_.Rel $_.Size $_.MtimeMs)) })
-$resumed = $beforeResume - @($entries).Count
+$addedKeys = $null
+if ($doneKeys.Count -gt 0) { $addedKeys = Read-ResumeKeys $resumeText $appUrl -addedOnly }
+$split = Split-ResumedEntries $entries $doneKeys $addedKeys
+$entries = $split.Keep
+$resumed = $split.Resumed
+# Asked again: a file the resume log has only as "added" was filed in an
+# earlier run, but Banhall may have failed to read it since. Banhall is asked
+# about those by path, size and date (no bytes read): "changed" or "new" go
+# back into the files to send, "here" and "in_deleted" are written to the
+# resume log so later runs skip them without asking. When Banhall cannot be
+# asked (no connection, or an older server), they stay skipped as before.
+if ($resumed -gt 0) {
+    $recheck = $split.Recheck
+    if ($recheck.Count -gt 0) {
+        $asked = Invoke-CheckFiles $appUrl $key $recheck $null
+        if ($asked.Mode -eq "new") {
+            $back = New-Object System.Collections.Generic.List[object]
+            foreach ($e in $recheck) {
+                $state = "$($asked.States[$e.Rel])"
+                if ($state -eq "changed" -or $state -eq "new") { $back.Add($e) }
+                elseif ($state -eq "here" -or $state -eq "in_deleted") { Add-Resume $e $state }
+            }
+            Save-Resume
+            if ($back.Count -gt 0) {
+                $entries = @(@($entries) + $back.ToArray() | Sort-Object Rel)
+                $resumed -= $back.Count
+                Write-Host ("Banhall could not use {0} file(s) sent in an earlier run, so they are sent again." -f $back.Count)
+                Write-Log ("RESEND`t{0} file(s) sent in an earlier run are sent again" -f $back.Count)
+            }
+        } else {
+            $why = "$($asked.Detail)"
+            if ($asked.Mode -eq "old") { $why = "older server" }
+            Write-Log ("RECHECK`tnot asked: " + $why)
+        }
+    }
+}
 if ($resumed -gt 0) { Write-Host ("{0} file(s) were finished in an earlier run and are skipped." -f $resumed) }
 
 # Empty and too-large files are listed, not sent.

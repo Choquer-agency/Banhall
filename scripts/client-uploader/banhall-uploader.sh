@@ -46,6 +46,33 @@ LOG_STARTED=0; LOG_WRITTEN=0
 SCAN_WALKED=0; SCAN_LINK=0; SCAN_TEMP=0; SCAN_DOTFILE=0; SCAN_EXTENSION=0; SCAN_ERRORS=0
 WALK_ERRORS=0; SKIP_REASON=""
 
+# The ASCII control characters (1 to 31 and 127), for a bracket pattern
+# ("*[\"$CNTRL_CHARS\"]*"): JSON may not carry them raw. Spelled out rather
+# than [[:cntrl:]], which in a UTF-8 locale also matches some accented text.
+CNTRL_CHARS="$(printf '\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037\177')"
+TAB_NAME_DETAIL="the name has a tab or a line break in it; rename it to send it"
+BAD_NAME_DETAIL="the name has a character Banhall cannot read (a control character or broken text); rename it to send it"
+
+# awk functions for names: utf8_ok(s) is 1 when s is valid UTF-8, and
+# utf8_shown(s) is s with every byte that is not part of a valid character
+# shown as "?". Byte-wise: run under LC_ALL=C.
+UTF8_AWK='
+  function utf8_strip(s) {
+    gsub(/[\302-\337][\200-\277]|\340[\240-\277][\200-\277]|[\341-\354\356\357][\200-\277][\200-\277]|\355[\200-\237][\200-\277]|\360[\220-\277][\200-\277][\200-\277]|[\361-\363][\200-\277][\200-\277][\200-\277]|\364[\200-\217][\200-\277][\200-\277]/, "", s)
+    return s
+  }
+  function utf8_ok(s) { return utf8_strip(s) !~ /[\200-\377]/ }
+  function utf8_shown(s,   out, c) {
+    out = ""
+    while (s != "") {
+      if (match(s, /^([\302-\337][\200-\277]|\340[\240-\277][\200-\277]|[\341-\354\356\357][\200-\277][\200-\277]|\355[\200-\237][\200-\277]|\360[\220-\277][\200-\277][\200-\277]|[\361-\363][\200-\277][\200-\277][\200-\277]|\364[\200-\217][\200-\277][\200-\277])/)) {
+        out = out substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1); continue }
+      c = substr(s, 1, 1); s = substr(s, 2)
+      out = out ((c ~ /[\200-\377]/) ? "?" : c)
+    }
+    return out
+  }'
+
 pause_exit() { echo ""; read -r -p "Press Enter to close " _; exit "${1:-0}"; }
 
 # Our own controlled config format — simple key extraction is fine here.
@@ -389,8 +416,12 @@ walk_error_skips() {
       root = ENVIRON["ROOT"]; sub(/\/+$/, "", root)
       rel = line
       if (index(line, root "/") == 1) rel = ENVIRON["PREFIX"] substr(line, length(root) + 2)
-      else if (line == root) rel = ENVIRON["PREFIX"]
-      gsub(/\t/, " ", rel); gsub(/\t/, " ", why)
+      else if (line == root) {
+        # The chosen folder itself: its prefix, or its full path when it is
+        # the Applications folder (an empty path is no path at all).
+        rel = ENVIRON["PREFIX"]; sub(/\/+$/, "", rel)
+        if (rel == "") rel = line }
+      gsub(/[\001-\037\177]/, " ", rel); gsub(/[\001-\037\177]/, " ", why)
       printf "%s\t-\tunreadable\tfolder could not be opened (%s)\n", rel, why }'
 }
 
@@ -407,7 +438,7 @@ walk_error_skips() {
 # skip instead (the path shows a space in its place). A folder find cannot
 # open is listed too (reason unreadable), and counted in WALK_ERRORS.
 collect_candidates() {
-  local root="$1" prefix="$2" f rel_local name errfile is_link code ext
+  local root="$1" prefix="$2" f rel_local name errfile is_link code ext bad
   SCAN_WALKED=0; SCAN_LINK=0; SCAN_TEMP=0; SCAN_DOTFILE=0; SCAN_EXTENSION=0; SCAN_ERRORS=0
   : > "$EXTLIST"
   errfile="$(mktemp)"
@@ -417,16 +448,24 @@ collect_candidates() {
     rel_local="${f#"$root"/}"
     name="${f##*/}"
     case "$name" in ?*.*) ext=".${name##*.}" ;; *) ext="(none)" ;; esac
-    case "$ext" in *$'\t'*|*$'\n'*) ext="(none)" ;; esac
+    case "$ext" in *["$CNTRL_CHARS"]*) ext="(none)" ;; esac
     printf '%s\n' "$ext" >> "$EXTLIST"
-    case "$rel_local" in
-      *$'\t'*|*$'\n'*)
-        if [ -n "${SKIPLIST:-}" ]; then
-          rel_local="${rel_local//$'\t'/ }"; rel_local="${rel_local//$'\n'/ }"
-          printf '%s\t-\tunreadable\tthe name has a tab or a line break in it; rename it to send it\n' "$prefix$rel_local" >> "$SKIPLIST"
-        fi
-        continue ;;
+    # A tab or line break anywhere in the full path splits the tab-separated
+    # lists; any other control character in the path sent (a macOS "Icon\r")
+    # is not allowed in JSON. Either way the file is listed, not sent.
+    bad=""
+    case "$f$prefix" in
+      *$'\t'*|*$'\n'*) bad="$TAB_NAME_DETAIL" ;;
+      *) case "$prefix$rel_local" in *["$CNTRL_CHARS"]*) bad="$BAD_NAME_DETAIL" ;; esac ;;
     esac
+    if [ -n "$bad" ]; then
+      if [ -n "${SKIPLIST:-}" ]; then
+        rel_local="$prefix$rel_local"
+        rel_local="${rel_local//["$CNTRL_CHARS"]/ }"
+        printf '%s\t-\tunreadable\t%s\n' "$rel_local" "$bad" >> "$SKIPLIST"
+      fi
+      continue
+    fi
     if [ -L "$f" ]; then is_link=1; else is_link=0; fi
     find_skip_reason "$name" "$is_link"
     if [ -z "$SKIP_REASON" ]; then
@@ -440,7 +479,7 @@ collect_candidates() {
       *)
         # Folders left out by name (template, archive, ...): listed, not sent.
         EXCLUDED_HIT=""
-        [ -z "$EXCLUDE_FOLDERS" ] || find_excluded_folder "$rel_local" "$EXCLUDE_FOLDERS"
+        [ -z "$EXCLUDE_FOLDERS" ] || find_excluded_folder "$rel_local" "$EXCLUDE_FOLDERS" "$prefix"
         if [ -n "$EXCLUDED_HIT" ]; then
           EXCLUDED_COUNT=$((EXCLUDED_COUNT + 1))
           [ -z "${SKIPLIST:-}" ] || printf '%s\t-\texcluded_folder\tfolder: %s\n' "$prefix$rel_local" "$EXCLUDED_HIT" >> "$SKIPLIST"
@@ -458,6 +497,15 @@ collect_candidates() {
   done < <(find "$root" \( -type f -o -type l \) -print0 2>"$errfile")
   # One pass for the whole walk, not two forks per file.
   LC_ALL=C tr '[:upper:]' '[:lower:]' < "$EXTLIST" > "$EXTLIST.lower" && mv "$EXTLIST.lower" "$EXTLIST"
+  # A name that is not valid UTF-8 (a file copied from an old disk or a
+  # Windows share) cannot be sent as the JSON text Banhall reads: listed, not
+  # sent, with each broken byte shown as "?".
+  if [ -s "$FILELIST" ]; then
+    LC_ALL=C awk -F'\t' -v skips="${SKIPLIST:-}" -v detail="$BAD_NAME_DETAIL" "$UTF8_AWK"'
+      { if ($1 !~ /[\200-\377]/ || utf8_ok($1)) { print; next }
+        if (skips != "") printf "%s\t-\tunreadable\t%s\n", utf8_shown($1), detail >> skips }' \
+      "$FILELIST" > "$FILELIST.utf8" && mv "$FILELIST.utf8" "$FILELIST"
+  fi
   SCAN_ERRORS="$(awk 'END { print NR }' "$errfile")"
   if [ "$SCAN_ERRORS" -gt 0 ]; then
     WALK_ERRORS=$((${WALK_ERRORS:-0} + SCAN_ERRORS))
@@ -716,36 +764,37 @@ content_type_for() {
   esac
 }
 
-# The folder below the chosen one (in $1, a path relative to it) whose name
-# contains one of the comma-separated patterns in $2, any case; empty when
-# none. Folder segments only: a file named "archive notes.docx" is kept.
-# Pure bash (no forks): it runs once per file.
+# The company folder of $1 (a path relative to the chosen folder) when its
+# name contains one of the comma-separated patterns in $2, any case; empty
+# when not. Only the company folder counts, as on the Import page's company
+# checklist: the folder directly under the Applications folder, so a
+# company's own "Archive" folder of past PDs is sent. $3 is the chosen
+# folder's prefix: when it is not empty, the chosen folder is a company (or a
+# folder inside one), and nothing inside it is left out by name. A loose
+# file has no company folder. Pure bash (no forks): it runs once per file.
 excluded_folder_match() {
-  find_excluded_folder "$1" "$2"
+  find_excluded_folder "$1" "$2" "${3:-}"
   printf '%s' "$EXCLUDED_HIT"
 }
 
 # The same, leaving the answer in EXCLUDED_HIT instead of printing it, so the
 # walk can call it once per file without a subshell.
 find_excluded_folder() {
-  local rel="$1" list="$2" dir seg pat hit="" restore_case="" restore_glob=""
+  local rel="$1" list="$2" seg pat hit="" restore_case="" restore_glob=""
   EXCLUDED_HIT=""
-  case "$rel" in */*) dir="${rel%/*}" ;; *) return 0 ;; esac
+  [ -z "${3:-}" ] || return 0
+  case "$rel" in */*) seg="${rel%%/*}" ;; *) return 0 ;; esac
+  [ -n "$seg" ] || return 0
   shopt -q nocasematch || { shopt -s nocasematch; restore_case=1; }
-  # The unquoted splits below would glob-expand a folder like "[a]rchive"
+  # The unquoted split below would glob-expand a pattern like "[a]rchive"
   # against the working directory: globbing off, restored after.
   case $- in *f*) ;; *) set -f; restore_glob=1 ;; esac
-  local IFS='/'
-  for seg in $dir; do
-    [ -n "$seg" ] || continue
-    IFS=','
-    for pat in $list; do
-      pat="${pat#"${pat%%[![:space:]]*}"}"; pat="${pat%"${pat##*[![:space:]]}"}"
-      [ -n "$pat" ] || continue
-      [ "$pat" = "none" ] && continue
-      if [[ "$seg" == *"$pat"* ]]; then hit="$seg"; break 2; fi
-    done
-    IFS='/'
+  local IFS=','
+  for pat in $list; do
+    pat="${pat#"${pat%%[![:space:]]*}"}"; pat="${pat%"${pat##*[![:space:]]}"}"
+    [ -n "$pat" ] || continue
+    [ "$pat" = "none" ] && continue
+    if [[ "$seg" == *"$pat"* ]]; then hit="$seg"; break; fi
   done
   [ -z "$restore_case" ] || shopt -u nocasematch
   [ -z "$restore_glob" ] || set +f
@@ -900,13 +949,18 @@ resume_line() {
 # finished file in the resume log $1 for server $2. A torn last line is
 # ignored, and so is a line a crash ran into the next one: the server field
 # must follow the outcome directly. A Windows line end (the same kit run on
-# both) is fine. Finished: added, here, in_deleted, refused (written only for
-# a lasting reason, see is_lasting_refusal).
+# both) is fine, and so is the byte-order mark Windows PowerShell 5.1 puts at
+# the start of a file it makes. Finished: added, here, in_deleted, refused
+# (written only for a lasting reason, see is_lasting_refusal).
+# With $3 = "added", only the files whose one outcome so far is "added": filed
+# in an earlier run, but Banhall may have failed to read them since, so the
+# run asks about them again (see "Asked again" below).
 resume_keys() {
   [ -f "$1" ] || return 0
   local want
   want="\"server\":\"$(json_escape "$2")\"}"
-  LC_ALL=C awk -v want="$want" '
+  LC_ALL=C awk -v want="$want" -v only="${3:-}" '
+    NR == 1 { sub(/^\357\273\277/, "") }
     { sub(/\r$/, "") }
     index($0, "{\"path\":\"") == 1 && substr($0, length($0) - length(want) + 1) == want {
       rest = substr($0, 10)
@@ -915,9 +969,13 @@ resume_keys() {
       tail = substr(rest, j)
       if (match(tail, /^","size":[0-9]+,"mtime":-?[0-9]+,"outcome":"(added|here|in_deleted|refused)",/) && substr(tail, RLENGTH + 1) == want) {
         split(substr(tail, 1, RLENGTH - 1), parts, /[:,]/)
-        printf "%s\t%s\t%s\n", p, parts[3], parts[5]
+        k = p "\t" parts[3] "\t" parts[5]
+        if (only != "added") { print k; next }
+        if (parts[7] != "\"added\"") { final[k] = 1; next }
+        if (!(k in seen)) { seen[k] = 1; order[++n] = k }
       }
-    }' "$1"
+    }
+    END { for (i = 1; i <= n; i++) if (!(order[i] in final)) print order[i] }' "$1"
 }
 
 # A refusal from /ingestion/stage that sending again would not change: the
@@ -932,12 +990,13 @@ is_lasting_refusal() {
 
 # "path<tab>reason" (path JSON-escaped, as written) for every skip in the
 # remembered-skips file $1 for server $2. Torn, run-together and Windows
-# line ends are read as in resume_keys.
+# line ends, and a byte-order mark, are read as in resume_keys.
 sent_skip_keys() {
   [ -f "$1" ] || return 0
   local want
   want="\"server\":\"$(json_escape "$2")\"}"
   LC_ALL=C awk -v want="$want" '
+    NR == 1 { sub(/^\357\273\277/, "") }
     { sub(/\r$/, "") }
     index($0, "{\"path\":\"") == 1 && substr($0, length($0) - length(want) + 1) == want {
       rest = substr($0, 10)
@@ -1162,6 +1221,11 @@ take_run_lock() {
   # A copy that made the folder a moment ago may not have written its id yet.
   if [ -z "$pid" ]; then sleep 1; pid="$(cat "$dir/pid" 2>/dev/null)"; fi
   case "$pid" in *[!0-9]*) pid="" ;; esac
+  # 0 is no process ("kill -0 0" asks this shell's own group, which always
+  # answers), and this shell's own id means the lock is this run's already.
+  # Too many digits is no process either (it would overflow the test).
+  [ "${#pid}" -le 9 ] || pid=""
+  if [ -n "$pid" ] && { [ "$pid" -eq 0 ] || [ "$pid" -eq "$$" ]; }; then pid=""; fi
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
     cmd="$(ps -p "$pid" -o command= 2>/dev/null)"
     case "$cmd" in ""|*banhall-uploader*) return 1 ;; esac
@@ -1190,6 +1254,51 @@ drop_resumed() {
       (($1 "\t" $4 "\t" $5) in done) { n++; next }
       { print $2 "\t" $3 "\t" $4 "\t" $5 }
       END { print n + 0 > out }' "$1" -
+}
+
+# The opposite of drop_resumed: the lines of $2 (META) whose path, size and
+# date match a resume_keys line of $1, as META lines.
+resumed_rows() {
+  sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' < <(cut -f1 "$2") | paste - "$2" |
+    LC_ALL=C awk -F'\t' '
+      FILENAME == ARGV[1] { want[$1 "\t" $2 "\t" $3] = 1; next }
+      (($1 "\t" $4 "\t" $5) in want) { print $2 "\t" $3 "\t" $4 "\t" $5 }' "$1" -
+}
+
+# Asked again: a file the resume log has only as "added" was filed in an
+# earlier run, but Banhall may have failed to read it since. $1 holds those
+# files as META lines; Banhall is asked about them by path, size and date
+# (500 at a time, no bytes read). The ones it answers "changed" or "new" are
+# printed, to be sent again; "here" and "in_deleted" are written to the
+# resume log, so later runs skip them without asking. When Banhall cannot be
+# asked (no connection, or an older server without /ingestion/check), the
+# rest stay skipped as before: nothing printed, nothing lost.
+recheck_added() {
+  local part status
+  [ -s "$1" ] || return 0
+  rm -f "$WORK"/rck.*
+  split -a 4 -l 500 "$1" "$WORK/rck."
+  for part in "$WORK"/rck.*; do
+    [ -f "$part" ] || continue
+    cut -f1,3,4 "$part" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+      LC_ALL=C awk -F'\t' 'BEGIN { printf "{\"files\":[" }
+        { printf "%s{\"path\":\"%s\",\"size\":%s,\"mtime\":%s}", (NR > 1 ? "," : ""), $1, $2, $3 }
+        END { print "]}" }' > "$WORK/recheck.json"
+    status="$(api_post /ingestion/check "$WORK/recheck.json" "$WORK/recheck-resp.json")"
+    if [ "$status" != "200" ]; then
+      log_line "RECHECK	not asked: HTTP $status"
+      break
+    fi
+    json_results state "$WORK/recheck-resp.json" > "$WORK/recheck-answers.tsv"
+    join_answers "$WORK/recheck-answers.tsv" "$part" > "$WORK/recheck-states.tsv"
+    while IFS=$'\t' read -r REL FILE SIZE MTIME STATE; do
+      case "$STATE" in
+        here|in_deleted) resume_line "$REL" "$SIZE" "$MTIME" "$STATE" "$APP_URL" >> "$RESUME" 2>/dev/null ;;
+        changed|new) printf '%s\t%s\t%s\t%s\n' "$REL" "$FILE" "$SIZE" "$MTIME" ;;
+      esac
+    done < "$WORK/recheck-states.tsv"
+  done
+  rm -f "$WORK"/rck.*
 }
 
 # tests/run-tests.sh sources this file to call the functions above. Everything
@@ -1397,8 +1506,8 @@ if [ "$WALK_ERRORS" -gt 0 ]; then
   warn_line "$WALK_ERRORS folder(s) or file(s) could not be opened and are left out. They are listed in skipped-files.csv with the reason \"unreadable\"."
 fi
 if [ "$EXCLUDED_COUNT" -gt 0 ]; then
-  echo "  Left out: $EXCLUDED_COUNT file(s) in folders whose name contains $EXCLUDE_FOLDERS. To send them, change \"excludeFolders\" in uploader-config.json."
-  log_line "EXCLUDED	$EXCLUDED_COUNT file(s) in folders named like: $EXCLUDE_FOLDERS"
+  echo "  Left out: $EXCLUDED_COUNT file(s) in company folders whose name contains $EXCLUDE_FOLDERS. To send them, change \"excludeFolders\" in uploader-config.json."
+  log_line "EXCLUDED	$EXCLUDED_COUNT file(s) in company folders named like: $EXCLUDE_FOLDERS"
 fi
 
 # A root with no Applications folder above it whose files would arrive
@@ -1421,6 +1530,11 @@ if [ "$COUNT" -eq 0 ]; then
   else
     echo "Could not write upload-log.txt next to the script - send a screenshot of this window instead."
   fi
+  # The files left out are listed even when none is left to send: the
+  # warning above already points at skipped-files.csv for unreadable folders.
+  if write_skip_list && [ "$WALK_ERRORS" -eq 0 ]; then
+    echo "Files not taken in are listed in $SCRIPT_DIR/skipped-files.csv"
+  fi
   echo "Nothing to upload."
   pause_exit 0
 fi
@@ -1441,8 +1555,26 @@ RESUME="$SCRIPT_DIR/$(resume_log_name "$APP_URL")"
 SKIPS_DONE="$SCRIPT_DIR/$(skips_sent_name "$APP_URL")"
 resume_keys "$RESUME" "$APP_URL" > "$WORK/done.tsv"
 drop_resumed "$WORK/done.tsv" "$META" "$WORK/resumed.txt" > "$WORK/meta2.tsv"
-mv "$WORK/meta2.tsv" "$META"
 RESUMED="$(cat "$WORK/resumed.txt")"
+# Files logged only as "added" are asked about again (recheck_added): one
+# Banhall failed to read goes back into the files to send.
+if [ "$RESUMED" -gt 0 ]; then
+  resume_keys "$RESUME" "$APP_URL" added > "$WORK/added.tsv"
+  if [ -s "$WORK/added.tsv" ]; then
+    resumed_rows "$WORK/added.tsv" "$META" > "$WORK/recheck.tsv"
+    recheck_added "$WORK/recheck.tsv" > "$WORK/back.tsv"
+    BACK="$(wc -l < "$WORK/back.tsv" | tr -d ' ')"
+    if [ "$BACK" -gt 0 ]; then
+      cat "$WORK/back.tsv" >> "$WORK/meta2.tsv"
+      sort -t "$(printf '\t')" -k1,1 "$WORK/meta2.tsv" > "$WORK/meta3.tsv"
+      mv "$WORK/meta3.tsv" "$WORK/meta2.tsv"
+      RESUMED=$((RESUMED - BACK))
+      echo "Banhall could not use $BACK file(s) sent in an earlier run, so they are sent again."
+      log_line "RESEND	$BACK file(s) sent in an earlier run are sent again"
+    fi
+  fi
+fi
+mv "$WORK/meta2.tsv" "$META"
 [ "$RESUMED" -eq 0 ] || echo "$RESUMED file(s) were finished in an earlier run and are skipped."
 
 # Empty and too-large files are listed, not sent.
@@ -1578,42 +1710,48 @@ else
       [ "$status" = "200" ] || abort_run "$(abort_kind "$status")" "upload-url: HTTP $status"
       URLS=(); while IFS= read -r line; do URLS[${#URLS[@]}]="$line"; done < <(json_urls "$WORK/url-resp.json")
       [ "${#URLS[@]}" -ge "$#" ] || abort_run server "upload-url: too few links"
-      # Read and send up to PARALLEL files at once, each to its own link.
-      j=0; running=0
-      for k in "$@"; do
-        IFS=$'\t' read -r REL FILE SIZE MTIME <<< "${ROWS[$k]}"
-        upload_bytes "$FILE" "${URLS[$j]}" "$(content_type_for "$(ext_of "$REL")")" "$WORK/res.$k" </dev/null &
-        j=$((j + 1)); running=$((running + 1))
-        if [ "$running" -ge "$PARALLEL" ]; then wait; running=0; fi
+      # Read and send up to PARALLEL files at once (one wave), each to its
+      # own link, and read the wave's results before the next wave starts:
+      # a stall stops the run after one wave, not after the whole chunk.
+      PENDING=""; j=0
+      while [ "$#" -gt 0 ] && [ "$STALLS" -lt "$STALL_LIMIT" ]; do
+        WAVE=""; n=0
+        while [ "$#" -gt 0 ] && [ "$n" -lt "$PARALLEL" ]; do
+          k="$1"; shift
+          IFS=$'\t' read -r REL FILE SIZE MTIME <<< "${ROWS[$k]}"
+          upload_bytes "$FILE" "${URLS[$j]}" "$(content_type_for "$(ext_of "$REL")")" "$WORK/res.$k" </dev/null &
+          j=$((j + 1)); n=$((n + 1)); WAVE="$WAVE $k"
+        done
+        wait
+        for k in $WAVE; do
+          IFS=$'\t' read -r REL FILE SIZE MTIME <<< "${ROWS[$k]}"
+          IFS=$'\t' read -r kind hash rsize sid < "$WORK/res.$k"
+          case "$kind" in
+            ok)
+              STALLS=0
+              printf '%s\t%s\t%s\t%s\t%s\n' "$REL" "$rsize" "$MTIME" "$hash" "$sid" >> "$WORK/ok.tsv" ;;
+            unreadable|empty|too_large|read_failed)
+              # Not read, or changed since the walk: listed, not sent. Only a
+              # read that ran out of time carries a detail.
+              [ "$sid" != "-" ] || sid=""
+              [ "$kind" != "too_large" ] || SIZE="$rsize"
+              [ "$kind" != "read_failed" ] || STALLS=$((STALLS + 1))
+              printf '%s\t%s\t%s\t%s\n' "$REL" "$SIZE" "$kind" "$sid" >> "$SKIPLIST"
+              log_line "NOT_TAKEN	$REL	$kind"
+              DONE_FILES=$((DONE_FILES + 1)); DONE_BYTES=$((DONE_BYTES + SIZE)) ;;
+            *)
+              if [ "$round" -lt 3 ]; then PENDING="$PENDING $k"
+              else
+                printf '%s\t%s\tupload_failed\t%s\n' "$REL" "$SIZE" "$sid" >> "$SKIPLIST"
+                log_line "NOT_TAKEN	$REL	upload_failed	$sid"
+                DONE_FILES=$((DONE_FILES + 1)); DONE_BYTES=$((DONE_BYTES + SIZE))
+              fi ;;
+          esac
+          rm -f "$WORK/res.$k"
+        done
       done
-      wait
-      PENDING=""
-      for k in "$@"; do
-        IFS=$'\t' read -r REL FILE SIZE MTIME <<< "${ROWS[$k]}"
-        IFS=$'\t' read -r kind hash rsize sid < "$WORK/res.$k"
-        case "$kind" in
-          ok)
-            STALLS=0
-            printf '%s\t%s\t%s\t%s\t%s\n' "$REL" "$rsize" "$MTIME" "$hash" "$sid" >> "$WORK/ok.tsv" ;;
-          unreadable|empty|too_large|read_failed)
-            # Not read, or changed since the walk: listed, not sent. Only a
-            # read that ran out of time carries a detail.
-            [ "$sid" != "-" ] || sid=""
-            [ "$kind" != "too_large" ] || SIZE="$rsize"
-            [ "$kind" != "read_failed" ] || STALLS=$((STALLS + 1))
-            printf '%s\t%s\t%s\t%s\n' "$REL" "$SIZE" "$kind" "$sid" >> "$SKIPLIST"
-            log_line "NOT_TAKEN	$REL	$kind"
-            DONE_FILES=$((DONE_FILES + 1)); DONE_BYTES=$((DONE_BYTES + SIZE)) ;;
-          *)
-            if [ "$round" -lt 3 ]; then PENDING="$PENDING $k"
-            else
-              printf '%s\t%s\tupload_failed\t%s\n' "$REL" "$SIZE" "$sid" >> "$SKIPLIST"
-              log_line "NOT_TAKEN	$REL	upload_failed	$sid"
-              DONE_FILES=$((DONE_FILES + 1)); DONE_BYTES=$((DONE_BYTES + SIZE))
-            fi ;;
-        esac
-        rm -f "$WORK/res.$k"
-      done
+      # Stalled: what was uploaded is still filed below, then the run stops.
+      [ "$STALLS" -lt "$STALL_LIMIT" ] || break
     done
 
     # File what was sent, in one call.

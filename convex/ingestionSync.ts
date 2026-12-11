@@ -313,7 +313,7 @@ async function processBatches(
         groupKeys.add(item.pairGroupKey);
         processed++;
       } catch (err) {
-        // markItemFailed recomputes the group itself.
+        // markItemFailed schedules the group's delayed pair recheck itself.
         await ctx.runMutation(internal.ingestion.markItemFailed, {
           itemId: item._id,
           expectedContentHash: item.contentHash,
@@ -535,8 +535,9 @@ export const extractUploadedItem = internalAction({
       // other reads that finish in it meanwhile).
       await finishExtraction(ctx, item._id, item.storageId, bytes, item.name, item.contentHash);
     } catch (err) {
-      // markItemFailed recomputes the pair group itself, so a failed
-      // extraction still surfaces its gap (e.g. lone-PD missing_transcript).
+      // markItemFailed schedules the pair group's delayed recheck itself,
+      // so a failed extraction still surfaces its gap (e.g. lone-PD
+      // missing_transcript) a short while later.
       await ctx.runMutation(internal.ingestion.markItemFailed, {
         itemId: args.itemId,
         expectedContentHash: item.contentHash,

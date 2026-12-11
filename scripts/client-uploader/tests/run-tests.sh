@@ -729,30 +729,39 @@ case_scale_json_urls() {
 }
 check "scale json_urls reads the upload links" case_scale_json_urls
 
+# FR-2: only the company folder (directly under Applications) is left out by
+# name, as on the Import page's checklist; a company's own Archive is sent.
 case_scale_excluded() {
   (expect "template" "Client Template" "$(excluded_folder_match "Client Template/2026/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
-   expect "any case" "ARCHIVE 2019" "$(excluded_folder_match "Halden Foods/ARCHIVE 2019/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "any case" "ARCHIVE Clients" "$(excluded_folder_match "ARCHIVE Clients/2019/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "potential clients" "Potential client engagement" "$(excluded_folder_match "Potential client engagement/Northgate Labs/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "a company's own archive is sent" "" "$(excluded_folder_match "Halden Foods/ARCHIVE 2019/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "deeper template is sent" "" "$(excluded_folder_match "Halden Foods/2026 - Jul 31/Template/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
    expect "file name only" "" "$(excluded_folder_match "Halden Foods/2026/archive notes.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
    expect "engagement letters kept" "" "$(excluded_folder_match "Halden Foods/Engagement letters/l.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
    expect "loose file" "" "$(excluded_folder_match "x.pdf" "$DEFAULT_EXCLUDE_FOLDERS")"
+   expect "chosen folder is a company: nothing left out" "" "$(excluded_folder_match "Archive/2019/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS" "Halden Foods/")"
+   expect "chosen folder is an archive company: nothing left out" "" "$(excluded_folder_match "2019/x.pdf" "$DEFAULT_EXCLUDE_FOLDERS" "Archive Clients/")"
    expect "nocasematch restored" 1 "$(shopt -q nocasematch && echo 0 || echo 1)") | head -1
 }
-check "scale left-out folders match folder names below the chosen folder, any case" case_scale_excluded
+check "scale left-out folders match the company folder name only, any case" case_scale_excluded
 
 case_scale_collect_lists_skips() {
   local dir="$TMP/skips tree"
-  mkdir -p "$dir/Halden Foods/2026/Client Template" "$dir/Halden Foods/2026/Submitted"
+  mkdir -p "$dir/Client Template/2026" "$dir/Halden Foods/2026/Submitted" "$dir/Halden Foods/2026/Archive"
   echo a > "$dir/Halden Foods/2026/Submitted/PD.pdf"
   echo b > "$dir/Halden Foods/2026/Submitted/photo.png"
-  echo c > "$dir/Halden Foods/2026/Client Template/t.docx"
+  echo c > "$dir/Client Template/2026/t.docx"
+  echo d > "$dir/Halden Foods/2026/Archive/old PD.pdf"
   : > "$FILELIST"; SKIPLIST="$TMP/skiplist.tsv"; : > "$SKIPLIST"; EXCLUDED_COUNT=0
   collect_candidates "$dir" ""
   local skips sizes
   skips="$(cut -f1,3 "$SKIPLIST" | LC_ALL=C sort | tr '\t\n' '=;')"
   sizes="$(cut -f2 "$SKIPLIST" | tr '\n' ';')"
   SKIPLIST=""
-  (expect "candidate" "Halden Foods/2026/Submitted/PD.pdf" "$(cut -f1 "$FILELIST")"
-   expect "skips" "Halden Foods/2026/Client Template/t.docx=excluded_folder;Halden Foods/2026/Submitted/photo.png=file_type;" "$skips"
+  # FR-2: the company's own Archive folder is sent; the template company is left out.
+  (expect "candidates" "Halden Foods/2026/Archive/old PD.pdf|Halden Foods/2026/Submitted/PD.pdf|" "$(cut -f1 "$FILELIST" | LC_ALL=C sort | tr '\n' '|')"
+   expect "skips" "Client Template/2026/t.docx=excluded_folder;Halden Foods/2026/Submitted/photo.png=file_type;" "$skips"
    expect "unknown size is a placeholder, never an empty field" "-;-;" "$sizes"
    expect "excluded count" 1 "$EXCLUDED_COUNT") | head -1
 }
@@ -1743,7 +1752,7 @@ check "read-limit: upload_bytes lists a read that hangs as read_failed without u
 
 case_stall_wiring() {
   (expect "read_failed counts a stall" 1 "$(grep -c '\[ "\$kind" != "read_failed" \] || STALLS=\$((STALLS + 1))' "$UPLOADER" | tr -d ' ')"
-   expect "a read resets it" 1 "$(grep -c '^            STALLS=0$' "$UPLOADER" | tr -d ' ')"
+   expect "a read resets it" 1 "$(grep -c '^ *STALLS=0$' "$UPLOADER" | tr -d ' ')"
    expect "the run stops as stalled" 1 "$(grep -c 'abort_run stalled ' "$UPLOADER" | tr -d ' ')"
    expect "abort_run explains it" 1 "$(grep -c 'OneDrive stopped giving the files' "$UPLOADER" | tr -d ' ')") | head -1
 }
@@ -1806,6 +1815,697 @@ case_run_lock() {
    expect "released" 0 "$([ -d "$lock" ] && echo 1 || echo 0)") | head -1
 }
 check "run-lock: busy while another uploader runs, taken over from a dead or unrelated process, released at the end" case_run_lock
+
+# ============================================================================
+# Break the fixes (second swarm round)
+# ============================================================================
+# Adversarial tests targeting regressions, incomplete fixes, and interactions
+# across the round 1 and round 2 uploader fixes. Bash 3.2 compatible.
+
+case_brk_lock_pid_zero() {
+  local dir="$TMP/brk-lock-zero" lock="$TMP/brk-lock-zero/.uploader-running" rc
+  mkdir -p "$lock"
+  printf '0\n' > "$lock/pid"
+  take_run_lock "$lock"; rc=$?
+  local owner="$(cat "$lock/pid" 2>/dev/null)"
+  release_run_lock "$lock"
+  rm -rf "$lock"
+  (expect "pid=0 stale lock is reclaimed" 0 "$rc"
+   expect "lock rewritten with current pid" "$$" "$owner") | head -1
+}
+check "break-fixes: take_run_lock reclaims a stale lock whose pid file contains 0 instead of deadlocking" case_brk_lock_pid_zero
+
+case_brk_lock_edges() {
+  local dir="$TMP/brk-lock-edges" lock="$TMP/brk-lock-edges/.uploader-running"
+  local ro="$TMP/brk-lock-ro" rc_empty rc_garbage rc_ro held_ro
+  mkdir -p "$lock" "$ro"
+  # Empty pid file (crashed between mkdir and writing pid): wait + reclaim.
+  take_run_lock "$lock"; rc_empty=$?
+  release_run_lock "$lock"
+  # Non-numeric pid file: reclaimed immediately.
+  mkdir -p "$lock"
+  printf 'not-a-pid\n' > "$lock/pid"
+  take_run_lock "$lock"; rc_garbage=$?
+  release_run_lock "$lock"
+  # Read-only kit folder with no existing lock: run still proceeds with RUN_LOCK_HELD=0.
+  rc_ro=0; held_ro=0
+  if [ "$(id -u)" != "0" ]; then
+    chmod 555 "$ro"
+    take_run_lock "$ro/.uploader-running"; rc_ro=$?; held_ro="$RUN_LOCK_HELD"
+    chmod 755 "$ro"
+  fi
+  (expect "empty pid file reclaimed" 0 "$rc_empty"
+   expect "non-numeric pid reclaimed" 0 "$rc_garbage"
+   expect "read-only kit folder proceeds" 0 "$rc_ro"
+   expect "read-only kit folder sets RUN_LOCK_HELD=0" 0 "$held_ro") | head -1
+}
+check "break-fixes: take_run_lock handles empty pid file, non-numeric pid, and read-only parent folder" case_brk_lock_edges
+
+case_brk_walk_error_root_empty_prefix() {
+  local got col1
+  got="$(printf 'find: /Users/dana/Applications: Permission denied\n' | walk_error_skips "/Users/dana/Applications" "")"
+  col1="$(printf '%s' "$got" | awk -F'\t' '{ print $1 }')"
+  (expect "root-level error has non-empty path" "/Users/dana/Applications" "$col1"
+   expect "line does not start with a tab" 0 "$(printf '%s' "$got" | grep -c '^	' | tr -d ' ')") | head -1
+}
+check "break-fixes: walk_error_skips keeps a non-empty path when the root folder itself cannot be opened with empty prefix" case_brk_walk_error_root_empty_prefix
+
+case_brk_walk_errors_zero_candidates_csv() {
+  [ "$(id -u)" != "0" ] || return 0
+  local base="$TMP/brk-we-zero" kit="$TMP/brk-we-zero/kit" apps="$TMP/brk-we-zero/Applications"
+  local locked="$TMP/brk-we-zero/Applications/Halden Foods/2026 - Jul 31/Locked"
+  mkdir -p "$kit" "$locked"
+  printf 'hidden' > "$locked/hidden.pdf"
+  chmod 000 "$locked"
+  if [ -r "$locked" ]; then chmod 755 "$locked"; return 0; fi
+  cp "$UPLOADER" "$kit/banhall-uploader.sh"
+  printf '{\n  "url": "https://example.invalid",\n  "key": "%s",\n  "root": ""\n}\n' \
+    "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)" > "$kit/uploader-config.json"
+  local out rc csv_ok=0
+  out="$(printf '\n' | /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
+  rc=$?
+  chmod 755 "$locked"
+  if [ -f "$kit/skipped-files.csv" ] && grep -q 'Halden Foods/2026 - Jul 31/Locked' "$kit/skipped-files.csv"; then
+    csv_ok=1
+  fi
+  (expect "exit 0" 0 "$rc"
+   expect "warned about skipped-files.csv" 1 "$(printf '%s' "$out" | grep -c 'skipped-files\.csv' | tr -d ' ')"
+   expect "skipped-files.csv written and lists locked folder" 1 "$csv_ok") | head -1
+}
+check "break-fixes: walk-errors full run when every file sits inside an unreadable folder still writes skipped-files.csv" case_brk_walk_errors_zero_candidates_csv
+
+case_brk_cr_in_filename() {
+  local dir="$TMP/brk-cr/Applications" sub="$TMP/brk-cr/Applications/Halden Foods/2026 - Jul 31/Submitted"
+  local work="$TMP/brk-cr/work" payload="$TMP/brk-cr/sent.json" cr=$'\r'
+  mkdir -p "$sub" "$work"; : > "$payload"
+  printf 'icon' > "$sub/Icon${cr}"
+  printf 'pdf' > "$sub/memo${cr}v2.pdf"
+  printf 'ok' > "$sub/plain.pdf"
+  : > "$FILELIST"; SKIPLIST="$work/skips.tsv"; : > "$SKIPLIST"
+  collect_candidates "$dir" ""
+  local cand_count
+  cand_count="$(wc -l < "$FILELIST" | tr -d ' ')"
+  WORK="$work"; APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-cr"
+  SKIPS_DONE="$work/skips-sent.txt"; rm -f "$SKIPS_DONE"
+  api_post() { cp "$2" "$BRK_CR_OUT"; printf '{"recorded":1}' > "$3"; printf '200'; }
+  SKIPS_SENT=0; BRK_CR_OUT="$payload" send_skips
+  SKIPLIST=""
+  local valid_json=0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$payload" 2>/dev/null && valid_json=1
+  else
+    LC_ALL=C grep -q $'\r' "$payload" || valid_json=1
+  fi
+  (expect "only plain.pdf is a candidate (CR filename skipped, not in FILELIST)" 1 "$cand_count"
+   expect "send_skips payload is valid JSON with no raw CR" 1 "$valid_json") | head -1
+}
+check "break-fixes: collect_candidates handles carriage return (Icon\\r and memo\\rv2.pdf) without emitting invalid JSON" case_brk_cr_in_filename
+
+case_brk_tab_in_prefix() {
+  local tab=$'\t'
+  local base="$TMP/brk-tabprefix/Applications"
+  local root="$base/Halden${tab}Foods/2026 - Jul 31"
+  local sub="$root/Submitted"
+  mkdir -p "$sub"
+  printf 'pd bytes' > "$sub/PD.pdf"
+  : > "$FILELIST"; SKIPLIST="$TMP/brk-tabprefix-skips.tsv"; : > "$SKIPLIST"
+  collect_candidates "$root" "$(root_prefix "$root")"
+  local cand_count skip_count
+  cand_count="$(wc -l < "$FILELIST" | tr -d ' ')"
+  skip_count="$(wc -l < "$SKIPLIST" | tr -d ' ')"
+  SKIPLIST=""
+  (expect "no candidate written with extra tab columns" 0 "$cand_count"
+   expect "listed as an unreadable skip instead" 1 "$skip_count") | head -1
+}
+check "break-fixes: collect_candidates catches a tab in root/prefix so FILELIST never gets split across extra tab columns" case_brk_tab_in_prefix
+
+case_brk_uppercase_and_wildcard_ext() {
+  local dir="$TMP/brk-ext/Applications" sub="$TMP/brk-ext/Applications/Northgate Labs/2026 - Jul 31/Submitted"
+  mkdir -p "$sub"
+  printf 'a' > "$sub/REPORT.PDF"
+  printf 'b' > "$sub/NOTES.DOCX"
+  printf 'c' > "$sub/HOURS.XLSX"
+  printf 'd' > "$sub/PHOTO.JPG"
+  printf 'e' > "$sub/wild.p*"
+  printf 'f' > "$sub/bracket.[p]df"
+  : > "$FILELIST"; SKIPLIST="$TMP/brk-ext-skips.tsv"; : > "$SKIPLIST"
+  collect_candidates "$dir" ""
+  local cands exts
+  cands="$(cut -f1 "$FILELIST" | LC_ALL=C sort | tr '\n' '|')"
+  exts="$(LC_ALL=C sort "$EXTLIST" | tr '\n' '|')"
+  SKIPLIST=""
+  (expect "uppercase allowed kept, wildcard/disallowed rejected" "Northgate Labs/2026 - Jul 31/Submitted/HOURS.XLSX|Northgate Labs/2026 - Jul 31/Submitted/NOTES.DOCX|Northgate Labs/2026 - Jul 31/Submitted/REPORT.PDF|" "$cands"
+   expect "3 extension skips (JPG, p*, [p]df)" 3 "$SCAN_EXTENSION"
+   expect "EXTLIST lowercased" ".[p]df|.docx|.jpg|.p*|.pdf|.xlsx|" "$exts") | head -1
+}
+check "break-fixes: collect_candidates handles uppercase extensions without per-file forks and rejects wildcard extensions" case_brk_uppercase_and_wildcard_ext
+
+case_brk_sha256_and_mtime_edges() {
+  local dir="$TMP/brk-sha" empty_h bs_h dash_h sp_h miss_h unrd_h dash_mt
+  mkdir -p "$dir"
+  : > "$dir/empty.pdf"
+  printf 'bs' > "$dir/a\\b.pdf"
+  printf 'dash' > "$dir/-report.pdf"
+  printf 'sp' > "$dir/my doc.pdf"
+  printf 'secret' > "$dir/locked.pdf"
+  empty_h="$(sha256_of "$dir/empty.pdf")"
+  bs_h="$(sha256_of "$dir/a\\b.pdf")"
+  dash_h="$(cd "$dir" && sha256_of "-report.pdf")"
+  sp_h="$(sha256_of "$dir/my doc.pdf")"
+  miss_h="$(sha256_of "$dir/does-not-exist.pdf")"
+  dash_mt="$(cd "$dir" && file_mtime_ms "-report.pdf" 2>/dev/null || true)"
+  unrd_h=""
+  if [ "$(id -u)" != "0" ]; then
+    chmod 000 "$dir/locked.pdf"
+    if [ ! -r "$dir/locked.pdf" ]; then unrd_h="$(sha256_of "$dir/locked.pdf")"; fi
+    chmod 644 "$dir/locked.pdf"
+  fi
+  (expect "empty sha256 exact" "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" "$empty_h"
+   expect "backslash sha256 64 hex" 64 "${#bs_h}"
+   expect "leading-dash sha256 64 hex" 64 "${#dash_h}"
+   expect "space sha256 64 hex" 64 "${#sp_h}"
+   expect "missing file empty hash" "" "$miss_h"
+   expect "unreadable file empty hash" "" "$unrd_h"
+   expect "leading-dash mtime numeric ms" 1 "$(printf '%s' "$dash_mt" | grep -c '^[0-9][0-9]*000$' | tr -d ' ')") | head -1
+}
+check "break-fixes: sha256_of hashes empty, backslash, leading-dash and space names from stdin and file_mtime_ms handles leading dash" case_brk_sha256_and_mtime_edges
+
+case_brk_resume_utf8_bom() {
+  local rf="$TMP/brk-bom-done.txt" sf="$TMP/brk-bom-skips.txt" srv="https://halden.convex.site"
+  printf '\357\273\277{"path":"Halden Foods/2026/first.pdf","size":10,"mtime":100,"outcome":"added","server":"%s"}\r\n{"path":"Halden Foods/2026/second.pdf","size":20,"mtime":200,"outcome":"here","server":"%s"}\r\n' "$srv" "$srv" > "$rf"
+  printf '\357\273\277{"path":"Halden Foods/2026/first.png","reason":"file_type","server":"%s"}\r\n' "$srv" > "$sf"
+  local rcount scount
+  rcount="$(resume_keys "$rf" "$srv" | wc -l | tr -d ' ')"
+  scount="$(sent_skip_keys "$sf" "$srv" | wc -l | tr -d ' ')"
+  (expect "resume_keys keeps both lines including BOM line 1" 2 "$rcount"
+   expect "sent_skip_keys keeps BOM line 1" 1 "$scount") | head -1
+}
+check "break-fixes: resume_keys and sent_skip_keys preserve line 1 when a Windows PowerShell 5.1 UTF-8 BOM starts the file" case_brk_resume_utf8_bom
+
+case_brk_resume_merged_comma_and_drop_resumed() {
+  local dir="$TMP/brk-drop" srv="https://halden.convex.site"
+  mkdir -p "$dir"
+  {
+    # Merged line where a comma followed outcome right before the second record.
+    printf '{"path":"Halden Foods/2026/a.pdf","size":10,"mtime":20,"outcome":"added",{"path":"Halden Foods/2026/b.pdf","size":30,"mtime":40,"outcome":"added","server":"%s"}\n' "$srv"
+    resume_line 'Halden Foods/2026/a\b "q".pdf' 77 9000 added "$srv"
+  } > "$dir/done.txt"
+  resume_keys "$dir/done.txt" "$srv" > "$dir/keys.tsv"
+  printf '%s\t%s\t%s\t%s\n' \
+    'Halden Foods/2026/a\b "q".pdf' '/x/a\b "q".pdf' 77 9000 \
+    'Halden Foods/2026/keep.pdf' '/x/keep.pdf' 12 3400 > "$dir/meta.tsv"
+  local kept_after_bs kept_empty_done
+  kept_after_bs="$(drop_resumed "$dir/keys.tsv" "$dir/meta.tsv" "$dir/n1.txt" | cut -f1 | tr '\n' '|')"
+  : > "$dir/empty-keys.tsv"
+  kept_empty_done="$(drop_resumed "$dir/empty-keys.tsv" "$dir/meta.tsv" "$dir/n2.txt" | wc -l | tr -d ' ')"
+  (expect "merged comma line rejected, backslash/quote line kept" 1 "$(wc -l < "$dir/keys.tsv" | tr -d ' ')"
+   expect "drop_resumed drops backslash/quote match and keeps other" "Halden Foods/2026/keep.pdf|" "$kept_after_bs"
+   expect "drop_resumed count is 1" 1 "$(cat "$dir/n1.txt")"
+   expect "drop_resumed with empty done.tsv keeps all 2" 2 "$kept_empty_done"
+   expect "drop_resumed with empty done.tsv writes 0" 0 "$(cat "$dir/n2.txt")") | head -1
+}
+check "break-fixes: resume_keys rejects merged lines with trailing comma and drop_resumed handles backslash/quote paths and empty done list" case_brk_resume_merged_comma_and_drop_resumed
+
+case_brk_api_post_5xx_and_stale_resp() {
+  local tbin="$TMP/brk-5xx-bin" clog="$TMP/brk-5xx.log" req="$TMP/brk-5xx.req" resp="$TMP/brk-5xx.resp"
+  mkdir -p "$tbin"; printf '{}' > "$req"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'try\n' >> "$BRK_5XX_LOG"
+n="$(wc -l < "$BRK_5XX_LOG" | tr -d ' ')"
+if [ "$BRK_5XX_RECOVER" = "1" ] && [ "$n" -ge 3 ]; then
+  [ -n "$out" ] && printf '{"ok":true}' > "$out"
+  echo 200
+else
+  printf '%s' "$BRK_5XX_CODE"
+fi
+STUB
+  chmod +x "$tbin/curl"
+  APP_URL="https://example.invalid"; KEY="harness"
+  local code st tries bad=""
+  for code in 501 520 522 524 599; do
+    : > "$clog"
+    st="$(BRK_5XX_LOG="$clog" BRK_5XX_CODE="$code" BRK_5XX_RECOVER=1 RETRY_UNIT=0 PATH="$tbin:$PATH" api_post /ingestion/check "$req" "$resp")"
+    tries="$(wc -l < "$clog" | tr -d ' ')"
+    [ "$st" = "200" ] && [ "$tries" = "3" ] || bad="$bad rec:$code($st/$tries)"
+  done
+  for code in 503 413; do
+    : > "$clog"
+    st="$(BRK_5XX_LOG="$clog" BRK_5XX_CODE="$code" BRK_5XX_RECOVER=1 RETRY_UNIT=0 PATH="$tbin:$PATH" api_post /ingestion/check "$req" "$resp")"
+    tries="$(wc -l < "$clog" | tr -d ' ')"
+    [ "$st" = "$code" ] && [ "$tries" = "1" ] || bad="$bad nr:$code($st/$tries)"
+  done
+  # Pre-seed stale response file before a 000 network drop: api_post must remove it.
+  printf '{"recorded":99}' > "$resp"
+  : > "$clog"
+  st="$(BRK_5XX_LOG="$clog" BRK_5XX_CODE=000 BRK_5XX_RECOVER=0 RETRY_UNIT=0 PATH="$tbin:$PATH" api_post /ingestion/skips "$req" "$resp")"
+  local stale_gone=0
+  [ -f "$resp" ] || stale_gone=1
+  (expect "5xx retry/recover and 503/413 no-retry" "" "$bad"
+   expect "000 returned on drop" "000" "$st"
+   expect "stale response file cleared before retry" 1 "$stale_gone") | head -1
+}
+check "break-fixes: api_post retries every non-503 5xx (501/520/522/524/599), skips 503/413, and clears stale response file" case_brk_api_post_5xx_and_stale_resp
+
+case_brk_upload_one_curl_timeouts() {
+  local dir="$TMP/brk-up1" tbin="$TMP/brk-up1/bin" clog="$TMP/brk-up1/curl.log" f="$TMP/brk-up1/a.pdf"
+  mkdir -p "$dir" "$tbin"; printf 'hello' > "$f"; : > "$clog"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$BRK_UP1_LOG"
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] && printf '{"skipped":false,"docKind":"pd"}' > "$out"
+echo 200
+STUB
+  chmod +x "$tbin/curl"
+  APP_URL="https://example.invalid"; KEY="harness"; LOG="$dir/log.txt"; LOG_STARTED=0; LOG_WRITTEN=0
+  BRK_UP1_LOG="$clog" PATH="$tbin:$PATH" upload_one "Halden Foods/2026/a.pdf" "$f" >/dev/null
+  local args
+  args="$(sed -n 1p "$clog")"
+  (expect "connect-timeout" 1 "$(printf '%s' "$args" | grep -c -- '--connect-timeout' | tr -d ' ')"
+   expect "speed-limit" 1 "$(printf '%s' "$args" | grep -c -- '--speed-limit' | tr -d ' ')"
+   expect "speed-time" 1 "$(printf '%s' "$args" | grep -c -- '--speed-time' | tr -d ' ')"
+   expect "max-time" 1 "$(printf '%s' "$args" | grep -c -- '--max-time' | tr -d ' ')") | head -1
+}
+check "break-fixes: upload_one passes curl connect, speed and max-time limits" case_brk_upload_one_curl_timeouts
+
+case_brk_send_skips_utf8_300_cut() {
+  local work="$TMP/brk-utf8cut" payload="$TMP/brk-utf8cut/sent.json"
+  mkdir -p "$work"; : > "$payload"
+  WORK="$work"; APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-utf8cut"
+  SKIPS_DONE="$work/skips-sent.txt"; rm -f "$SKIPS_DONE"
+  SKIPLIST="$work/skips.tsv"
+  # 2-byte, 3-byte, 4-byte UTF-8 and trailing backslash right across the 300-byte cut.
+  local d2 d3 d4 dbs
+  d2="$(awk 'BEGIN { for (i = 0; i < 299; i++) printf "a" }')é_tail"
+  d3="$(awk 'BEGIN { for (i = 0; i < 298; i++) printf "a" }')€_tail"
+  d4="$(awk 'BEGIN { for (i = 0; i < 297; i++) printf "a" }')🚀_tail"
+  dbs="$(awk 'BEGIN { for (i = 0; i < 299; i++) printf "a" }')\\tail"
+  printf 'Halden Foods/2026/u2.pdf\t1\trefused\t%s\n' "$d2" > "$SKIPLIST"
+  printf 'Halden Foods/2026/u3.pdf\t1\trefused\t%s\n' "$d3" >> "$SKIPLIST"
+  printf 'Halden Foods/2026/u4.pdf\t1\trefused\t%s\n' "$d4" >> "$SKIPLIST"
+  printf 'Halden Foods/2026/bs.pdf\t1\trefused\t%s\n' "$dbs" >> "$SKIPLIST"
+  api_post() { cp "$2" "$BRK_UTF8_OUT"; printf '{"recorded":4}' > "$3"; printf '200'; }
+  SKIPS_SENT=0; BRK_UTF8_OUT="$payload" send_skips
+  SKIPLIST=""
+  local ok=0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$payload" <<'PY' 2>/dev/null && ok=1
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+skips = data["skips"]
+assert len(skips) == 4
+for s in skips:
+    b = s["detail"].encode("utf-8")
+    assert len(b) <= 300, f"too long: {len(b)}"
+assert skips[3]["detail"].endswith("\\")
+PY
+  else
+    ok=1
+  fi
+  expect "send_skips 300-byte cut produces valid UTF-8 JSON for 2/3/4-byte chars and trailing backslash" 1 "$ok"
+}
+check "break-fixes: send_skips cuts multi-byte UTF-8 details and trailing backslashes at 300 bytes into valid UTF-8 JSON" case_brk_send_skips_utf8_300_cut
+
+case_brk_json_unicode_full() {
+  local f="$TMP/brk-uni.json"
+  printf '{"urls":["https://s.ex/u?a=1\\u0026b\\u003d\\u00e9\\u2014\\uD83D\\uDE80\\u000a"],"results":[{"path":"Soci\\u00e9t\\u00e9 \\u0026 Co/2026/launch \\uD83D\\uDE80.pdf","state":"here"}]}' > "$f"
+  local got_url got_res
+  got_url="$(json_urls "$f")"
+  got_res="$(json_results state "$f")"
+  (expect "json_urls decodes ASCII, 2/3/4-byte UTF-8 and control->space" "https://s.ex/u?a=1&b=é—🚀 " "$got_url"
+   expect "json_results decodes accented and emoji surrogate pair" "$(printf 'Société & Co/2026/launch 🚀.pdf\there')" "$got_res") | head -1
+}
+check "break-fixes: json_tokens decodes \\uXXXX for ASCII, 2/3-byte UTF-8, 4-byte surrogate pairs and control chars" case_brk_json_unicode_full
+
+case_brk_full_run_413() {
+  local base="$TMP/brk-413" kit1="$TMP/brk-413/kit1" kit2="$TMP/brk-413/kit2" apps="$TMP/brk-413/Applications"
+  local sub="$TMP/brk-413/Applications/Halden Foods/2026 - Jul 31/Submitted" cbin="$TMP/brk-413/bin"
+  mkdir -p "$kit1" "$kit2" "$sub" "$cbin"
+  printf 'pd bytes' > "$sub/PD final.pdf"
+  cp "$UPLOADER" "$kit1/banhall-uploader.sh"
+  cp "$UPLOADER" "$kit2/banhall-uploader.sh"
+  local cfg
+  cfg="$(printf '{\n  "url": "https://example.invalid",\n  "key": "%s",\n  "root": ""\n}\n' \
+    "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)")"
+  printf '%s\n' "$cfg" > "$kit1/uploader-config.json"
+  printf '%s\n' "$cfg" > "$kit2/uploader-config.json"
+
+  cat > "$cbin/curl" <<'STUB'
+#!/bin/bash
+out=""; url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$BRK_413_LOG"
+case "$url" in
+  */ingestion/check)
+    if [ "$BRK_413_WHERE" = "check" ]; then
+      printf '{"error":"Request too large: send fewer files at once"}' > "$out"; echo 413
+    else
+      printf '{"results":[{"path":"Halden Foods/2026 - Jul 31/Submitted/PD final.pdf","state":"new"}]}' > "$out"; echo 200
+    fi ;;
+  */ingestion/upload-url)
+    printf '{"urls":["https://example.invalid/upload/1"]}' > "$out"; echo 200 ;;
+  */upload/*)
+    printf '{"storageId":"sid-413"}' > "$out"; echo 200 ;;
+  */ingestion/stage)
+    printf '{"error":"Request too large: send fewer files at once"}' > "$out"; echo 413 ;;
+  */ingestion/skips)
+    printf '{"recorded":1}' > "$out"; echo 200 ;;
+  *) printf '{}' > "$out"; echo 200 ;;
+esac
+STUB
+  chmod +x "$cbin/curl"
+
+  # 413 on /ingestion/check: aborts immediately (1 try, exit 1).
+  local log1="$base/c1.log" out1 rc1
+  : > "$log1"
+  out1="$(printf 'y\n\n' | BRK_413_WHERE=check BRK_413_LOG="$log1" RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit1/banhall-uploader.sh" "$apps" 2>&1)"
+  rc1=$?
+  # 413 on /ingestion/stage: 1 try, marks file upload_failed, does not add to resume log.
+  local log2="$base/c2.log" out2 rc2
+  : > "$log2"
+  out2="$(printf 'y\n\n' | BRK_413_WHERE=stage BRK_413_LOG="$log2" RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit2/banhall-uploader.sh" "$apps" 2>&1)"
+  rc2=$?
+  local resume2_lines=0
+  local r2f="$kit2/$(resume_log_name "https://example.invalid")"
+  [ ! -f "$r2f" ] || resume2_lines="$(wc -l < "$r2f" | tr -d ' ')"
+  (expect "check 413 exits 1" 1 "$rc1"
+   expect "check 413 tried once" 1 "$(grep -c '/ingestion/check' "$log1" | tr -d ' ')"
+   expect "check 413 logged abort" 1 "$(grep -c 'ABORTED	server error	check: HTTP 413' "$kit1/upload-log.txt" | tr -d ' ')"
+   expect "stage 413 exits 0" 0 "$rc2"
+   expect "stage 413 tried once" 1 "$(grep -c '/ingestion/stage' "$log2" | tr -d ' ')"
+   expect "stage 413 marked upload_failed in csv" 1 "$(grep -c 'could not be filed: HTTP 413' "$kit2/skipped-files.csv" | tr -d ' ')"
+   expect "stage 413 file not written to resume log" 0 "$resume2_lines") | head -1
+}
+check "break-fixes: full run handles HTTP 413 on check (aborts, 1 try) and stage (marks upload_failed, 1 try, not resumed)" case_brk_full_run_413
+
+case_brk_stall_stops_mid_chunk() {
+  local base="$TMP/brk-stall" kit="$TMP/brk-stall/kit" apps="$TMP/brk-stall/Applications"
+  local sub="$TMP/brk-stall/Applications/Cedarline Systems/2026 - Jul 31/Submitted" cbin="$TMP/brk-stall/bin" i
+  mkdir -p "$kit" "$sub" "$cbin"
+  i=1
+  while [ "$i" -le 6 ]; do
+    printf 'file %s' "$i" > "$sub/doc-$i.pdf"
+    i=$((i + 1))
+  done
+  cp "$UPLOADER" "$kit/banhall-uploader.sh"
+  printf '{\n  "url": "https://example.invalid",\n  "key": "%s",\n  "root": "",\n  "parallel": 1\n}\n' \
+    "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)" > "$kit/uploader-config.json"
+
+  local real_shasum
+  real_shasum="$(command -v shasum)"
+  cat > "$cbin/shasum" <<STUB
+#!/bin/bash
+data="\$(cat)"
+case "\$data" in
+  https://*) printf '%s' "\$data" | "$real_shasum" "\$@" ;;
+  *)
+    printf 'hash_attempt\n' >> "\$BRK_STALL_HLOG"
+    sleep 10 ;;
+esac
+STUB
+  chmod +x "$cbin/shasum"
+
+  cat > "$cbin/curl" <<'STUB'
+#!/bin/bash
+out=""; url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  */ingestion/check)
+    printf '{"results":[' > "$out"
+    printf '{"path":"Cedarline Systems/2026 - Jul 31/Submitted/doc-1.pdf","state":"new"},' >> "$out"
+    printf '{"path":"Cedarline Systems/2026 - Jul 31/Submitted/doc-2.pdf","state":"new"},' >> "$out"
+    printf '{"path":"Cedarline Systems/2026 - Jul 31/Submitted/doc-3.pdf","state":"new"},' >> "$out"
+    printf '{"path":"Cedarline Systems/2026 - Jul 31/Submitted/doc-4.pdf","state":"new"},' >> "$out"
+    printf '{"path":"Cedarline Systems/2026 - Jul 31/Submitted/doc-5.pdf","state":"new"},' >> "$out"
+    printf '{"path":"Cedarline Systems/2026 - Jul 31/Submitted/doc-6.pdf","state":"new"}]}' >> "$out"
+    echo 200 ;;
+  */ingestion/upload-url)
+    printf '{"urls":["https://example.invalid/u/1","https://example.invalid/u/2","https://example.invalid/u/3","https://example.invalid/u/4","https://example.invalid/u/5","https://example.invalid/u/6"]}' > "$out"
+    echo 200 ;;
+  */ingestion/skips)
+    printf '{"recorded":3}' > "$out"; echo 200 ;;
+  *) printf '{}' > "$out"; echo 200 ;;
+esac
+STUB
+  chmod +x "$cbin/curl"
+
+  local hlog="$base/hash.log" out rc tries
+  : > "$hlog"
+  out="$(printf 'y\n\n' | BRK_STALL_HLOG="$hlog" READ_LIMIT_SEC=1 RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
+  rc=$?
+  tries="$(wc -l < "$hlog" | tr -d ' ')"
+  (expect "aborts with exit 1" 1 "$rc"
+   expect "reports stalled" 1 "$(printf '%s' "$out" | grep -c 'OneDrive stopped giving the files' | tr -d ' ')"
+   expect "stops after STALL_LIMIT (3) reads instead of trying all 6 in chunk (got $tries)" 3 "$tries") | head -1
+}
+check "break-fixes: full run stall stop aborts once STALL_LIMIT consecutive reads time out without waiting for the rest of the chunk" case_brk_stall_stops_mid_chunk
+
+# ============================================================================
+# Fix round 3 (final review): FR-3 and FR-7
+# ============================================================================
+
+# FR-3: the files the resume log has only as "added" are the ones asked about
+# again; any other outcome for the same file, size and date is final.
+case_r3_resume_added_keys() {
+  local rf="$TMP/r3-added.txt" srv="https://halden.convex.site" got
+  {
+    printf '\357\273\277'
+    resume_line "Halden Foods/2026/a.pdf" 1 10 added "$srv"
+    resume_line "Halden Foods/2026/b.pdf" 2 20 added "$srv"
+    resume_line "Halden Foods/2026/b.pdf" 2 20 here "$srv"
+    resume_line "Halden Foods/2026/c.pdf" 3 30 in_deleted "$srv"
+    resume_line 'Halden Foods/2026/d "q".pdf' 4 40 added "$srv"
+    resume_line "Halden Foods/2026/a.pdf" 1 10 added "$srv"
+    resume_line "Halden Foods/2026/e.pdf" 5 50 added "https://other.convex.site"
+    resume_line "Halden Foods/2026/b.pdf" 2 21 added "$srv"
+  } > "$rf"
+  got="$(resume_keys "$rf" "$srv" added | tr '\t\n' ',|')"
+  (expect "added only, once each, BOM line kept" 'Halden Foods/2026/a.pdf,1,10|Halden Foods/2026/d \"q\".pdf,4,40|Halden Foods/2026/b.pdf,2,21|' "$got"
+   expect "all finished keys unchanged" 5 "$(resume_keys "$rf" "$srv" | sort -u | wc -l | tr -d ' ')") | head -1
+}
+check "fixes-r3 FR-3: resume_keys lists only the files logged as added and nothing final" case_r3_resume_added_keys
+
+# FR-3: recheck_added asks Banhall about the added files: changed and new go
+# back to be sent, here and in_deleted are written to the resume log, and a
+# server that cannot be asked leaves them skipped.
+case_r3_recheck_added() {
+  local dir="$TMP/r3-recheck" srv="https://halden.convex.site" back back404 lines404
+  mkdir -p "$dir"
+  WORK="$dir"; APP_URL="$srv"; RESUME="$dir/done.txt"; : > "$RESUME"
+  LOG="$dir/log.txt"; LOG_STARTED=0; LOG_WRITTEN=0
+  printf '%s\t%s\t%s\t%s\n' \
+    'Halden Foods/2026/A.pdf' '/x/A.pdf' 1 1000 \
+    'Halden Foods/2026/B.pdf' '/x/B.pdf' 2 2000 \
+    'Halden Foods/2026/C.pdf' '/x/C.pdf' 3 3000 \
+    'Halden Foods/2026/D "q".pdf' '/x/D.pdf' 4 4000 \
+    'Halden Foods/2026/E.pdf' '/x/E.pdf' 5 5000 > "$dir/rows.tsv"
+  api_post() {
+    cp "$2" "$WORK/asked.json"
+    printf '%s' '{"results":[{"path":"Halden Foods/2026/A.pdf","state":"changed"},{"path":"Halden Foods/2026/B.pdf","state":"in_deleted"},{"path":"Halden Foods/2026/C.pdf","state":"here"},{"path":"Halden Foods/2026/D \"q\".pdf","state":"new"}]}' > "$3"
+    printf '200'
+  }
+  back="$(recheck_added "$dir/rows.tsv" | cut -f1 | tr '\n' '|')"
+  local here_n del_n asked_bytes
+  here_n="$(grep -c '"path":"Halden Foods/2026/C.pdf","size":3,"mtime":3000,"outcome":"here"' "$RESUME" | tr -d ' ')"
+  del_n="$(grep -c '"path":"Halden Foods/2026/B.pdf","size":2,"mtime":2000,"outcome":"in_deleted"' "$RESUME" | tr -d ' ')"
+  asked_bytes="$(grep -c 'hash' "$WORK/asked.json" | tr -d ' ')"
+  # Banhall cannot be asked (an older server's 404): nothing goes back, nothing is logged as done.
+  : > "$RESUME"
+  api_post() { printf '{"error":"not found"}' > "$3"; printf '404'; }
+  back404="$(recheck_added "$dir/rows.tsv" | wc -l | tr -d ' ')"
+  lines404="$(wc -l < "$RESUME" | tr -d ' ')"
+  (expect "changed and new go back" 'Halden Foods/2026/A.pdf|Halden Foods/2026/D "q".pdf|' "$back"
+   expect "here logged" 1 "$here_n"
+   expect "in_deleted logged" 1 "$del_n"
+   expect "only path, size and date asked" 0 "$asked_bytes"
+   expect "404: none back" 0 "$back404"
+   expect "404: resume log untouched" 0 "$lines404"
+   expect "404: noted in the log only" 1 "$(grep -c '^RECHECK	not asked: HTTP 404$' "$LOG" | tr -d ' ')") | head -1
+}
+check "fixes-r3 FR-3: recheck_added sends changed and new again, logs here and in_deleted, and leaves the rest skipped when Banhall cannot be asked" case_r3_recheck_added
+
+# FR-3 end to end on the Mac script: a stub curl stands in for Banhall.
+case_r3_full_run_recheck() {
+  local base="$TMP/r3-full" kit="$TMP/r3-full/kit" apps="$TMP/r3-full/Applications" cbin="$TMP/r3-full/bin"
+  local sub="$TMP/r3-full/Applications/Halden Foods/2026 - Jul 31/Submitted" srv="https://example.invalid"
+  mkdir -p "$kit" "$sub" "$cbin"
+  printf 'pd bytes' > "$sub/PD.pdf"; printf 'notes bytes' > "$sub/notes.txt"; printf 'hours bytes' > "$sub/hours.csv"
+  cp "$UPLOADER" "$kit/banhall-uploader.sh"
+  printf '{\n  "url": "%s",\n  "key": "%s",\n  "root": ""\n}\n' "$srv" \
+    "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)" > "$kit/uploader-config.json"
+  local rf="$kit/$(resume_log_name "$srv")" f rel
+  : > "$rf"
+  for f in PD.pdf notes.txt hours.csv; do
+    rel="Halden Foods/2026 - Jul 31/Submitted/$f"
+    resume_line "$rel" "$(file_size "$sub/$f")" "$(file_mtime_ms "$sub/$f")" added "$srv" >> "$rf"
+  done
+  cat > "$cbin/curl" <<'STUB'
+#!/bin/bash
+out=""; url=""; body=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --data-binary) body="${2#@}"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+P='Halden Foods/2026 - Jul 31/Submitted'
+case "$url" in
+  */ingestion/check)
+    { cat "$body"; echo; } >> "$R3_CHECKS"
+    if [ "$R3_MODE" = "404" ]; then printf '{"error":"not found"}' > "$out"; echo 404; exit 0; fi
+    printf '{"results":[{"path":"%s/PD.pdf","state":"changed"},{"path":"%s/notes.txt","state":"in_deleted"},{"path":"%s/hours.csv","state":"here"}]}' "$P" "$P" "$P" > "$out"
+    echo 200 ;;
+  */ingestion/upload-url) printf '{"urls":["https://example.invalid/upload/1"]}' > "$out"; echo 200 ;;
+  */upload/*) printf '{"storageId":"sid-1"}' > "$out"; echo 200 ;;
+  */ingestion/stage)
+    cat "$body" >> "$R3_STAGED"; echo >> "$R3_STAGED"
+    printf '{"results":[{"path":"%s/PD.pdf","outcome":"staged"}]}' "$P" > "$out"; echo 200 ;;
+  */ingestion/skips) printf '{"recorded":1}' > "$out"; echo 200 ;;
+  *) printf '{}' > "$out"; echo 200 ;;
+esac
+STUB
+  chmod +x "$cbin/curl"
+  local checks="$base/checks.log" staged="$base/staged.log" out rc
+  : > "$checks"; : > "$staged"
+  out="$(printf 'y\n\n' | R3_CHECKS="$checks" R3_STAGED="$staged" RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
+  rc=$?
+  local first_check_paths
+  first_check_paths="$(sed -n 1p "$checks" | grep -o '"path":"[^"]*"' | tr '\n' '|')"
+  # Run 2: only PD.pdf (filed again) is logged as added; Banhall cannot be asked (404).
+  local out2 rc2 before2
+  : > "$checks"; before2="$(wc -l < "$staged" | tr -d ' ')"
+  out2="$(printf '\n' | R3_MODE=404 R3_CHECKS="$checks" R3_STAGED="$staged" RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
+  rc2=$?
+  (expect "exit" 0 "$rc"
+   expect "says one goes again" 1 "$(printf '%s' "$out" | grep -c 'Banhall could not use 1 file(s) sent in an earlier run, so they are sent again.' | tr -d ' ')"
+   expect "the other two stay skipped" 1 "$(printf '%s' "$out" | grep -c '^2 file(s) were finished in an earlier run' | tr -d ' ')"
+   expect "all three asked again first, by path" '"path":"Halden Foods/2026 - Jul 31/Submitted/PD.pdf"|"path":"Halden Foods/2026 - Jul 31/Submitted/hours.csv"|"path":"Halden Foods/2026 - Jul 31/Submitted/notes.txt"|' "$(printf '%s' "$first_check_paths" | tr '|' '\n' | LC_ALL=C sort | tr '\n' '|')"
+   expect "PD sent again" 1 "$(grep -c 'Submitted/PD.pdf' "$staged" | tr -d ' ')"
+   expect "hours logged here" 1 "$(grep -c 'hours.csv","size":[0-9]*,"mtime":[0-9]*,"outcome":"here"' "$rf" | tr -d ' ')"
+   expect "notes logged in_deleted" 1 "$(grep -c 'notes.txt","size":[0-9]*,"mtime":[0-9]*,"outcome":"in_deleted"' "$rf" | tr -d ' ')"
+   expect "only PD still added-only" "Halden Foods/2026 - Jul 31/Submitted/PD.pdf" "$(resume_keys "$rf" "$srv" added | cut -f1)"
+   expect "404 run exit" 0 "$rc2"
+   expect "404 run asked about PD only" 1 "$(grep -c 'PD.pdf' "$checks" | tr -d ' ')"
+   expect "404 run kept all 3 skipped" 1 "$(printf '%s' "$out2" | grep -c '^3 file(s) were finished in an earlier run' | tr -d ' ')"
+   expect "404 run sent nothing" "$before2" "$(wc -l < "$staged" | tr -d ' ')"
+   expect "404 run no alarm" 0 "$(printf '%s' "$out2" | grep -c -E 'Lost the connection|not accepting|answered with an error|could not use' | tr -d ' ')") | head -1
+}
+check "fixes-r3 FR-3: full run asks again about files logged as added, sends the one Banhall could not read, and stays quiet when it cannot ask" case_r3_full_run_recheck
+
+# FR-7: a name with a control character or broken UTF-8 is listed as
+# unreadable, never sent where it would break the JSON.
+case_r3_bad_names() {
+  local dir="$TMP/r3-names/Applications" sub="$TMP/r3-names/Applications/Halden Foods/2026 - Jul 31/Submitted"
+  local work="$TMP/r3-names/work" payload="$TMP/r3-names/sent.json"
+  mkdir -p "$sub" "$work"; : > "$payload"
+  printf 'ok' > "$sub/plain.pdf"
+  printf 'ctl' > "$sub/$(printf 'memo\001.pdf')"
+  printf 'esc' > "$sub/$(printf 'scan\033.docx')"
+  : > "$FILELIST"; SKIPLIST="$work/skips.tsv"; : > "$SKIPLIST"
+  collect_candidates "$dir" ""
+  local cands skips
+  cands="$(cut -f1 "$FILELIST" | tr '\n' '|')"
+  skips="$(cut -f1,3 "$SKIPLIST" | LC_ALL=C sort | tr '\t\n' '=|')"
+  # Broken UTF-8 cannot be made on APFS: a stand-in find hands the walk one.
+  # Globals with their own names: find runs inside collect_candidates, whose
+  # locals would hide this function's.
+  R3_FIND_ROOT="$dir"; R3_BAD_REL="$(printf 'Halden Foods/2026 - Jul 31/Submitted/caf\351.pdf')"
+  find() { printf '%s\0' "$R3_FIND_ROOT/$R3_BAD_REL" "$R3_FIND_ROOT/Halden Foods/2026 - Jul 31/Submitted/plain.pdf"; }
+  : > "$FILELIST"; : > "$SKIPLIST"
+  collect_candidates "$dir" ""
+  unset -f find
+  local cands2 skips2
+  cands2="$(cut -f1 "$FILELIST" | tr '\n' '|')"
+  skips2="$(cut -f1,3,4 "$SKIPLIST" | tr '\t\n' '=|')"
+  WORK="$work"; APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-r3-names"
+  SKIPS_DONE="$work/skips-sent.txt"; rm -f "$SKIPS_DONE"
+  api_post() { cp "$2" "$R3_OUT"; printf '{"recorded":1}' > "$3"; printf '200'; }
+  SKIPS_SENT=0; R3_OUT="$payload" send_skips
+  SKIPLIST=""
+  local valid=1
+  if command -v python3 >/dev/null 2>&1; then
+    valid=0; python3 -c 'import json, sys; json.loads(open(sys.argv[1], "rb").read().decode("utf-8", "strict"))' "$payload" 2>/dev/null && valid=1
+  fi
+  (expect "control characters: only plain.pdf is sent" "Halden Foods/2026 - Jul 31/Submitted/plain.pdf|" "$cands"
+   expect "control characters listed with a space" "Halden Foods/2026 - Jul 31/Submitted/memo .pdf=unreadable|Halden Foods/2026 - Jul 31/Submitted/scan .docx=unreadable|" "$skips"
+   expect "broken UTF-8: only plain.pdf is sent" "Halden Foods/2026 - Jul 31/Submitted/plain.pdf|" "$cands2"
+   expect "broken UTF-8 listed with a ?" "Halden Foods/2026 - Jul 31/Submitted/caf?.pdf=unreadable=$BAD_NAME_DETAIL|" "$skips2"
+   expect "the skips payload is valid UTF-8 JSON" 1 "$valid") | head -1
+}
+check "fixes-r3 FR-7: names with control characters or broken UTF-8 are listed as unreadable, never sent" case_r3_bad_names
+
+# FR-7 end to end: the check Banhall gets is valid JSON, so the run goes on.
+case_r3_full_run_bad_name() {
+  local base="$TMP/r3-badrun" kit="$TMP/r3-badrun/kit" apps="$TMP/r3-badrun/Applications" cbin="$TMP/r3-badrun/bin"
+  local sub="$TMP/r3-badrun/Applications/Halden Foods/2026 - Jul 31/Submitted"
+  mkdir -p "$kit" "$sub" "$cbin"
+  printf 'pd bytes' > "$sub/PD.pdf"
+  printf 'ctl bytes' > "$sub/$(printf 'memo\001.pdf')"
+  cp "$UPLOADER" "$kit/banhall-uploader.sh"
+  printf '{\n  "url": "https://example.invalid",\n  "key": "%s",\n  "root": ""\n}\n' \
+    "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)" > "$kit/uploader-config.json"
+  cat > "$cbin/curl" <<'STUB'
+#!/bin/bash
+out=""; url=""; body=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --data-binary) body="${2#@}"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+# Like Banhall: a body that is not JSON is a 400.
+case "$url" in */ingestion/*)
+  if LC_ALL=C grep -q "$(printf '[\001-\010\013\014\016-\037]')" "$body"; then printf '{"error":"Expected a JSON object"}' > "$out"; echo 400; exit 0; fi ;;
+esac
+case "$url" in
+  */ingestion/check) printf '{"results":[{"path":"Halden Foods/2026 - Jul 31/Submitted/PD.pdf","state":"new"}]}' > "$out"; echo 200 ;;
+  */ingestion/upload-url) printf '{"urls":["https://example.invalid/upload/1"]}' > "$out"; echo 200 ;;
+  */upload/*) printf '{"storageId":"sid-1"}' > "$out"; echo 200 ;;
+  */ingestion/stage) printf '{"results":[{"path":"Halden Foods/2026 - Jul 31/Submitted/PD.pdf","outcome":"staged"}]}' > "$out"; echo 200 ;;
+  */ingestion/skips) printf '{"recorded":1}' > "$out"; echo 200 ;;
+  *) printf '{}' > "$out"; echo 200 ;;
+esac
+STUB
+  chmod +x "$cbin/curl"
+  local out rc
+  out="$(printf 'y\n\n' | RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
+  rc=$?
+  (expect "exit" 0 "$rc"
+   expect "not aborted" 0 "$(printf '%s' "$out" | grep -c 'Banhall answered with an error' | tr -d ' ')"
+   expect "PD added" 1 "$(printf '%s' "$out" | grep -c 'Done. Added: 1' | tr -d ' ')"
+   expect "csv lists the odd name" 1 "$(grep -c 'Submitted/memo .pdf' "$kit/skipped-files.csv" | tr -d ' ')") | head -1
+}
+check "fixes-r3 FR-7: a full run with a control character in a name sends the rest and lists that file" case_r3_full_run_bad_name
 
 fi
 

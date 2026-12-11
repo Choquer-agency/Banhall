@@ -444,19 +444,23 @@ function ConvertTo-FolderList($value) {
     return $out.ToArray()
 }
 
-# The folder in $relLocal (a path below the chosen folder) whose name contains
-# one of $patterns, case-insensitive, or $null. Folder segments only: a file
-# named "archive notes.docx" is not left out. The chosen folder and the
+# The company folder of $relLocal (a path below the chosen folder) when its
+# name contains one of $patterns, case-insensitive, or $null. Only the
+# company folder counts, as on the Import page's company checklist: the
+# folder directly under the Applications folder, so a company's own "Archive"
+# folder of past PDs is sent. $prefix is the chosen folder's Get-RootPrefix:
+# when it is not empty, the chosen folder is a company (or a folder inside
+# one) and nothing inside it is left out by name. The chosen folder and the
 # folders above it never count, so choosing an "Archive" folder on purpose
-# still sends what is inside it.
-function Get-ExcludedFolderMatch([string]$relLocal, $patterns) {
+# still sends what is inside it. A loose file has no company folder.
+function Get-ExcludedFolderMatch([string]$relLocal, $patterns, [string]$prefix = "") {
+    if ($prefix) { return $null }
     $segs = @(Get-RelSegments $relLocal)
-    for ($i = 0; $i -lt ($segs.Count - 1); $i++) {
-        foreach ($p in @($patterns)) {
-            $needle = "$p".Trim()
-            if (-not $needle) { continue }
-            if ($segs[$i].IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $segs[$i] }
-        }
+    if ($segs.Count -lt 2) { return $null }
+    foreach ($p in @($patterns)) {
+        $needle = "$p".Trim()
+        if (-not $needle) { continue }
+        if ($segs[0].IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $segs[0] }
     }
     return $null
 }
@@ -607,9 +611,13 @@ function Get-ResumeKey([string]$path, [long]$size, [long]$mtime) {
 }
 
 # The keys of every finished file in the resume log lines, for this server
-# only. A torn last line (the run was stopped mid-write) is ignored.
-function Read-ResumeKeys($lines, [string]$server) {
+# only. A torn last line (the run was stopped mid-write) is ignored. With
+# $addedOnly, only the files whose one outcome so far is "added": filed in an
+# earlier run, but Banhall may have failed to read them since, so the run
+# asks about them again (Split-ResumedEntries).
+function Read-ResumeKeys($lines, [string]$server, [switch]$addedOnly) {
     $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $final = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $wantServer = ConvertTo-JsonString $server
     $finished = Get-FinishedOutcomes
     $pattern = '^\{"path":("(?:[^"\\]|\\.)*"),"size":(\d+),"mtime":(-?\d+),"outcome":"([a-z_]+)","server":("(?:[^"\\]|\\.)*")\}\s*$'
@@ -618,9 +626,31 @@ function Read-ResumeKeys($lines, [string]$server) {
         if ("$line" -notmatch $pattern) { continue }
         if ($Matches[5] -ne $wantServer) { continue }
         if ($finished -notcontains $Matches[4]) { continue }
-        [void]$keys.Add($Matches[1] + "|" + $Matches[2] + "|" + $Matches[3])
+        $k = $Matches[1] + "|" + $Matches[2] + "|" + $Matches[3]
+        if ($addedOnly -and $Matches[4] -ne "added") { [void]$final.Add($k); continue }
+        [void]$keys.Add($k)
     }
+    if ($addedOnly) { $keys.ExceptWith($final) }
     return ,$keys
+}
+
+# The run's files ($entries, {Rel; Size; MtimeMs}) split by the resume log,
+# each file's key worked out once (a run can hold 20,000 files): Keep, the
+# files still to ask about or send; Resumed, how many finished in an earlier
+# run; Recheck, those of them the log has only as "added" ($addedKeys), to
+# ask Banhall about again.
+function Split-ResumedEntries($entries, $doneKeys, $addedKeys) {
+    $keep = New-Object System.Collections.Generic.List[object]
+    $recheck = New-Object System.Collections.Generic.List[object]
+    $resumed = 0
+    foreach ($e in @($entries)) {
+        if ($null -eq $e) { continue }
+        $k = Get-ResumeKey $e.Rel $e.Size $e.MtimeMs
+        if ($null -eq $doneKeys -or -not $doneKeys.Contains($k)) { $keep.Add($e); continue }
+        $resumed++
+        if ($null -ne $addedKeys -and $addedKeys.Contains($k)) { $recheck.Add($e) }
+    }
+    return [pscustomobject]@{ Keep = $keep.ToArray(); Resumed = $resumed; Recheck = $recheck.ToArray() }
 }
 
 # Last-changed time in milliseconds since 1970, as the server stores it.
@@ -1158,7 +1188,10 @@ function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $ite
                         $r.Job.NotBefore = [DateTime]::UtcNow.AddMilliseconds((Get-RetryDelayMs ($r.Job.Attempt - 1)))
                         $retry.Add($r.Job)
                     } else {
-                        & $onDone $r.Job.Item "skipped" "upload_failed" "the upload took too long" ([long]0)
+                        # The read finished before the upload ran out of
+                        # time, so OneDrive downloaded the file: report its
+                        # size, so an online-only file gets its space back.
+                        & $onDone $r.Job.Item "skipped" "upload_failed" "the upload took too long" ([long]$r.Job.Item.Size)
                     }
                     continue
                 }
@@ -1254,7 +1287,9 @@ function Invoke-StageBuffer([string]$base, [string]$key, [string]$batchKey, $buf
 # Send the files not taken in to Banhall's "not taken in" list, 200 at a
 # time. Best effort: returns how many the server recorded; a failure here
 # never stops the run (skipped-files.csv still lists them). $onSent, when
-# given, runs with the skips of each group the server accepted.
+# given, runs with the skips of each group the server accepted. Accepted
+# means Banhall said how many it recorded: a 200 from a proxy or a Wi-Fi
+# sign-in page, with no "recorded" in it, is not Banhall.
 function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips, [scriptblock]$onSent) {
     $list = @($skips)
     $recorded = 0
@@ -1274,10 +1309,9 @@ function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips
         $body = [ordered]@{ skips = $rows.ToArray() }
         if ($batchKey) { $body = [ordered]@{ batchKey = $batchKey; skips = $rows.ToArray() } }
         $res = Invoke-BanhallApiRetry $base $key "/ingestion/skips" $body
-        if ($res.Status -ge 200 -and $res.Status -lt 300) {
-            $n = 0
-            if ($null -ne $res.Data -and $null -ne $res.Data.recorded) { $n = [int]$res.Data.recorded } else { $n = $rows.Count }
-            $recorded += $n
+        if ($res.Status -ge 200 -and $res.Status -lt 300 -and $null -ne $res.Data -and
+            $res.Data.PSObject.Properties['recorded'] -and "$($res.Data.recorded)" -match '^\d+$') {
+            $recorded += [int]"$($res.Data.recorded)"
             if ($onSent) { & $onSent @($list[$start..$end]) }
         }
     }

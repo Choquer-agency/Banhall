@@ -67,6 +67,10 @@
 
   const restoreItems = useMutation(api.ingestion.restoreItems);
   let putBack = $state<Set<string>>(new Set());
+  // Each opening starts afresh: a file put back before may be in Deleted again by now.
+  $effect(() => {
+    if (!open) putBack = new Set();
+  });
 
   async function restore(itemId: Id<"ingestionItems">) {
     try {

@@ -80,6 +80,19 @@ export const UPLOAD_TRIES = 4;
 /** The first wait before a retry; each later wait is three times the one before. */
 export const UPLOAD_RETRY_BASE_MS = 1_000;
 
+/** The slowest upload speed one try allows for: 50 KB a second. */
+export const UPLOAD_SLOWEST_BYTES_PER_SECOND = 50 * 1024;
+
+/**
+ * How long one try may take to send `size` bytes: 120 s, or longer for a
+ * big file, so a 50 MB PDF on a slow connection (about 17 minutes at 50 KB a
+ * second) can finish instead of failing every try.
+ */
+export function uploadDeadlineMs(size: number): number {
+  const bySize = Number.isFinite(size) && size > 0 ? Math.ceil((size / UPLOAD_SLOWEST_BYTES_PER_SECOND) * 1000) : 0;
+  return Math.max(POST_TIMEOUT_MS, bySize);
+}
+
 /** The words for a file the browser could not read. */
 export const UNREADABLE_REASON = "Could not read the file. If it is in OneDrive, make it available offline and try again.";
 
@@ -117,16 +130,16 @@ function failureReason(error: unknown, status: number | null): string {
 }
 
 /** Waits for `wait`, but stops at once (rejecting with the abort reason) when `signal` aborts. */
-function untilAborted(wait: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+function untilAborted<T>(wait: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return wait;
   signal.throwIfAborted();
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const stop = () => reject(signal.reason);
     signal.addEventListener("abort", stop, { once: true });
     wait.then(
-      () => {
+      (value) => {
         signal.removeEventListener("abort", stop);
-        resolve();
+        resolve(value);
       },
       (error: unknown) => {
         signal.removeEventListener("abort", stop);
@@ -139,8 +152,9 @@ function untilAborted(wait: Promise<void>, signal: AbortSignal | undefined): Pro
 /**
  * Sends bytes already in memory to Convex storage. `nextUrl` gives an
  * upload URL for each try (the first may be one asked for in a group). Up to
- * `tries` tries, waiting retryDelayMs between them; an abort stops at once.
- * Never throws for a failed upload: it says why instead.
+ * `tries` tries, waiting retryDelayMs between them, each try given
+ * uploadDeadlineMs for its size; an abort stops at once, also while a URL is
+ * asked for. Never throws for a failed upload: it says why instead.
  */
 export async function uploadBytes({
   body,
@@ -169,13 +183,13 @@ export async function uploadBytes({
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const url = await withUploadTimeout(nextUrl(attempt));
+      const url = await untilAborted(withUploadTimeout(nextUrl(attempt)), signal);
       signal?.throwIfAborted();
       const deadline = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           reject(new UploadTimeoutError());
           controller.abort();
-        }, POST_TIMEOUT_MS);
+        }, uploadDeadlineMs(body.size));
       });
       const transfer = async () => {
         const response = await uploadFetch(url, {
