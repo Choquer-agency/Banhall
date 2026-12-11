@@ -952,9 +952,11 @@ resume_line() {
 # both) is fine, and so is the byte-order mark Windows PowerShell 5.1 puts at
 # the start of a file it makes. Finished: added, here, in_deleted, refused
 # (written only for a lasting reason, see is_lasting_refusal).
-# With $3 = "added", only the files whose one outcome so far is "added": filed
-# in an earlier run, but Banhall may have failed to read them since, so the
-# run asks about them again (see "Asked again" below).
+# With $3 = "recheck", only the files whose outcomes so far are all "added"
+# or "here": filed in an earlier run, or already in Banhall, but Banhall may
+# still fail to read them ("here" also means still waiting to be read), so the
+# run asks about them again (see "Asked again" below). Only "in_deleted" and a
+# lasting "refused" are final without asking.
 resume_keys() {
   [ -f "$1" ] || return 0
   local want
@@ -970,8 +972,8 @@ resume_keys() {
       if (match(tail, /^","size":[0-9]+,"mtime":-?[0-9]+,"outcome":"(added|here|in_deleted|refused)",/) && substr(tail, RLENGTH + 1) == want) {
         split(substr(tail, 1, RLENGTH - 1), parts, /[:,]/)
         k = p "\t" parts[3] "\t" parts[5]
-        if (only != "added") { print k; next }
-        if (parts[7] != "\"added\"") { final[k] = 1; next }
+        if (only != "recheck") { print k; next }
+        if (parts[7] != "\"added\"" && parts[7] != "\"here\"") { final[k] = 1; next }
         if (!(k in seen)) { seen[k] = 1; order[++n] = k }
       }
     }
@@ -1098,8 +1100,15 @@ progress_line() {
     }'
 }
 
-# One CSV field, quoted.
-csv_field() { printf '"%s"' "$(printf '%s' "$1" | sed 's/"/""/g')"; }
+# One CSV field, quoted. A value that starts with = + - @, a tab or a
+# carriage return gets a ' in front, as the Import page's list does (csvCell
+# in src/lib/components/import/importSkips.ts): Excel would otherwise run it
+# as a formula when the admin opens skipped-files.csv.
+csv_field() {
+  local v="$1"
+  case "$v" in [-=+@]*|$'\t'*|$'\r'*) v="'$v" ;; esac
+  printf '"%s"' "$(printf '%s' "$v" | sed 's/"/""/g')"
+}
 
 # skipped-files.csv next to this script, rewritten each run.
 write_skip_list() {
@@ -1118,9 +1127,12 @@ write_skip_list() {
 # Send the skip-list lines not sent yet to Banhall, 200 at a time, less
 # those an earlier run already sent with the same reason. Best effort:
 # skipped-files.csv lists them either way. The ones Banhall recorded are
-# remembered in $SKIPS_DONE.
+# remembered in $SKIPS_DONE. The HTTP status of the first group Banhall did
+# not accept is left in SKIPS_FAILED (empty when every group went), for
+# send_skips_before_exit.
 send_skips() {
-  local total part req pending
+  local total part req pending status
+  SKIPS_FAILED=""
   total="$(wc -l < "$SKIPLIST" | tr -d ' ')"
   [ "$SKIPS_SENT" -lt "$total" ] || return 0
   sent_skip_keys "$SKIPS_DONE" "$APP_URL" > "$WORK/sent-keys.tsv"
@@ -1129,6 +1141,8 @@ send_skips() {
   SKIPS_SENT="$total"
   rm -f "$WORK"/skp.*
   [ -s "$WORK/skips-new.tsv" ] || return 0
+  # A run that ends with nothing to send has no run id yet.
+  [ -n "${BATCH_KEY:-}" ] || start_batch
   split -a 4 -l 200 "$WORK/skips-new.tsv" "$WORK/skp."
   for part in "$WORK"/skp.*; do
     [ -f "$part" ] || continue
@@ -1155,14 +1169,38 @@ send_skips() {
         END { print "]}" }' > "$req"
     # Remembered only when Banhall says how many it recorded: a 200 from a
     # proxy or a Wi-Fi sign-in page is not Banhall.
-    case "$(api_post /ingestion/skips "$req" "$WORK/skips-resp.json")" in
+    status="$(api_post /ingestion/skips "$req" "$WORK/skips-resp.json")"
+    case "$status" in
       2??)
         if grep -q '"recorded"[[:space:]]*:' "$WORK/skips-resp.json" 2>/dev/null; then
           [ ! -s "$pending" ] || cat "$pending" >> "$SKIPS_DONE" 2>/dev/null
+        else
+          [ -n "$SKIPS_FAILED" ] || SKIPS_FAILED="$status"
         fi ;;
+      *) [ -n "$SKIPS_FAILED" ] || SKIPS_FAILED="$status" ;;
     esac
     rm -f "$part" "$pending"
   done
+}
+
+# One run id for the whole run, so Banhall lists it as one batch.
+start_batch() {
+  BATCH_KEY="uploader-$(date -u +%Y%m%d-%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+  log_line "RUN	$BATCH_KEY"
+}
+
+# A run that ends with nothing to send still tells Banhall about the files it
+# left out, so History lists them (a remembered one only once, as in a normal
+# run). When Banhall cannot be reached, the run stops the way a normal run
+# does. An older server without the route (HTTP 404) is passed quietly.
+send_skips_before_exit() {
+  SKIPS_SENT=0
+  send_skips
+  case "$SKIPS_FAILED" in
+    "") return 0 ;;
+    404) log_line "SKIPS	not sent: older server"; return 0 ;;
+  esac
+  abort_run "$(abort_kind "$SKIPS_FAILED")" "skips: HTTP $SKIPS_FAILED"
 }
 
 # Stop a run the server or the network cut short. Finished files are in the
@@ -1242,6 +1280,18 @@ release_run_lock() {
   RUN_LOCK_HELD=0
 }
 
+# META lines (rel<TAB>full<TAB>size<TAB>mtime in ms) from the stat lines in
+# $1 (size<TAB>seconds<TAB>full path) for the FILELIST lines in $2. A file
+# with no stat line (gone, or unreadable, since the walk) goes to $SKIPLIST
+# as unreadable. The date is printed with %.0f: an awk that turns a large
+# number into text with CONVFMT ("%.6g") would print 1.797e+12, and two dates
+# minutes apart would look the same.
+meta_rows() {
+  LC_ALL=C awk -F'\t' -v skips="$SKIPLIST" 'FILENAME == ARGV[1] { sz[$3] = $1; mt[$3] = $2; next }
+    ($2 in sz) { printf "%s\t%s\t%s\t%.0f\n", $1, $2, sz[$2], mt[$2] * 1000; next }
+    { printf "%s\t-\tunreadable\tits size and date could not be read\n", $1 >> skips }' "$1" "$2"
+}
+
 # The keep/skip split for the resume log: lines of $2 (META:
 # rel<TAB>full<TAB>size<TAB>mtime) whose path, size AND date match a finished
 # file in the resume_keys lines of $1 are dropped; the rest go to stdout. A
@@ -1265,14 +1315,15 @@ resumed_rows() {
       (($1 "\t" $4 "\t" $5) in want) { print $2 "\t" $3 "\t" $4 "\t" $5 }' "$1" -
 }
 
-# Asked again: a file the resume log has only as "added" was filed in an
-# earlier run, but Banhall may have failed to read it since. $1 holds those
-# files as META lines; Banhall is asked about them by path, size and date
-# (500 at a time, no bytes read). The ones it answers "changed" or "new" are
-# printed, to be sent again; "in_deleted" is written to the resume log.
-# "here" is not written: Banhall also says "here" for a file still waiting to
-# be read, and that read can still fail, so the file is asked about again on
-# every run (one call per 500 files). When Banhall cannot be
+# Asked again: a file the resume log has only as "added" or "here" was filed
+# in an earlier run or was already in Banhall, but Banhall may have failed to
+# read it since ("here" also means still waiting to be read, staged from the
+# Import page or another kit). $1 holds those files as META lines; Banhall is
+# asked about them by path, size and date (500 at a time, no bytes read). The
+# ones it answers "changed" or "new" are printed, to be sent again;
+# "in_deleted" is written to the resume log. "here" is not written again, so
+# the file is asked about again on every run (one call per 500 files). When
+# Banhall cannot be
 # asked (no connection, or an older server without /ingestion/check), the
 # rest stay skipped as before: nothing printed, nothing lost.
 recheck_added() {
@@ -1451,6 +1502,10 @@ SORTED="$(mktemp)"
 SKIPLIST="$(mktemp)"
 WORK="$(mktemp -d)"
 trap 'rm -f "$FILELIST" "$EXTLIST" "$SCANLOG" "$SORTED" "$SKIPLIST"; rm -rf "$WORK"; release_run_lock "$RUN_LOCK"' EXIT
+# The resume log and the skips Banhall already has, one of each per server.
+RESUME="$SCRIPT_DIR/$(resume_log_name "$APP_URL")"
+SKIPS_DONE="$SCRIPT_DIR/$(skips_sent_name "$APP_URL")"
+BATCH_KEY=""
 # The server reads clientName from the first path segment and fiscalYear from
 # the second (`Client/Fiscal year/…`): it rejects a one-segment path; it
 # accepts two but classifies the directory part alone, so the fiscal year is
@@ -1537,6 +1592,11 @@ if [ "$COUNT" -eq 0 ]; then
   if write_skip_list && [ "$WALK_ERRORS" -eq 0 ]; then
     echo "Files not taken in are listed in $SCRIPT_DIR/skipped-files.csv"
   fi
+  # Banhall hears about them too, but only from folders under an
+  # Applications folder: a folder with no documents and no Applications
+  # folder above it is most likely the wrong pick, and the names of the files
+  # in it are not Banhall's to keep.
+  [ "${#UNANCHORED[@]}" -gt 0 ] || send_skips_before_exit
   echo "Nothing to upload."
   pause_exit 0
 fi
@@ -1547,23 +1607,19 @@ META="$WORK/meta.tsv"
 if stat -f '%z' / >/dev/null 2>&1; then STAT_FMT=(-f '%z	%m	%N' --); else STAT_FMT=(-c '%s	%Y	%n' --); fi
 cut -f2 "$FILELIST" | tr '\n' '\0' | xargs -0 stat "${STAT_FMT[@]}" 2>/dev/null > "$WORK/stat.tsv" || true
 # A file gone (or unreadable) between the walk and now is listed, not lost.
-LC_ALL=C awk -F'\t' -v skips="$SKIPLIST" 'FILENAME == ARGV[1] { sz[$3] = $1; mt[$3] = $2; next }
-  ($2 in sz) { printf "%s\t%s\t%s\t%s\n", $1, $2, sz[$2], mt[$2] * 1000; next }
-  { printf "%s\t-\tunreadable\tits size and date could not be read\n", $1 >> skips }' "$WORK/stat.tsv" "$FILELIST" > "$META"
+meta_rows "$WORK/stat.tsv" "$FILELIST" > "$META"
 
 # Files finished in an earlier run (same path, size and date) are not even
 # asked about again.
-RESUME="$SCRIPT_DIR/$(resume_log_name "$APP_URL")"
-SKIPS_DONE="$SCRIPT_DIR/$(skips_sent_name "$APP_URL")"
 resume_keys "$RESUME" "$APP_URL" > "$WORK/done.tsv"
 drop_resumed "$WORK/done.tsv" "$META" "$WORK/resumed.txt" > "$WORK/meta2.tsv"
 RESUMED="$(cat "$WORK/resumed.txt")"
-# Files logged only as "added" are asked about again (recheck_added): one
-# Banhall failed to read goes back into the files to send.
+# Files logged only as "added" or "here" are asked about again
+# (recheck_added): one Banhall failed to read goes back into the files to send.
 if [ "$RESUMED" -gt 0 ]; then
-  resume_keys "$RESUME" "$APP_URL" added > "$WORK/added.tsv"
-  if [ -s "$WORK/added.tsv" ]; then
-    resumed_rows "$WORK/added.tsv" "$META" > "$WORK/recheck.tsv"
+  resume_keys "$RESUME" "$APP_URL" recheck > "$WORK/recheck-keys.tsv"
+  if [ -s "$WORK/recheck-keys.tsv" ]; then
+    resumed_rows "$WORK/recheck-keys.tsv" "$META" > "$WORK/recheck.tsv"
     recheck_added "$WORK/recheck.tsv" > "$WORK/back.tsv"
     BACK="$(wc -l < "$WORK/back.tsv" | tr -d ' ')"
     if [ "$BACK" -gt 0 ]; then
@@ -1592,6 +1648,7 @@ COUNT="$(wc -l < "$META" | tr -d ' ')"
 if [ "$COUNT" -eq 0 ]; then
   echo "Nothing new to send."
   write_skip_list && echo "Files not taken in are listed in $SCRIPT_DIR/skipped-files.csv"
+  send_skips_before_exit
   pause_exit 0
 fi
 
@@ -1621,9 +1678,7 @@ else
   esac
 fi
 
-# One run id for the whole run, so Banhall lists it as one batch.
-BATCH_KEY="uploader-$(date -u +%Y%m%d-%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-log_line "RUN	$BATCH_KEY"
+start_batch
 ADDED=0; HERE=0
 # A test batch tells Banhall only about the files it sends: the files the
 # walk left out across the tree wait for a full run.

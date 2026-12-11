@@ -1888,7 +1888,8 @@ try {
         (Expect "resumed" $true $second.Text.Contains("5 file(s) were finished in an earlier run")),
         # FR-3: the 3 files logged only as "added" are asked about again (no
         # bytes read), then the passing refusal goes through the usual check.
-        (Expect "the added files are asked again, then the passing refusal" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")),
+        # Round 4 (GR-2): old.pdf, logged "here" by the first run, is asked about again too.
+        (Expect "the added and here files are asked again, then the passing refusal" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Cedarline Systems/2025 - Mar 31/Submitted/old.pdf|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")),
         (Expect "only the passing refusal is sent again" "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newStaged -join "|")),
         (Expect "only its outcome is sent, no walk skip again" "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt=refused" ($newSkips -join "|")) |
             Where-Object { $_ } | Select-Object -First 1
@@ -1905,7 +1906,8 @@ try {
         $newStaged = @(@($fullState.Staged) | Select-Object -Skip $stagedBefore | ForEach-Object { "$($_.path)" })
         (Expect "exit" 0 $secondB.Exit),
         (Expect "resumed" $true $secondB.Text.Contains("5 file(s) were finished in an earlier run")),
-        (Expect "the added files are asked again, then the passing refusal" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")),
+        # Round 4 (GR-2): old.pdf, logged "here", is asked about again as well.
+        (Expect "the added and here files are asked again, then the passing refusal" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Cedarline Systems/2025 - Mar 31/Submitted/old.pdf|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")),
         (Expect "only the passing refusal is sent again" "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newStaged -join "|")),
         (Expect "no here line written for them" 0 @(@($doneLog | ForEach-Object { Get-Content -LiteralPath $_.FullName }) | Where-Object { "$_".Contains("PD final.pdf") -and "$_".Contains('"outcome":"here"') }).Count) |
             Where-Object { $_ } | Select-Object -First 1
@@ -2047,8 +2049,9 @@ if (-not $bashForKit) {
             (Expect "exit" 0 $shExit2),
             (Expect "resumed" $true $shText2.Contains("5 file(s) were finished in an earlier run")),
             # FR-3: the 3 files logged only as "added" are asked about again
-            # (no bytes read), besides the unfinished ones.
-            (Expect "unfinished and added files are asked about" "Cedarline Systems/2025 - Mar 31/Submitted/no answer.txt|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Société Northgate/2025 - Dec 31/Drafts/PD ""draft"".docx" ($newChecks -join "|")),
+            # (no bytes read), besides the unfinished ones. Round 4 (GR-2):
+            # old.pdf, logged "here" by the first run, is asked about again too.
+            (Expect "unfinished, added and here files are asked about" "Cedarline Systems/2025 - Mar 31/Submitted/no answer.txt|Cedarline Systems/2025 - Mar 31/Submitted/old.pdf|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Société Northgate/2025 - Dec 31/Drafts/PD ""draft"".docx" ($newChecks -join "|")),
             (Expect "only their outcomes are sent" "refused,upload_failed" ($newSkips -join ",")) |
                 Where-Object { $_ } | Select-Object -First 1
         }
@@ -2060,7 +2063,8 @@ if (-not $bashForKit) {
         Check "scale full run (macOS shell) a file Banhall said is here is asked about again on later runs" {
             $newChecks = @(@($shState.Checked) | Select-Object -Skip $checkedBefore | ForEach-Object { "$($_.path)" } | Sort-Object)
             (Expect "exit" 0 $shExit2b),
-            (Expect "unfinished and added files are asked about again" "Cedarline Systems/2025 - Mar 31/Submitted/no answer.txt|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Société Northgate/2025 - Dec 31/Drafts/PD ""draft"".docx" ($newChecks -join "|")) |
+            # Round 4 (GR-2): old.pdf, logged "here", is asked about again as well.
+            (Expect "unfinished, added and here files are asked about again" "Cedarline Systems/2025 - Mar 31/Submitted/no answer.txt|Cedarline Systems/2025 - Mar 31/Submitted/old.pdf|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Société Northgate/2025 - Dec 31/Drafts/PD ""draft"".docx" ($newChecks -join "|")) |
                 Where-Object { $_ } | Select-Object -First 1
         }
         Get-ChildItem -LiteralPath $kit -Filter "upload-done-*.txt" | Remove-Item
@@ -4043,7 +4047,7 @@ try {
 # ============================================================================
 # Fix round 3 (final review): FR-2 and FR-3, for both scripts
 # ============================================================================
-Check "fixes-r3 FR-3: Read-ResumeKeys -addedOnly keeps only files logged as added, and Split-ResumedEntries splits the run once" {
+Check "fixes-r3 FR-3: Read-ResumeKeys -toRecheck keeps only files logged as added or here, and Split-ResumedEntries splits the run once" {
     $srv = "https://halden.convex.site"
     $lines = @(
         (Format-ResumeLine "Halden Foods/2026/a.pdf" 1 10 "added" $srv),
@@ -4051,28 +4055,38 @@ Check "fixes-r3 FR-3: Read-ResumeKeys -addedOnly keeps only files logged as adde
         (Format-ResumeLine "Halden Foods/2026/b.pdf" 2 20 "here" $srv),
         (Format-ResumeLine "Halden Foods/2026/c.pdf" 3 30 "in_deleted" $srv),
         (Format-ResumeLine 'Halden Foods/2026/d "q".pdf' 4 40 "added" $srv),
-        (Format-ResumeLine "Halden Foods/2026/e.pdf" 5 50 "added" "https://other.convex.site")
+        (Format-ResumeLine "Halden Foods/2026/e.pdf" 5 50 "added" "https://other.convex.site"),
+        (Format-ResumeLine "Halden Foods/2026/f.pdf" 6 60 "here" $srv),
+        (Format-ResumeLine "Halden Foods/2026/g.pdf" 7 70 "here" $srv),
+        (Format-ResumeLine "Halden Foods/2026/g.pdf" 7 70 "refused" $srv)
     )
     $done = Read-ResumeKeys $lines $srv
-    $added = Read-ResumeKeys $lines $srv -addedOnly
+    $added = Read-ResumeKeys $lines $srv -toRecheck
     $entries = @(
         [pscustomobject]@{ Rel = "Halden Foods/2026/a.pdf"; Size = 1; MtimeMs = 10 },
         [pscustomobject]@{ Rel = "Halden Foods/2026/b.pdf"; Size = 2; MtimeMs = 20 },
         [pscustomobject]@{ Rel = "Halden Foods/2026/c.pdf"; Size = 3; MtimeMs = 30 },
         [pscustomobject]@{ Rel = 'Halden Foods/2026/d "q".pdf'; Size = 4; MtimeMs = 40 },
         [pscustomobject]@{ Rel = "Halden Foods/2026/e.pdf"; Size = 5; MtimeMs = 50 },
-        [pscustomobject]@{ Rel = "Halden Foods/2026/a.pdf"; Size = 1; MtimeMs = 11 }
+        [pscustomobject]@{ Rel = "Halden Foods/2026/a.pdf"; Size = 1; MtimeMs = 11 },
+        [pscustomobject]@{ Rel = "Halden Foods/2026/f.pdf"; Size = 6; MtimeMs = 60 },
+        [pscustomobject]@{ Rel = "Halden Foods/2026/g.pdf"; Size = 7; MtimeMs = 70 }
     )
     $split = Split-ResumedEntries $entries $done $added
     $none = Split-ResumedEntries $entries $null $null
-    (Expect "finished keys" 4 $done.Count),
-    (Expect "added-only keys" 2 $added.Count),
-    (Expect "a is added-only" $true $added.Contains((Get-ResumeKey "Halden Foods/2026/a.pdf" 1 10))),
-    (Expect "b became here" $false $added.Contains((Get-ResumeKey "Halden Foods/2026/b.pdf" 2 20))),
+    # Round 4 (GR-2): "here" is asked about again like "added" (b and f); only
+    # in_deleted (c) and a lasting refused (g) are final.
+    (Expect "finished keys" 6 $done.Count),
+    (Expect "keys to ask about again" 4 $added.Count),
+    (Expect "a is asked again" $true $added.Contains((Get-ResumeKey "Halden Foods/2026/a.pdf" 1 10))),
+    (Expect "b (added, then here) is asked again" $true $added.Contains((Get-ResumeKey "Halden Foods/2026/b.pdf" 2 20))),
+    (Expect "f (here only) is asked again" $true $added.Contains((Get-ResumeKey "Halden Foods/2026/f.pdf" 6 60))),
+    (Expect "c (in_deleted) is final" $false $added.Contains((Get-ResumeKey "Halden Foods/2026/c.pdf" 3 30))),
+    (Expect "g (here, then refused) is final" $false $added.Contains((Get-ResumeKey "Halden Foods/2026/g.pdf" 7 70))),
     (Expect "kept: other server and a changed date" "Halden Foods/2026/e.pdf|Halden Foods/2026/a.pdf" ((@($split.Keep) | ForEach-Object { $_.Rel }) -join "|")),
-    (Expect "resumed" 4 $split.Resumed),
-    (Expect "asked again" 'Halden Foods/2026/a.pdf|Halden Foods/2026/d "q".pdf' ((@($split.Recheck) | ForEach-Object { $_.Rel }) -join "|")),
-    (Expect "no resume log keeps all" 6 @($none.Keep).Count),
+    (Expect "resumed" 6 $split.Resumed),
+    (Expect "asked again" 'Halden Foods/2026/a.pdf|Halden Foods/2026/b.pdf|Halden Foods/2026/d "q".pdf|Halden Foods/2026/f.pdf' ((@($split.Recheck) | ForEach-Object { $_.Rel }) -join "|")),
+    (Expect "no resume log keeps all" 8 @($none.Keep).Count),
     (Expect "no resume log asks nothing again" 0 @($none.Recheck).Count) |
         Where-Object { $_ } | Select-Object -First 1
 }
@@ -4223,6 +4237,203 @@ try {
 } finally {
     if ($r3Srv) { Stop-EdgeFakeBanhall $r3Srv $r3State }
     Remove-Item -LiteralPath $r3Dir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ============================================================================
+# Fix round 4 (Greptile review of PR #85): GR-2, GR-7 and GR-8
+# ============================================================================
+# GR-8: a cell Excel would run as a formula gets a ' in front, as on the
+# Import page (csvCell in src/lib/components/import/importSkips.ts).
+Check "fixes-r4 GR-8: a CSV cell that starts with = + - @, a tab or a carriage return gets a ' in front" {
+    $line = Format-SkipCsvLine ([pscustomobject]@{ Path = "=cmd|calc!A0/2026/x.png"; Size = $null; Reason = "file_type"; Detail = "-bad" })
+    $line2 = Format-SkipCsvLine ([pscustomobject]@{ Path = "@Northgate Labs/2026/y.pdf"; Size = 7; Reason = "refused"; Detail = "type" })
+    $q = '"'
+    (Expect "equals" ($q + "'=SUM(A1)" + $q) (ConvertTo-CsvField "=SUM(A1)")),
+    (Expect "plus" ($q + "'+1" + $q) (ConvertTo-CsvField "+1")),
+    (Expect "minus" ($q + "'-1" + $q) (ConvertTo-CsvField "-1")),
+    (Expect "at" ($q + "'@cmd" + $q) (ConvertTo-CsvField "@cmd")),
+    (Expect "tab" ($q + "'`tx" + $q) (ConvertTo-CsvField "`tx")),
+    (Expect "carriage return" ($q + "'`rx" + $q) (ConvertTo-CsvField "`rx")),
+    (Expect "quotes still doubled" ($q + "'=HYPERLINK(" + $q + $q + "http://x" + $q + $q + ")" + $q) (ConvertTo-CsvField '=HYPERLINK("http://x")')),
+    (Expect "plain path unchanged" '"Halden Foods/2026/a.pdf"' (ConvertTo-CsvField "Halden Foods/2026/a.pdf")),
+    (Expect "= inside unchanged" '"a=b"' (ConvertTo-CsvField "a=b")),
+    (Expect "empty" '""' (ConvertTo-CsvField "")),
+    (Expect "null" '""' (ConvertTo-CsvField $null)),
+    (Expect "whole row, path and detail guarded" ($q + "'=cmd|calc!A0/2026/x.png" + $q + ",," + $q + "This type of file is not taken in" + $q + ",file_type," + $q + "'-bad" + $q) $line),
+    (Expect "whole row, size kept" ($q + "'@Northgate Labs/2026/y.pdf" + $q + ",7," + $q + "Banhall refused it" + $q + ",refused," + $q + "type" + $q) $line2) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+$r4Dir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-r4-" + [Guid]::NewGuid().ToString("N"))
+$r4State = New-EdgeFakeState
+$r4Srv = $null
+function New-R4Kit([string]$dir, [string]$flavor, [string]$base) {
+    if ($flavor -eq "ps1") { New-TempKit $dir $base $r4State.Key 2; return }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $t = (Get-Content -LiteralPath (Join-Path $kitDir "banhall-uploader.sh") -Raw).Replace('  https://*) : ;;', '  http*) : ;;')
+    [IO.File]::WriteAllText((Join-Path $dir "banhall-uploader.sh"), $t)
+    $cfg = [ordered]@{ url = $base; key = $r4State.Key; root = "" }
+    [IO.File]::WriteAllText((Join-Path $dir "uploader-config.json"), (ConvertTo-Json -InputObject $cfg))
+}
+function Get-R4Calls([string]$route) {
+    if ($r4State.RouteCalls.ContainsKey($route)) { return [int]$r4State.RouteCalls[$route] }
+    return 0
+}
+function Get-R4Text([string]$path) {
+    if (Test-Path -LiteralPath $path) { return [IO.File]::ReadAllText($path) }
+    return ""
+}
+$r4Flavors = @("ps1")
+if ($bashForKit) { $r4Flavors += "sh" } else { Write-Host "SKIP  fixes-r4 (macOS shell) - bash is not on PATH" }
+try {
+    $r4Srv = Start-EdgeFakeBanhall $r4State
+    foreach ($fl in $r4Flavors) {
+        # --- GR-2: a file Banhall answered "here" for is asked about again ----
+        $apps = Join-Path $r4Dir "$fl-here/Applications"
+        $kit = Join-Path $r4Dir "$fl-here/kit"
+        $relX = "Halden Foods/2026 - Jul 31/Submitted/X $fl.pdf"
+        $relY = "Halden Foods/2026 - Jul 31/Submitted/Y $fl.pdf"
+        New-R3File $apps $relX "x bytes $fl"
+        New-R3File $apps $relY "y bytes $fl"
+        New-R4Kit $kit $fl $r4State.Base
+        $donePath = Join-Path $kit (Get-ResumeLogName $r4State.Base)
+        # Run 1: X was staged from the Import page and is still waiting to be read.
+        $r4State.States[$relX] = "here"
+        $c0 = $r4State.Checked.Count; $s0 = $r4State.Staged.Count
+        $h1 = Invoke-R3Run $kit $fl $apps "y`n`n"
+        $c1 = $r4State.Checked.Count; $s1 = $r4State.Staged.Count
+        $done1 = Get-R4Text $donePath
+        # Run 2: that read failed, so Banhall no longer has X.
+        $r4State.States[$relX] = "new"
+        $h2 = Invoke-R3Run $kit $fl $apps "y`n`n"
+        $c2 = $r4State.Checked.Count; $s2 = $r4State.Staged.Count
+        # Run 3: X was deleted in Banhall; run 4 then asks only about Y.
+        $r4State.States[$relX] = "in_deleted"
+        $h3 = Invoke-R3Run $kit $fl $apps "`n"
+        $c3 = $r4State.Checked.Count; $s3 = $r4State.Staged.Count
+        $h4 = Invoke-R3Run $kit $fl $apps "`n"
+        $c4 = $r4State.Checked.Count
+        $done4 = Get-R4Text $donePath
+        Check "fixes-r4 GR-2 ($fl): a file Banhall answered here for is asked about again next run, sent again when its read failed, and final once deleted" {
+            $hashed = @(@($r4State.Checked)[$c1..($c2 - 1)] | Where-Object { $_.PSObject.Properties['hash'] }).Count
+            (Expect "run 1 exit" 0 $h1.Exit),
+            (Expect "run 1 sent only Y" $relY (Get-R3Paths $r4State.Staged $s0 $s1)),
+            (Expect "run 1 logged X as here" $true ($done1 -match ('"path":"' + [regex]::Escape($relX) + '","size":\d+,"mtime":-?\d+,"outcome":"here"'))),
+            (Expect "run 2 exit" 0 $h2.Exit),
+            (Expect "run 2 asked about X and Y again, then X in the usual check" ((@($relX, $relX, $relY) | Sort-Object) -join "|") (Get-R3Paths $r4State.Checked $c1 $c2)),
+            (Expect "run 2 asked by path, size and date only" 0 $hashed),
+            (Expect "run 2 says one goes again" $true $h2.Text.Contains("Banhall could not use 1 file(s) sent in an earlier run, so they are sent again.")),
+            (Expect "run 2 sent X again" $relX (Get-R3Paths $r4State.Staged $s1 $s2)),
+            (Expect "run 3 exit" 0 $h3.Exit),
+            (Expect "run 3 asked about X and Y" ((@($relX, $relY) | Sort-Object) -join "|") (Get-R3Paths $r4State.Checked $c2 $c3)),
+            (Expect "run 3 sent nothing" 0 ($s3 - $s2)),
+            (Expect "X is final once deleted" $true ($done4 -match ('"path":"' + [regex]::Escape($relX) + '","size":\d+,"mtime":-?\d+,"outcome":"in_deleted"'))),
+            (Expect "run 4 exit" 0 $h4.Exit),
+            (Expect "run 4 asked only about Y" $relY (Get-R3Paths $r4State.Checked $c3 $c4)),
+            (Expect "server errors" "" ($r4State.ServerErrors -join ";")) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+
+        # --- GR-7: a run with nothing to send still sends its skips -----------
+        $appsS = Join-Path $r4Dir "$fl-skips/Applications"
+        $kitS = Join-Path $r4Dir "$fl-skips/kit"
+        $P = "Northgate Labs $fl/2026 - Jul 31/Submitted"
+        New-R3File $appsS "$P/PD.pdf" "pd $fl"
+        New-R3File $appsS "$P/scan.png" "png $fl"
+        $fs = [IO.File]::Create((Join-Path $appsS "$P/big.docx"))
+        try { $fs.SetLength(16MB) } finally { $fs.Dispose() }
+        # A whole-second date, so the Mac kit (seconds times 1000) and this
+        # harness agree on the key of the file finished earlier.
+        $pd = Get-Item -LiteralPath (Join-Path $appsS "$P/PD.pdf")
+        $pd.LastWriteTimeUtc = [DateTime]::new(2026, 1, 2, 3, 4, 5, [DateTimeKind]::Utc)
+        $pd = Get-Item -LiteralPath $pd.FullName
+        $probe = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+        $probe.Start(); $deadBase = "http://127.0.0.1:" + $probe.LocalEndpoint.Port; $probe.Stop()
+        New-R4Kit $kitS $fl $r4State.Base
+        foreach ($srvUrl in @($r4State.Base, $deadBase)) {
+            [IO.File]::WriteAllText((Join-Path $kitS (Get-ResumeLogName $srvUrl)), (Format-ResumeLine "$P/PD.pdf" $pd.Length (Get-FileMtimeMs $pd) "in_deleted" $srvUrl) + "`n")
+        }
+        $sentPath = Join-Path $kitS (Get-SentSkipsLogName $r4State.Base)
+        $csvPathS = Join-Path $kitS "skipped-files.csv"
+        $logPathS = Join-Path $kitS "upload-log.txt"
+        # A cancelled run sends nothing, as before.
+        New-R3File $appsS "$P/new.pdf" "new $fl"
+        $k0 = Get-R4Calls "/ingestion/skips"
+        $g0 = Invoke-R3Run $kitS $fl $appsS "n`n"
+        $k1 = Get-R4Calls "/ingestion/skips"
+        Remove-Item -LiteralPath (Join-Path $appsS "$P/new.pdf")
+        $q1 = Get-R4Calls "/ingestion/check"; $n1 = $r4State.Skips.Count
+        $g1 = Invoke-R3Run $kitS $fl $appsS "`n"
+        $k2 = Get-R4Calls "/ingestion/skips"; $q2 = Get-R4Calls "/ingestion/check"; $n2 = $r4State.Skips.Count
+        $log1 = Get-R4Text $logPathS
+        $g2 = Invoke-R3Run $kitS $fl $appsS "`n"
+        $k3 = Get-R4Calls "/ingestion/skips"
+        Remove-Item -LiteralPath $sentPath -ErrorAction SilentlyContinue
+        Add-RouteFault $r4State "/ingestion/skips" 404 '{"error":"not found"}'
+        $g3 = Invoke-R3Run $kitS $fl $appsS "`n"
+        $log3 = Get-R4Text $logPathS
+        $remembered3 = Test-Path -LiteralPath $sentPath
+        Add-RouteFault $r4State "/ingestion/skips" 503 '{"error":"off"}'
+        $g4 = Invoke-R3Run $kitS $fl $appsS "`n"
+        New-R4Kit $kitS $fl $deadBase
+        Remove-Item -LiteralPath $csvPathS -ErrorAction SilentlyContinue
+        $env:RETRY_UNIT = "0"
+        try { $g5 = Invoke-R3Run $kitS $fl $appsS "`n" } finally { Remove-Item Env:RETRY_UNIT -ErrorAction SilentlyContinue }
+        $csv5 = Get-R4Text $csvPathS
+        Check "fixes-r4 GR-7 ($fl): a run with nothing to send still sends its skips once, a cancel sends none, and a server that cannot be reached is named" {
+            $sent = @(@($r4State.Skips)[$n1..($n2 - 1)] | ForEach-Object { "$($_.path)=$($_.reason)" } | Sort-Object)
+            $alarm = "Lost the connection|not accepting uploads|answered with an error|access key"
+            (Expect "cancel exit" 0 $g0.Exit),
+            (Expect "cancel says so" $true $g0.Text.Contains("Cancelled. Nothing was uploaded.")),
+            (Expect "cancel sends no skips" 0 ($k1 - $k0)),
+            (Expect "run 1 exit" 0 $g1.Exit),
+            (Expect "run 1 has nothing to send" $true $g1.Text.Contains("Nothing new to send.")),
+            (Expect "run 1 sent the too large and the wrong type" "$P/big.docx=too_large|$P/scan.png=file_type" ($sent -join "|")),
+            (Expect "run 1 one call" 1 ($k2 - $k1)),
+            (Expect "the finished file is not asked about" 0 ($q2 - $q1)),
+            (Expect "run 1 logged a run id" $true ($log1 -match "(?m)^RUN\tuploader-\d{8}-\d{6}-[0-9a-f]{8}")),
+            (Expect "run 2 exit" 0 $g2.Exit),
+            (Expect "run 2 sends no skip twice" 0 ($k3 - $k2)),
+            (Expect "404 exit" 0 $g3.Exit),
+            (Expect "404 no alarm" $false ($g3.Text -match $alarm)),
+            (Expect "404 nothing remembered" $false $remembered3),
+            (Expect "404 noted in the log" $true ($log3 -match "(?m)^SKIPS\tnot sent: older server")),
+            (Expect "503 exit" 1 $g4.Exit),
+            (Expect "503 says so" $true $g4.Text.Contains("not accepting uploads right now")),
+            (Expect "no connection exit" 1 $g5.Exit),
+            (Expect "no connection says so" $true $g5.Text.Contains("Lost the connection to Banhall.")),
+            (Expect "no connection still lists them" $true $csv5.Contains("big.docx")),
+            (Expect "server errors" "" ($r4State.ServerErrors -join ";")) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+
+        # --- GR-7: a folder with no documents at all --------------------------
+        $appsZ = Join-Path $r4Dir "$fl-zero/Applications"
+        $looseZ = Join-Path $r4Dir "$fl-zero/Pictures"
+        $kitZ = Join-Path $r4Dir "$fl-zero/kit"
+        $kitZ2 = Join-Path $r4Dir "$fl-zero/kit2"
+        New-R3File $appsZ "Cedarline Systems $fl/2025 - Mar 31/Submitted/photo.png" "png $fl"
+        New-R3File $looseZ "Cedarline Systems $fl/2025 - Mar 31/holiday.png" "png $fl"
+        New-R4Kit $kitZ $fl $r4State.Base
+        New-R4Kit $kitZ2 $fl $r4State.Base
+        $n3 = $r4State.Skips.Count
+        $z1 = Invoke-R3Run $kitZ $fl $appsZ "`n"
+        $n4 = $r4State.Skips.Count
+        $z2 = Invoke-R3Run $kitZ2 $fl $looseZ "`n"
+        $n5 = $r4State.Skips.Count
+        Check "fixes-r4 GR-7 ($fl): a folder with no documents sends its skips only when it is under an Applications folder" {
+            (Expect "anchored exit" 0 $z1.Exit),
+            (Expect "anchored nothing to upload" $true $z1.Text.Contains("Nothing to upload")),
+            (Expect "anchored sent the skip" "Cedarline Systems $fl/2025 - Mar 31/Submitted/photo.png=file_type" ((@(@($r4State.Skips)[$n3..($n4 - 1)] | ForEach-Object { "$($_.path)=$($_.reason)" })) -join "|")),
+            (Expect "loose exit" 0 $z2.Exit),
+            (Expect "loose nothing to upload" $true $z2.Text.Contains("Nothing to upload")),
+            (Expect "loose sent nothing" 0 ($n5 - $n4)) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+    }
+} finally {
+    if ($r4Srv) { Stop-EdgeFakeBanhall $r4Srv $r4State }
+    Remove-Item -LiteralPath $r4Dir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 }

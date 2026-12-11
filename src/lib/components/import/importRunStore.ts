@@ -12,6 +12,12 @@
  * different files can end up with one path (a pick's paths are planned), and
  * one finishing must never wipe out the other one's state.
  *
+ * One run is kept for the whole browser, but each tab has its own store:
+ * a store writes only into the run it began or last loaded (by its id). A
+ * second Import tab that begins a run replaces the kept one, and from then
+ * on the first tab's updates and clear do nothing, so it can neither write
+ * its files into the other tab's run nor erase it.
+ *
  * Storage sits behind RunStore so tests use the in-memory one.
  */
 import type { ImportSkipReason } from "./importContract";
@@ -51,11 +57,13 @@ export type SavedRun = {
 };
 
 export interface RunStore {
+  /** The kept run, if any; this store then writes into it (it remembers its id). */
   load(): Promise<{ run: SavedRun; files: SavedFile[] } | null>;
-  /** Starts a run, replacing any kept one. */
+  /** Starts a run, replacing any kept one; this store then writes into it. */
   begin(run: SavedRun, files: readonly SavedFile[]): Promise<void>;
-  /** Saves the run's details and these files (by fileKey). */
+  /** Saves the run's details and these files (by fileKey). Nothing when the kept run is not the one this store began or loaded. */
   update(run: Partial<SavedRun>, files: readonly SavedFile[]): Promise<void>;
+  /** Drops the kept run. Nothing when it is not the one this store began or loaded. */
   clear(): Promise<void>;
 }
 
@@ -81,23 +89,30 @@ export function doneKeys(files: readonly SavedFile[]): Set<string> {
 export class MemoryRunStore implements RunStore {
   run: SavedRun | null = null;
   files = new Map<string, SavedFile>();
+  /** The run this store began or last loaded: the only one it writes into or clears. */
+  #runId: string | null = null;
 
   async load() {
-    return this.run ? { run: { ...this.run }, files: [...this.files.values()].map((file) => ({ ...file })) } : null;
+    if (!this.run) return null;
+    this.#runId = this.run.id;
+    return { run: { ...this.run }, files: [...this.files.values()].map((file) => ({ ...file })) };
   }
 
   async begin(run: SavedRun, files: readonly SavedFile[]) {
     this.run = { ...run };
     this.files = new Map(files.map((file) => [fileKey(file), { ...file }]));
+    this.#runId = run.id;
   }
 
   async update(run: Partial<SavedRun>, files: readonly SavedFile[]) {
-    if (!this.run) return;
-    this.run = { ...this.run, ...run };
+    if (!this.run || this.run.id !== this.#runId) return;
+    // The run's id is what this store knows it by: never changed by an update.
+    this.run = { ...this.run, ...run, id: this.run.id };
     for (const file of files) this.files.set(fileKey(file), { ...file });
   }
 
   async clear() {
+    if (!this.run || this.run.id !== this.#runId) return;
     this.run = null;
     this.files.clear();
   }
@@ -132,6 +147,8 @@ function done(tx: IDBTransaction): Promise<void> {
 /** The run kept in this browser's IndexedDB. Every call fails quietly to "nothing kept". */
 export class IndexedDbRunStore implements RunStore {
   #db: Promise<IDBDatabase> | null = null;
+  /** The run this tab began or last loaded: the only one it writes into or clears (another tab may have replaced it). */
+  #runId: string | null = null;
 
   /** The open database. A failed open is not kept: the next call tries again (a passing lock, a busy disk). */
   #open(): Promise<IDBDatabase> {
@@ -189,6 +206,7 @@ export class IndexedDbRunStore implements RunStore {
       const run = (await request(tx.objectStore(RUNS).get(CURRENT))) as SavedRun | undefined;
       if (!run) return null;
       const files = (await request(tx.objectStore(FILES).getAll())) as SavedFile[];
+      this.#runId = run.id;
       return { run, files };
     } catch {
       return null;
@@ -196,6 +214,8 @@ export class IndexedDbRunStore implements RunStore {
   }
 
   async begin(run: SavedRun, files: readonly SavedFile[]) {
+    // Even when the write fails: this tab's later updates are for this run, never the one it replaces.
+    this.#runId = run.id;
     try {
       const db = await this.#open();
       const tx = db.transaction([RUNS, FILES], "readwrite");
@@ -215,11 +235,12 @@ export class IndexedDbRunStore implements RunStore {
       const tx = db.transaction([RUNS, FILES], "readwrite");
       const runs = tx.objectStore(RUNS);
       const before = (await request(runs.get(CURRENT))) as SavedRun | undefined;
-      if (!before) {
+      // None kept, or another tab's run replaced this one: not written into.
+      if (!before || before.id !== this.#runId) {
         tx.abort();
         return;
       }
-      runs.put({ ...before, ...run }, CURRENT);
+      runs.put({ ...before, ...run, id: before.id }, CURRENT);
       const store = tx.objectStore(FILES);
       for (const file of files) store.put(file, fileKey(file));
       await done(tx);
@@ -232,7 +253,14 @@ export class IndexedDbRunStore implements RunStore {
     try {
       const db = await this.#open();
       const tx = db.transaction([RUNS, FILES], "readwrite");
-      tx.objectStore(RUNS).clear();
+      const runs = tx.objectStore(RUNS);
+      const before = (await request(runs.get(CURRENT))) as SavedRun | undefined;
+      // Another tab's run (it replaced this one): left as it is.
+      if (!before || before.id !== this.#runId) {
+        tx.abort();
+        return;
+      }
+      runs.clear();
       tx.objectStore(FILES).clear();
       await done(tx);
     } catch {

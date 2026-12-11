@@ -85,6 +85,7 @@
     planPick,
     planWalkSkips,
     readPick,
+    unplacedWithoutCompany,
     walkFolderHandle,
     withSavedKinds,
     type ChecklistAnswer,
@@ -329,7 +330,9 @@
     const plan = source.resume ? importUploads.saved?.plan : undefined;
     const roots = plan ? withSavedKinds(read, plan.roots) : read;
     const folderName = source.folderName ?? (roots.length === 1 && roots[0]!.name ? roots[0]!.name : null);
-    if (source.resume) {
+    // A folder Banhall could not place with no company kept for it (a different folder
+    // picked to carry on) is asked about like a new pick, never sent as its own company.
+    if (source.resume && !unplacedWithoutCompany(roots, plan?.answer ?? null)) {
       send(roots, checklistFromSaved(plan?.checklist), plan?.answer ?? null, { ...source, folderName });
       return;
     }

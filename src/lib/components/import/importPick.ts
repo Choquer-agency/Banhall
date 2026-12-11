@@ -165,6 +165,26 @@ export function needsCompany(roots: readonly PickRoot[]): boolean {
 }
 
 /**
+ * Whether the company question offers "Sort them later" (send with no
+ * company, to be sorted on To review). Not when it asks about a folder
+ * Banhall could not place: sent as it is, the server would take that
+ * folder's own name ("Financial Info") as the company, so the admin picks a
+ * company (the folder's name is on the list for a new company) or cancels.
+ */
+export function offersSortLater(roots: readonly PickRoot[]): boolean {
+  return needsCompany(roots) && !roots.some((root) => root.kind === "unknown");
+}
+
+/**
+ * Whether a pick would send a folder Banhall could not place with no company
+ * chosen for it, so as its own company (a Resume where a different folder
+ * was picked than the kept run's): it must be asked about first.
+ */
+export function unplacedWithoutCompany(roots: readonly PickRoot[], answer: CompanyAnswer | null): boolean {
+  return roots.some((root) => root.kind === "unknown") && !folderNameOf(answer?.companyName);
+}
+
+/**
  * A pick read again to carry on a kept run: a folder the first run read as
  * a company or as "unknown" keeps that reading, so its paths come out the
  * same even when the companies Banhall knows have changed since.
@@ -372,8 +392,10 @@ export function planPick(
       }
       continue;
     }
-    // Below company level, or not placed: no company chosen ("Sort them
-    // later") leaves the paths as they are, to be sorted on To review.
+    // Below company level: no company chosen ("Sort them later") leaves the
+    // paths as they are, to be sorted on To review. A folder Banhall could
+    // not place is never sent this way from the page (offersSortLater,
+    // unplacedWithoutCompany); the import dry run reads it as a company.
     if (!company) {
       files.push(...root.files);
       continue;

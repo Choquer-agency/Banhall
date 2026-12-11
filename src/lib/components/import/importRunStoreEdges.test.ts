@@ -433,6 +433,86 @@ describe("IndexedDbRunStore normal and private-window failure paths", () => {
   });
 });
 
+/** Two tabs' in-memory stores over one kept run, as every tab of a browser shares one IndexedDB. */
+function memoryTabs(): [MemoryRunStore, MemoryRunStore] {
+  const shared: { run: SavedRun | null; files: Map<string, SavedFile> } = { run: null, files: new Map() };
+  const tab = () => {
+    const store = new MemoryRunStore();
+    Object.defineProperty(store, "run", { get: () => shared.run, set: (value) => (shared.run = value) });
+    Object.defineProperty(store, "files", { get: () => shared.files, set: (value) => (shared.files = value) });
+    return store;
+  };
+  return [tab(), tab()];
+}
+
+describe("two Import tabs over one kept run (GR-3)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function idbTabs(): [IndexedDbRunStore, IndexedDbRunStore] {
+    const { factory } = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", factory);
+    return [new IndexedDbRunStore(), new IndexedDbRunStore()];
+  }
+
+  for (const [name, tabs] of [
+    ["MemoryRunStore", memoryTabs],
+    ["IndexedDbRunStore", idbTabs],
+  ] as const) {
+    it(`${name}: the first tab neither writes into nor clears the run a second tab began`, async () => {
+      const [first, second] = tabs();
+      await first.begin(makeRun({ id: "run-halden", batchId: "batch-halden" }), [makeSaved("Halden Foods/a.pdf", "pending")]);
+      await second.begin(makeRun({ id: "run-cedarline", batchId: "batch-cedarline", folderName: "Cedarline Systems" }), [
+        makeSaved("Cedarline Systems/b.pdf", "pending"),
+      ]);
+
+      // The first tab carries on with its own run: nothing of it lands in the second tab's.
+      await first.update({ batchId: "batch-halden-2", updatedAt: 77 }, [makeSaved("Halden Foods/a.pdf", "done")]);
+      await first.clear();
+      const kept = await second.load();
+      expect(kept?.run).toMatchObject({ id: "run-cedarline", batchId: "batch-cedarline", folderName: "Cedarline Systems" });
+      expect(kept?.files.map((file) => [file.path, file.state])).toEqual([["Cedarline Systems/b.pdf", "pending"]]);
+
+      // The tab that began it still writes into it.
+      await second.update({ updatedAt: 88 }, [makeSaved("Cedarline Systems/b.pdf", "done")]);
+      expect((await second.load())?.files.map((file) => file.state)).toEqual(["done"]);
+
+      // A tab offered the kept run (it loaded it) can forget it: that is the run it was offered.
+      expect((await first.load())?.run.id).toBe("run-cedarline");
+      await first.clear();
+      expect(await second.load()).toBeNull();
+    });
+
+    it(`${name}: a tab that was offered a run, then another tab began one, forgets only the run it was offered`, async () => {
+      const [first, second] = tabs();
+      await second.begin(makeRun({ id: "run-old" }), [makeSaved("Northgate Labs/a.pdf", "pending")]);
+      expect((await first.load())?.run.id).toBe("run-old");
+      // Before "Forget it" is clicked, the second tab starts a new run.
+      await second.begin(makeRun({ id: "run-new", folderName: "Northgate Labs" }), [makeSaved("Northgate Labs/b.pdf", "pending")]);
+      await first.clear();
+      expect((await second.load())?.run.id).toBe("run-new");
+      // An update never changes the id a run is known by.
+      await second.update({ id: "run-other", updatedAt: 5 } as Partial<SavedRun>, []);
+      expect((await second.load())?.run).toMatchObject({ id: "run-new", updatedAt: 5 });
+    });
+  }
+
+  it("a store that never began or loaded a run does not clear the kept one", async () => {
+    const [memoryFirst, memorySecond] = memoryTabs();
+    await memorySecond.begin(makeRun({ id: "run-kept" }), [makeSaved("Halden Foods/a.pdf", "pending")]);
+    await memoryFirst.clear();
+    await memoryFirst.update({ updatedAt: 9 }, [makeSaved("Halden Foods/b.pdf", "done")]);
+    expect((await memorySecond.load())?.files.map((file) => file.path)).toEqual(["Halden Foods/a.pdf"]);
+
+    const [idbFirst, idbSecond] = idbTabs();
+    await idbSecond.begin(makeRun({ id: "run-kept" }), [makeSaved("Halden Foods/a.pdf", "pending")]);
+    await idbFirst.clear();
+    await idbFirst.update({ updatedAt: 9 }, [makeSaved("Halden Foods/b.pdf", "done")]);
+    expect((await idbSecond.load())?.files.map((file) => file.path)).toEqual(["Halden Foods/a.pdf"]);
+  });
+});
+
 describe("RunStore at 20,000 files", () => {
   it("tracks 20,000 files through begin, 800 batched updates, doneKeys, and stillToDo quickly", async () => {
     const store = new MemoryRunStore();

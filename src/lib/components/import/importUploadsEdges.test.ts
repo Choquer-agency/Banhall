@@ -1637,3 +1637,165 @@ describe("a run another admin kept, or whose batch is gone (Fable F17)", () => {
     expect(uploads.saved?.left).toBe(1);
   });
 });
+
+/** Two tabs' in-memory stores over one kept run, as every tab of a browser shares one IndexedDB. */
+function memoryTabs(): [MemoryRunStore, MemoryRunStore] {
+  const shared: { run: SavedRun | null; files: Map<string, SavedFile> } = { run: null, files: new Map() };
+  const tab = () => {
+    const store = new MemoryRunStore();
+    Object.defineProperty(store, "run", { get: () => shared.run, set: (value) => (shared.run = value) });
+    Object.defineProperty(store, "files", { get: () => shared.files, set: (value) => (shared.files = value) });
+    return store;
+  };
+  return [tab(), tab()];
+}
+
+describe("two Import tabs at once (GR-3)", () => {
+  it("keeps the first tab's files out of the run a second tab began, and never clears it", async () => {
+    const [storeA, storeB] = memoryTabs();
+    let failA = true;
+    let failB = true;
+    const tabA = createHarness({ store: storeA, failUpload: () => failA });
+    await tabA.uploads.add({ files: [makeFile("Halden Foods/a.pdf", "a bytes")], folderName: "Halden Foods" });
+    expect(tabA.uploads.failed).toHaveLength(1);
+
+    // A second Import tab starts its own run: it replaces the kept run.
+    const tabB = createHarness({ store: storeB, startBatch: async () => "batch-b" as never, failUpload: () => failB });
+    await flushMicrotasks();
+    await tabB.uploads.add({ files: [makeFile("Cedarline Systems/b.pdf", "b bytes")], folderName: "Cedarline Systems" });
+    const runB = (await storeB.load())!.run;
+    expect(runB.batchId).toBe("batch-b");
+
+    // The first tab's Try again sends its file and finishes: the second tab's run is left as it was.
+    failA = false;
+    await tabA.uploads.retry();
+    expect(tabA.uploads.failed).toHaveLength(0);
+    const kept = await storeB.load();
+    expect(kept?.run).toMatchObject({ id: runB.id, batchId: "batch-b", folderName: "Cedarline Systems" });
+    expect(kept?.files.map((file) => [file.path, file.state, file.reason])).toEqual([["Cedarline Systems/b.pdf", "skipped", "upload_failed"]]);
+    expect(tabA.uploads.saved).toBeNull();
+
+    // The second tab still writes into its own run, and clears it once it is done.
+    failB = false;
+    await tabB.uploads.retry();
+    expect(tabB.uploads.failed).toHaveLength(0);
+    expect(await storeB.load()).toBeNull();
+  });
+
+  it("stops writing into the kept run once a page visit finds another tab replaced it", async () => {
+    const [storeA, storeB] = memoryTabs();
+    let failA = true;
+    const tabA = createHarness({ store: storeA, failUpload: () => failA });
+    await tabA.uploads.add({ files: [makeFile("Halden Foods/a.pdf", "a bytes")], folderName: "Halden Foods" });
+    const tabB = createHarness({ store: storeB, startBatch: async () => "batch-b" as never, failUpload: () => true });
+    await tabB.uploads.add({ files: [makeFile("Cedarline Systems/b.pdf", "b bytes")], folderName: "Cedarline Systems" });
+
+    // The first tab comes back to Import: it looks up the kept run, which is now the other tab's.
+    tabA.uploads.connect(tabA.deps);
+    await flushMicrotasks();
+    failA = false;
+    await tabA.uploads.retry();
+
+    const kept = await storeB.load();
+    expect(kept?.run.batchId).toBe("batch-b");
+    expect(kept?.files.map((file) => file.path)).toEqual(["Cedarline Systems/b.pdf"]);
+  });
+});
+
+describe("Resume with a file changed on disk since (GR-4)", () => {
+  it("finishes a kept file's old entry when Resume sends it under a new size or last change, in one write with the new one", async () => {
+    const store = new MemoryRunStore();
+    const changed = makeFile("Northgate Labs/PD.pdf", "edited by OneDrive", { lastModified: 2_000 });
+    const retried = makeFile("Northgate Labs/plan.pdf", "plan v2", { lastModified: 2_000 });
+    await store.begin(
+      { id: "r-changed", batchId: "batch-kept", startedAt: 1, updatedAt: 1, folderName: "Northgate Labs", plan: { roots: [] } },
+      [
+        { path: changed.path, size: 5, lastModified: 1_000, state: "pending" },
+        { path: retried.path, size: 4, lastModified: 1_000, state: "skipped", reason: "upload_failed" },
+        // Not picked this time (OneDrive could not open it): still to send.
+        { path: "Northgate Labs/offline.pdf", size: 9, lastModified: 1_000, state: "pending" },
+      ]
+    );
+    let staging!: () => void;
+    const stageStarted = new Promise<void>((resolve) => (staging = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { uploads } = createHarness({
+      store,
+      stage: async ({ files }) => {
+        staging();
+        await gate;
+        return files.map((file) => ({ path: file.path, outcome: "staged" as const }));
+      },
+    });
+    await flushMicrotasks();
+    expect(uploads.saved?.left).toBe(3);
+
+    const run = uploads.add({ files: [changed, retried], resume: true });
+    await stageStarted;
+    // Before anything is staged: the old entries are finished with, the new ones still to send.
+    const during = (await store.load())!.files.map((file) => [file.path, file.size, file.state]);
+    expect(during).toEqual(
+      expect.arrayContaining([
+        [changed.path, 5, "done"],
+        [changed.path, changed.file.size, "pending"],
+        [retried.path, 4, "done"],
+        [retried.path, retried.file.size, "pending"],
+        ["Northgate Labs/offline.pdf", 9, "pending"],
+      ])
+    );
+    expect(during).toHaveLength(5);
+    release();
+    await run;
+
+    expect(uploads.sent).toBe(2);
+    // Only the file that could not be opened is offered again, not the old copies too.
+    await flushMicrotasks();
+    expect(uploads.saved?.left).toBe(1);
+    const kept = await store.load();
+    expect(kept?.files.filter((file) => file.state === "pending").map((file) => file.path)).toEqual(["Northgate Labs/offline.pdf"]);
+  });
+
+  it("clears the kept run once a changed file is sent and nothing else is left", async () => {
+    const store = new MemoryRunStore();
+    const changed = makeFile("Halden Foods/PD.pdf", "a longer edit", { lastModified: 3_000 });
+    await store.begin(
+      { id: "r-one", batchId: "batch-one", startedAt: 1, updatedAt: 1, folderName: "Halden Foods", plan: { roots: [] } },
+      [
+        { path: changed.path, size: 3, lastModified: 1_000, state: "pending" },
+        { path: "Halden Foods/done.pdf", size: 4, lastModified: 1_000, state: "done" },
+      ]
+    );
+    const { uploads } = createHarness({ store });
+    await flushMicrotasks();
+    await uploads.add({ files: [changed], resume: true });
+    expect(uploads.sent).toBe(1);
+    expect(await store.load()).toBeNull();
+    expect(uploads.saved).toBeNull();
+  });
+
+  it("keeps two different kept files that share a path when both are picked again unchanged", async () => {
+    const store = new MemoryRunStore();
+    const first = makeFile("Cedarline Systems/PD.pdf", "one", { lastModified: 1_000 });
+    const second = makeFile("Cedarline Systems/PD.pdf", "second", { lastModified: 2_000 });
+    await store.begin(
+      { id: "r-pair", batchId: "batch-pair", startedAt: 1, updatedAt: 1, folderName: "Cedarline Systems", plan: { roots: [] } },
+      [
+        { path: first.path, size: first.file.size, lastModified: 1_000, state: "pending" },
+        { path: second.path, size: second.file.size, lastModified: 2_000, state: "pending" },
+      ]
+    );
+    const updates: SavedFile[][] = [];
+    const update = store.update.bind(store);
+    store.update = async (run, files) => {
+      updates.push([...files]);
+      return update(run, files);
+    };
+    const { uploads } = createHarness({ store });
+    await flushMicrotasks();
+    await uploads.add({ files: [first, second], resume: true });
+    // The resume's first write (the batch) finishes no kept entry: both files are sent under their own keys.
+    expect(updates[0]).toEqual([]);
+    expect(uploads.sent).toBe(2);
+  });
+});

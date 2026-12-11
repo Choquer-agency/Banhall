@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-svelte";
 import { page, userEvent } from "vitest/browser";
 import ImportPage from "./ImportPage.svelte";
+import ImportPickDialog from "./ImportPickDialog.svelte";
 import { ADD_AGAIN_DETAIL, ImportUploads, importUploads, type UploadDeps } from "./importUploads.svelte";
 import { fileKey, MemoryRunStore } from "./importRunStore";
 import type { FilesHereRow, StageFile, StageRow } from "./importContract";
-import type { FileEntryHandle, FolderHandle, PlannedFile } from "./importPick";
+import type { FileEntryHandle, FolderHandle, PickRoot, PlannedFile } from "./importPick";
 import {
   __clientQueryCalls,
   __mutationCalls,
@@ -453,6 +454,65 @@ describe("the company checklist and Resume (fix round 1)", () => {
     pickFolder(["Applications/Cedarline Systems/2025 - Dec 31/Submitted/PD.pdf", "Applications/Northgate Labs/2025 - Jun 30/Submitted/PD.pdf"]);
     await expect.element(page.getByRole("heading", { name: "Which company folders should go in?" })).toBeVisible();
     expect(__mutationCalls("ingestion:stageImportFiles")).toHaveLength(0);
+  });
+});
+
+describe("a folder Banhall could not place is never sent with no company (GR-5)", () => {
+  const root = (name: string, kind: PickRoot["kind"], path: string): PickRoot => ({
+    name,
+    kind,
+    files: [{ path, file: new File(["x"], path.split("/").pop()!, { type: "application/pdf" }) }],
+  });
+
+  it("offers Sort them later for a year folder or loose files, and not when the question includes an unplaced folder", async () => {
+    const done = vi.fn();
+    const view = await render(ImportPickDialog, { open: true, roots: [root("2026 - Jul 31", "year", "2026 - Jul 31/Invoice.pdf")], onDone: done });
+    await expect.element(page.getByRole("button", { name: "Sort them later" })).toBeVisible();
+
+    await view.rerender({ open: true, roots: [root("Financial Info", "unknown", "Financial Info/Invoices/March.pdf")], onDone: done });
+    await expect.element(page.getByRole("heading", { name: "Which company is this folder from?" })).toBeVisible();
+    expect(one("[data-import-pick-later]")).toBeNull();
+    await expect.element(page.getByRole("button", { name: "Cancel" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Add the files" })).toBeVisible();
+    // With no company picked, Add the files asks for one instead of sending the folder as it is.
+    await userEvent.click(page.getByRole("button", { name: "Add the files" }));
+    await expect.element(page.getByRole("alert")).toHaveTextContent("Pick a company, or type a new company's name.");
+    expect(done).not.toHaveBeenCalled();
+
+    // Loose files picked with an unplaced folder: still no Sort them later.
+    await view.rerender({ open: true, roots: [root("Financial Info", "unknown", "Financial Info/a.pdf"), root("", "loose", "notes.pdf")], onDone: done });
+    await expect.poll(() => one("[data-import-pick-company]")).not.toBeNull();
+    expect(one("[data-import-pick-later]")).toBeNull();
+    expect(done).not.toHaveBeenCalled();
+  });
+
+  it("asks about an unplaced folder picked to carry on a kept run that has no company for it", async () => {
+    answerSends();
+    const clicked: string[] = [];
+    vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(function (this: HTMLInputElement) {
+      clicked.push(this.hasAttribute("data-import-folder-input") ? "folder" : "other");
+    });
+    vi.stubGlobal("showDirectoryPicker", undefined);
+    await render(ImportPage);
+    await expect.poll(() => one("[data-import-page]")).not.toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    importUploads.saved = { left: 1, folderName: "Halden Foods", handle: null, plan: { roots: [{ name: "Halden Foods", kind: "company" }], answer: null } };
+    await userEvent.click(page.getByRole("button", { name: "Resume the run (1 file left)" }));
+    await expect.poll(() => clicked).toEqual(["folder"]);
+    vi.unstubAllGlobals();
+
+    // A different folder is picked, one Banhall cannot place: asked about, not sent as its own company.
+    pickFolder(["Financial Info/Invoices/March.pdf"]);
+    await expect.element(page.getByRole("heading", { name: "Which company is this folder from?" })).toBeVisible();
+    expect(one("[data-import-pick-later]")).toBeNull();
+    expect(__mutationCalls("ingestion:stageImportFiles")).toHaveLength(0);
+
+    const company = one('[data-testid="import-pick-dialog"] input[aria-label="Company"]') as HTMLInputElement;
+    await userEvent.click(company);
+    await userEvent.click(page.getByRole("option", { name: "Halden Foods" }));
+    await userEvent.click(page.getByRole("button", { name: "Add the files" }));
+    await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toHaveLength(1);
+    expect(staged().map((file) => [file.path, file.context])).toEqual([["Halden Foods/Financial Info/Invoices/March.pdf", { companyName: "Halden Foods" }]]);
   });
 });
 

@@ -187,6 +187,11 @@ function savedOf(entry: PlannedFile, state: SavedFile["state"], hash?: string, r
   };
 }
 
+/** A kept file's entry, finished with: picked again under a new size or last change, it is sent under its new key. */
+function retired(file: SavedFile): SavedFile {
+  return { path: file.path, size: file.size, lastModified: file.lastModified, state: "done", ...(file.hash ? { hash: file.hash } : {}) };
+}
+
 function newRunId(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `run-${Date.now()}-${Math.random()}`;
 }
@@ -229,6 +234,8 @@ export class ImportUploads {
   #store: RunStore | null = null;
   /** The batch of the run kept in the store: only its files are written there. */
   #storeBatch: Id<"importBatches"> | null = null;
+  /** That run's id: another Import tab may replace the kept run, and then this tab holds none. */
+  #storeRunId: string | null = null;
   #queue: Promise<void> = Promise.resolve();
   /** Bumped whenever the kept run changes hands, so a slow look-up of it that started before is dropped. */
   #loadGeneration = 0;
@@ -317,10 +324,13 @@ export class ImportUploads {
       return;
     }
     // This tab holds that run itself (its Try again): nothing to resume.
-    if (kept.run.batchId !== null && kept.run.batchId === this.#storeBatch) {
+    if (this.#storeBatch !== null && kept.run.id === this.#storeRunId) {
       this.saved = null;
       return;
     }
+    // Another Import tab replaced the run this tab held: this tab no longer writes into the kept one.
+    this.#storeBatch = null;
+    this.#storeRunId = null;
     const left = kept.files.filter(stillToDo).length;
     if (left === 0) {
       void this.#store?.clear();
@@ -338,14 +348,22 @@ export class ImportUploads {
     // paused): the run stays kept and Resume is offered again, so they are not lost
     // and the whole folder need not be read again.
     const kept = await this.#store?.load();
+    // Another Import tab replaced the kept run with its own: that run is left to it, untouched.
+    if (kept && kept.run.id !== this.#storeRunId) {
+      this.#storeBatch = null;
+      this.#storeRunId = null;
+      return;
+    }
     if (kept?.files.some((file) => file.state === "pending")) {
       this.#storeBatch = null;
+      this.#storeRunId = null;
       await this.#loadSaved();
       return;
     }
     // A look-up of the kept run started before must not bring its offer back.
     this.#loadGeneration += 1;
     this.#storeBatch = null;
+    this.#storeRunId = null;
     this.saved = null;
     await this.#store?.clear();
   }
@@ -355,6 +373,8 @@ export class ImportUploads {
     this.#loadGeneration += 1;
     this.saved = null;
     this.#storeBatch = null;
+    this.#storeRunId = null;
+    // The store clears only the run it last loaded (the one offered here), never a run another tab began since.
     await this.#store?.clear();
   }
 
@@ -374,6 +394,7 @@ export class ImportUploads {
     this.#deps = null;
     this.#store = new MemoryRunStore();
     this.#storeBatch = null;
+    this.#storeRunId = null;
     this.#queue = Promise.resolve();
     this.#loadGeneration += 1;
   }
@@ -481,10 +502,28 @@ export class ImportUploads {
       let files = [...input.files];
       let skips = [...(input.skips ?? [])];
       let batchId: Id<"importBatches"> | null = null;
+      /** Kept entries finished with (their file changed on disk since), and the changed files to send in their place. */
+      let replaced: SavedFile[] = [];
       const kept = input.resume ? await store.load() : null;
       if (kept) {
         const done = doneKeys(kept.files);
-        files = files.filter((entry) => !done.has(fileKey({ path: entry.path, size: entry.file.size, lastModified: entry.file.lastModified })));
+        const keyOf = (entry: PlannedFile) => fileKey({ path: entry.path, size: entry.file.size, lastModified: entry.file.lastModified });
+        files = files.filter((entry) => !done.has(keyOf(entry)));
+        // A kept file still to send that changed on disk since (an edit OneDrive synced) is
+        // picked again under a new size or last change: its old entry is finished with (or
+        // Resume would offer it for ever), and in the same write the file under its new key
+        // is still to send (or a crash now would lose it), as Try again does.
+        const sending = new Set(files.map(keyOf));
+        const sendingPaths = new Set(files.map((entry) => entry.path));
+        const old = kept.files.filter((file) => stillToDo(file) && sendingPaths.has(file.path) && !sending.has(fileKey(file)));
+        if (old.length > 0) {
+          const keptKeys = new Set(kept.files.map(fileKey));
+          const oldPaths = new Set(old.map((file) => file.path));
+          replaced = [
+            ...old.map(retired),
+            ...files.filter((entry) => oldPaths.has(entry.path) && !keptKeys.has(keyOf(entry))).map((entry) => savedOf(entry, "pending")),
+          ];
+        }
         // A file this run finished that cannot be opened now (open in Word) is in already: not listed as not taken in.
         const toDo = new Set(kept.files.filter(stillToDo).map((file) => file.path));
         const finished = new Set(kept.files.filter((file) => !stillToDo(file) && !toDo.has(file.path)).map((file) => file.path));
@@ -507,7 +546,8 @@ export class ImportUploads {
       this.#storeBatch = batchId;
       began = true;
       if (kept) {
-        await store.update({ batchId, updatedAt: Date.now() }, []);
+        this.#storeRunId = kept.run.id;
+        await store.update({ batchId, updatedAt: Date.now() }, replaced);
       } else {
         const now = Date.now();
         const run: SavedRun = {
@@ -519,6 +559,7 @@ export class ImportUploads {
           plan: input.plan ?? { roots: [] },
           handle: input.handle ?? null,
         };
+        this.#storeRunId = run.id;
         await store.begin(run, files.map((entry) => savedOf(entry, "pending")));
       }
       await this.#recordSkips(deps, batchId, this.skips);

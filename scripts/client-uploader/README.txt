@@ -47,8 +47,9 @@ How to run it
      long is left. You can close the window or press Ctrl+C at any time.
      Run it again later and it carries on where it stopped: files already
      finished are skipped without sending them again. It asks Banhall once
-     more about files it sent in an earlier run (names, sizes and dates
-     only), and sends again any file Banhall could not use.
+     more about files it sent, or found already there, in an earlier run
+     (names, sizes and dates only), and sends again any file Banhall could
+     not use.
   5. When it finishes, it prints a summary: how many files were added, how
      many Banhall already had, and how many were not taken in, with the
      reason for each.

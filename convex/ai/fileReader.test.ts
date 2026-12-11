@@ -135,6 +135,29 @@ describe("reading a stored file on the server", () => {
     expect((await readFileOnServer(new TextEncoder().encode("# Title\n\nBody"), "notes.md")).fileType).toBe("md");
   });
 
+  it("says when the spreadsheet row cap left rows out, and only then (Greptile, PR #85)", async () => {
+    const sheetOf = (rows: number) => {
+      const book = XLSX.utils.book_new();
+      const aoa = [["Trial", "Bar"], ...Array.from({ length: rows - 1 }, (_, i) => [i + 1, 4.2])];
+      XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(aoa), "Trials");
+      return new Uint8Array(XLSX.write(book, { type: "array", bookType: "xlsx" }) as ArrayBuffer);
+    };
+    const cutBook = await readFileOnServer(sheetOf(12), "trials.xlsx", { spreadsheetMaxRows: 5 });
+    expect(cutBook.rowsCut).toBe(true);
+    expect(cutBook.text.split("\n")).toHaveLength(6);
+    expect((await readFileOnServer(sheetOf(5), "trials.xlsx", { spreadsheetMaxRows: 5 })).rowsCut).toBeUndefined();
+    expect((await readFileOnServer(sheetOf(12), "trials.xlsx")).rowsCut).toBeUndefined();
+
+    const csv = (lines: number, tail = "") =>
+      new TextEncoder().encode(Array.from({ length: lines }, (_, i) => `${i},4.2`).join("\n") + tail);
+    const cutCsv = await readFileOnServer(csv(12), "hours.csv", { spreadsheetMaxRows: 5 });
+    expect(cutCsv.rowsCut).toBe(true);
+    expect(cutCsv.text.split("\n")).toHaveLength(5);
+    expect((await readFileOnServer(csv(5), "hours.csv", { spreadsheetMaxRows: 5 })).rowsCut).toBeUndefined();
+    // Blank lines after the last row are not rows left out.
+    expect((await readFileOnServer(csv(5, "\n\n\n"), "hours.csv", { spreadsheetMaxRows: 5 })).rowsCut).toBeUndefined();
+  });
+
   it("reads Word as Markdown: headings, bold, italic and tables (owner, 2026-10-26)", async () => {
     const bytes = await richWordFile();
     const reading = await readFileOnServer(bytes, "trials.docx");

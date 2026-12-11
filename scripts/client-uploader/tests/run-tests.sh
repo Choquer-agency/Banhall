@@ -1881,8 +1881,22 @@ case_brk_walk_errors_zero_candidates_csv() {
   cp "$UPLOADER" "$kit/banhall-uploader.sh"
   printf '{\n  "url": "https://example.invalid",\n  "key": "%s",\n  "root": ""\n}\n' \
     "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)" > "$kit/uploader-config.json"
+  # Round 4 (GR-7): a run with nothing to send now sends its skips to
+  # Banhall, so a stand-in curl answers for it.
+  local cbin="$base/bin" sent="$base/skips.log"
+  mkdir -p "$cbin"; : > "$sent"
+  cat > "$cbin/curl" <<'STUB'
+#!/bin/bash
+out=""; body=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift 2 ;; --data-binary) body="${2#@}"; shift 2 ;; *) shift ;; esac
+done
+cat "$body" >> "$WE_SENT"; echo >> "$WE_SENT"
+printf '{"recorded":1}' > "$out"; echo 200
+STUB
+  chmod +x "$cbin/curl"
   local out rc csv_ok=0
-  out="$(printf '\n' | /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
+  out="$(printf '\n' | WE_SENT="$sent" PATH="$cbin:$PATH" /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
   rc=$?
   chmod 755 "$locked"
   if [ -f "$kit/skipped-files.csv" ] && grep -q 'Halden Foods/2026 - Jul 31/Locked' "$kit/skipped-files.csv"; then
@@ -1890,7 +1904,8 @@ case_brk_walk_errors_zero_candidates_csv() {
   fi
   (expect "exit 0" 0 "$rc"
    expect "warned about skipped-files.csv" 1 "$(printf '%s' "$out" | grep -c 'skipped-files\.csv' | tr -d ' ')"
-   expect "skipped-files.csv written and lists locked folder" 1 "$csv_ok") | head -1
+   expect "skipped-files.csv written and lists locked folder" 1 "$csv_ok"
+   expect "the locked folder reached Banhall's skips" 1 "$(grep -c '"path":"Halden Foods/2026 - Jul 31/Locked","reason":"unreadable"' "$sent" | tr -d ' ')") | head -1
 }
 check "break-fixes: walk-errors full run when every file sits inside an unreadable folder still writes skipped-files.csv" case_brk_walk_errors_zero_candidates_csv
 
@@ -2304,12 +2319,17 @@ case_r3_resume_added_keys() {
     resume_line "Halden Foods/2026/a.pdf" 1 10 added "$srv"
     resume_line "Halden Foods/2026/e.pdf" 5 50 added "https://other.convex.site"
     resume_line "Halden Foods/2026/b.pdf" 2 21 added "$srv"
+    resume_line "Halden Foods/2026/f.pdf" 6 60 here "$srv"
+    resume_line "Halden Foods/2026/g.pdf" 7 70 here "$srv"
+    resume_line "Halden Foods/2026/g.pdf" 7 70 refused "$srv"
   } > "$rf"
-  got="$(resume_keys "$rf" "$srv" added | tr '\t\n' ',|')"
-  (expect "added only, once each, BOM line kept" 'Halden Foods/2026/a.pdf,1,10|Halden Foods/2026/d \"q\".pdf,4,40|Halden Foods/2026/b.pdf,2,21|' "$got"
-   expect "all finished keys unchanged" 5 "$(resume_keys "$rf" "$srv" | sort -u | wc -l | tr -d ' ')") | head -1
+  got="$(resume_keys "$rf" "$srv" recheck | tr '\t\n' ',|')"
+  # Round 4 (GR-2): "here" is asked about again like "added" (b and f); only
+  # in_deleted (c) and a lasting refused (g) are final.
+  (expect "added or here only, once each, BOM line kept" 'Halden Foods/2026/a.pdf,1,10|Halden Foods/2026/b.pdf,2,20|Halden Foods/2026/d \"q\".pdf,4,40|Halden Foods/2026/b.pdf,2,21|Halden Foods/2026/f.pdf,6,60|' "$got"
+   expect "all finished keys unchanged" 7 "$(resume_keys "$rf" "$srv" | sort -u | wc -l | tr -d ' ')") | head -1
 }
-check "fixes-r3 FR-3: resume_keys lists only the files logged as added and nothing final" case_r3_resume_added_keys
+check "fixes-r3 FR-3: resume_keys lists only the files logged as added or here and nothing final" case_r3_resume_added_keys
 
 # FR-3: recheck_added asks Banhall about the added files: changed and new go
 # back to be sent, in_deleted is written to the resume log, here is not (it can
@@ -2412,7 +2432,7 @@ STUB
    expect "PD sent again" 1 "$(grep -c 'Submitted/PD.pdf' "$staged" | tr -d ' ')"
    expect "hours not logged here" 0 "$(grep -c 'hours.csv","size":[0-9]*,"mtime":[0-9]*,"outcome":"here"' "$rf" | tr -d ' ')"
    expect "notes logged in_deleted" 1 "$(grep -c 'notes.txt","size":[0-9]*,"mtime":[0-9]*,"outcome":"in_deleted"' "$rf" | tr -d ' ')"
-   expect "PD and hours still added-only" "Halden Foods/2026 - Jul 31/Submitted/PD.pdf|Halden Foods/2026 - Jul 31/Submitted/hours.csv|" "$(resume_keys "$rf" "$srv" added | cut -f1 | LC_ALL=C sort | tr '\n' '|')"
+   expect "PD and hours still to ask about" "Halden Foods/2026 - Jul 31/Submitted/PD.pdf|Halden Foods/2026 - Jul 31/Submitted/hours.csv|" "$(resume_keys "$rf" "$srv" recheck | cut -f1 | LC_ALL=C sort | tr '\n' '|')"
    expect "404 run exit" 0 "$rc2"
    expect "404 run asked about PD" 1 "$(grep -c 'PD.pdf' "$checks" | tr -d ' ')"
    expect "404 run asked about hours" 1 "$(grep -c 'hours.csv' "$checks" | tr -d ' ')"
@@ -2508,6 +2528,255 @@ STUB
    expect "csv lists the odd name" 1 "$(grep -c 'Submitted/memo .pdf' "$kit/skipped-files.csv" | tr -d ' ')") | head -1
 }
 check "fixes-r3 FR-7: a full run with a control character in a name sends the rest and lists that file" case_r3_full_run_bad_name
+
+
+# ============================================================================
+# Fix round 4 (Greptile review of PR #85): GR-1, GR-2, GR-7 and GR-8
+# ============================================================================
+
+# GR-1: the date in META is printed with %.0f. A stat time with a fraction
+# makes the product a non-integer, so this awk turns it into text with
+# CONVFMT the way an older awk does for any large number: with %s it would
+# read 1.797e+12 and two dates minutes apart would be the same.
+case_r4_meta_rows_ms() {
+  local dir="$TMP/r4-meta" got
+  mkdir -p "$dir"
+  printf '12\t1797000000\t/x/a.pdf\n34\t1797000000.1234567\t/x/b.pdf\n56\t1797000120.1234567\t/x/c.pdf\n' > "$dir/stat.tsv"
+  printf 'Halden Foods/2026/a.pdf\t/x/a.pdf\nHalden Foods/2026/b.pdf\t/x/b.pdf\nHalden Foods/2026/c.pdf\t/x/c.pdf\nHalden Foods/2026/gone.pdf\t/x/gone.pdf\n' > "$dir/files.tsv"
+  SKIPLIST="$dir/skips.tsv"; : > "$SKIPLIST"
+  got="$(meta_rows "$dir/stat.tsv" "$dir/files.tsv" | cut -f1,3,4 | tr '\t\n' ',|')"
+  local skips
+  skips="$(cut -f1,3 "$SKIPLIST" | tr '\t\n' '=|')"
+  SKIPLIST=""
+  local bad
+  bad="$(grep -n '\* 1000' "$UPLOADER" | grep -v '%\.0f' | grep -v '\$((')"
+  (expect "whole milliseconds, never 1.797e+12" 'Halden Foods/2026/a.pdf,12,1797000000000|Halden Foods/2026/b.pdf,34,1797000000123|Halden Foods/2026/c.pdf,56,1797000120123|' "$got"
+   expect "a file gone since the walk is listed" 'Halden Foods/2026/gone.pdf=unreadable|' "$skips"
+   expect "no millisecond date printed from awk without %.0f" "" "$bad") | head -1
+}
+check "fixes-r4 GR-1: META dates are whole milliseconds, so two dates minutes apart never look the same" case_r4_meta_rows_ms
+
+# GR-8: a cell Excel would run as a formula gets a ' in front, as on the
+# Import page (csvCell in src/lib/components/import/importSkips.ts).
+case_r4_csv_formula_guard() {
+  local saved_dir="$SCRIPT_DIR" csv
+  (expect "equals" "\"'=SUM(A1)\"" "$(csv_field '=SUM(A1)')"
+   expect "plus" "\"'+1\"" "$(csv_field '+1')"
+   expect "minus" "\"'-1\"" "$(csv_field '-1')"
+   expect "at" "\"'@cmd\"" "$(csv_field '@cmd')"
+   expect "tab" "\"'$(printf '\t')x\"" "$(csv_field "$(printf '\tx')")"
+   expect "carriage return" "\"'$(printf '\r')x\"" "$(csv_field "$(printf '\rx')")"
+   expect "quotes still doubled" "\"'=HYPERLINK(\"\"http://x\"\")\"" "$(csv_field '=HYPERLINK("http://x")')"
+   expect "plain path unchanged" '"Halden Foods/2026/a.pdf"' "$(csv_field 'Halden Foods/2026/a.pdf')"
+   expect "= inside unchanged" '"a=b"' "$(csv_field 'a=b')"
+   expect "empty" '""' "$(csv_field '')") | head -1
+  SCRIPT_DIR="$TMP/r4 csv"; mkdir -p "$SCRIPT_DIR"
+  SKIPLIST="$TMP/r4-csv.tsv"
+  printf '=cmd|calc!A0/2026/x.png\t-\tfile_type\textension\n@Northgate Labs/2026/y.pdf\t7\trefused\t-bad\n' > "$SKIPLIST"
+  write_skip_list
+  csv="$(cat "$SCRIPT_DIR/skipped-files.csv")"
+  SKIPLIST=""; SCRIPT_DIR="$saved_dir"
+  (expect "path guarded in the file" "\"'=cmd|calc!A0/2026/x.png\",,\"This type of file is not taken in\",file_type,\"extension\"" "$(echo "$csv" | sed -n 2p)"
+   expect "path and detail guarded" "\"'@Northgate Labs/2026/y.pdf\",7,\"Banhall refused it\",refused,\"'-bad\"" "$(echo "$csv" | sed -n 3p)") | head -1
+}
+check "fixes-r4 GR-8: skipped-files.csv puts a ' before a cell that starts with = + - @, a tab or a carriage return" case_r4_csv_formula_guard
+
+# A stand-in curl for the round 4 runs. Banhall's answer to /ingestion/check
+# comes from the "path<TAB>state" lines in $R4_STATES; every call to an
+# /ingestion route is logged as "route body" in $R4_CALLS. R4_DOWN=1 is no
+# connection; R4_SKIPS_STATUS sets the answer to /ingestion/skips.
+r4_write_curl() {
+  mkdir -p "$1"
+  cat > "$1/curl" <<'STUB'
+#!/bin/bash
+out=""; url=""; body=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --data-binary) body="${2#@}"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in */ingestion/*) printf '%s %s\n' "${url##*/ingestion/}" "$(tr -d '\n' < "$body")" >> "$R4_CALLS" ;; esac
+[ "${R4_DOWN:-0}" != "1" ] || exit 7
+case "$url" in
+  */ingestion/check)
+    awk -F'\t' 'BEGIN { printf "{\"results\":[" } NF { printf "%s{\"path\":\"%s\",\"state\":\"%s\"}", (n++ ? "," : ""), $1, $2 } END { print "]}" }' "$R4_STATES" > "$out"
+    echo 200 ;;
+  */ingestion/upload-url)
+    n="$(tr -dc '0-9' < "$body")"
+    awk -v n="$n" 'BEGIN { printf "{\"urls\":["; for (i = 1; i <= n; i++) printf "%s\"https://example.invalid/upload/%d\"", (i > 1 ? "," : ""), i; print "]}" }' > "$out"
+    echo 200 ;;
+  */upload/*) printf '{"storageId":"sid-%s"}' "${url##*/}" > "$out"; echo 200 ;;
+  */ingestion/stage)
+    grep -o '"path":"[^"]*"' "$body" | sed -e 's/^"path":"//' -e 's/"$//' |
+      awk 'BEGIN { printf "{\"results\":[" } { printf "%s{\"path\":\"%s\",\"outcome\":\"staged\"}", (NR > 1 ? "," : ""), $0 } END { print "]}" }' > "$out"
+    echo 200 ;;
+  */ingestion/skips)
+    st="${R4_SKIPS_STATUS:-200}"
+    if [ "$st" = "200" ]; then printf '{"recorded":1}' > "$out"; else printf '{"error":"no"}' > "$out"; fi
+    echo "$st" ;;
+  *) printf '{}' > "$out"; echo 200 ;;
+esac
+STUB
+  chmod +x "$1/curl"
+}
+r4_kit() {
+  mkdir -p "$1"
+  cp "$UPLOADER" "$1/banhall-uploader.sh"
+  printf '{\n  "url": "https://example.invalid",\n  "key": "%s",\n  "root": ""\n}\n' \
+    "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)" > "$1/uploader-config.json"
+}
+# One run: $1 kit, $2 root, $3 answers. Output in R4_OUT, exit in R4_RC.
+r4_run() {
+  R4_OUT="$(printf "$3" | RETRY_UNIT=0 PATH="$R4_BIN:$PATH" /bin/bash "$1/banhall-uploader.sh" "$2" 2>&1)"
+  R4_RC=$?
+}
+r4_calls() { grep -c "^$1 " "$R4_CALLS" | tr -d ' '; }
+
+# GR-2: a file the main check answered "here" for is logged as "here", and a
+# later run asks about it again like a file logged as "added": sent again when
+# Banhall answers "new" (its read failed), final once it answers "in_deleted".
+case_r4_full_run_here_rechecked() {
+  local base="$TMP/r4-here" kit="$TMP/r4-here/kit" apps="$TMP/r4-here/Applications"
+  local sub="$TMP/r4-here/Applications/Halden Foods/2026 - Jul 31/Submitted" P="Halden Foods/2026 - Jul 31/Submitted"
+  mkdir -p "$sub"; printf 'x bytes' > "$sub/X.pdf"; printf 'y bytes' > "$sub/Y.pdf"
+  r4_kit "$kit"; R4_BIN="$base/bin"; r4_write_curl "$R4_BIN"
+  export R4_STATES="$base/states.tsv" R4_CALLS="$base/calls.log"
+  local rf="$kit/$(resume_log_name https://example.invalid)"
+  # Run 1: X was staged from the Import page and is still waiting to be read.
+  printf '%s\there\n%s\tnew\n' "$P/X.pdf" "$P/Y.pdf" > "$R4_STATES"; : > "$R4_CALLS"
+  r4_run "$kit" "$apps" 'y\n\n'
+  local rc1="$R4_RC" stage1 here1
+  stage1="$(grep '^stage ' "$R4_CALLS" | grep -o '"path":"[^"]*"' | tr '\n' '|')"
+  here1="$(grep -c '"path":"Halden Foods/2026 - Jul 31/Submitted/X.pdf","size":7,"mtime":[0-9]*,"outcome":"here"' "$rf" | tr -d ' ')"
+  # Run 2: that read failed, so Banhall no longer has X.
+  printf '%s\tnew\n%s\there\n' "$P/X.pdf" "$P/Y.pdf" > "$R4_STATES"; : > "$R4_CALLS"
+  r4_run "$kit" "$apps" 'y\n\n'
+  local rc2="$R4_RC" out2="$R4_OUT" first2 stage2
+  first2="$(grep '^check ' "$R4_CALLS" | sed -n 1p | grep -o '"path":"[^"]*"' | tr '\n' '|')"
+  stage2="$(grep '^stage ' "$R4_CALLS" | grep -o '"path":"[^"]*"' | tr '\n' '|')"
+  # Run 3: X was deleted in Banhall; run 4 then asks only about Y.
+  printf '%s\tin_deleted\n%s\there\n' "$P/X.pdf" "$P/Y.pdf" > "$R4_STATES"; : > "$R4_CALLS"
+  r4_run "$kit" "$apps" '\n'
+  local rc3="$R4_RC" checks3 stages3
+  checks3="$(grep '^check ' "$R4_CALLS" | grep -o '"path":"[^"]*"' | tr '\n' '|')"; stages3="$(r4_calls stage)"
+  : > "$R4_CALLS"
+  r4_run "$kit" "$apps" '\n'
+  local rc4="$R4_RC" checks4
+  checks4="$(grep '^check ' "$R4_CALLS" | grep -o '"path":"[^"]*"' | tr '\n' '|')"
+  (expect "run 1 exit" 0 "$rc1"
+   expect "run 1 sent only Y" "\"path\":\"$P/Y.pdf\"|" "$stage1"
+   expect "run 1 logged X as here" 1 "$here1"
+   expect "run 2 exit" 0 "$rc2"
+   expect "run 2 asked about X and Y first, by path, size and date" "\"path\":\"$P/X.pdf\"|\"path\":\"$P/Y.pdf\"|" "$first2"
+   expect "run 2 asked no hash" 0 "$(grep '^check ' "$R4_CALLS" | grep -c hash | tr -d ' ')"
+   expect "run 2 says one goes again" 1 "$(printf '%s' "$out2" | grep -c 'Banhall could not use 1 file(s) sent in an earlier run, so they are sent again.' | tr -d ' ')"
+   expect "run 2 sent X again" "\"path\":\"$P/X.pdf\"|" "$stage2"
+   expect "run 3 exit" 0 "$rc3"
+   expect "run 3 asked about X and Y" "\"path\":\"$P/X.pdf\"|\"path\":\"$P/Y.pdf\"|" "$checks3"
+   expect "run 3 sent nothing" 0 "$stages3"
+   expect "X is final once deleted" 1 "$(grep -c 'X.pdf","size":7,"mtime":[0-9]*,"outcome":"in_deleted"' "$rf" | tr -d ' ')"
+   expect "run 4 exit" 0 "$rc4"
+   expect "run 4 asked only about Y" "\"path\":\"$P/Y.pdf\"|" "$checks4") | head -1
+  unset R4_STATES R4_CALLS
+}
+check "fixes-r4 GR-2: a file Banhall answered here for is asked about again next run and sent again when its read failed" case_r4_full_run_here_rechecked
+
+# GR-7: a run with nothing to send (a file finished earlier, one too large,
+# one of a type Banhall does not take) still sends its skips, once; a cancel
+# sends none; an older server is passed quietly; a server that cannot be
+# reached stops the run the way a normal run does.
+case_r4_full_run_skips_only() {
+  local base="$TMP/r4-skips" kit="$TMP/r4-skips/kit" apps="$TMP/r4-skips/Applications"
+  local sub="$TMP/r4-skips/Applications/Northgate Labs/2026 - Jul 31/Submitted" P="Northgate Labs/2026 - Jul 31/Submitted"
+  mkdir -p "$sub"; printf 'pd' > "$sub/PD.pdf"; printf 'png' > "$sub/scan.png"
+  dd if=/dev/zero of="$sub/big.docx" bs=1048576 count=0 seek=16 2>/dev/null
+  r4_kit "$kit"; R4_BIN="$base/bin"; r4_write_curl "$R4_BIN"
+  export R4_STATES="$base/states.tsv" R4_CALLS="$base/calls.log"
+  : > "$R4_STATES"
+  local rf="$kit/$(resume_log_name https://example.invalid)" sf="$kit/$(skips_sent_name https://example.invalid)"
+  resume_line "$P/PD.pdf" "$(file_size "$sub/PD.pdf")" "$(file_mtime_ms "$sub/PD.pdf")" in_deleted https://example.invalid > "$rf"
+  # A cancelled run sends nothing, as before.
+  printf 'new' > "$sub/new.pdf"; : > "$R4_CALLS"
+  r4_run "$kit" "$apps" 'n\n'
+  local rc0="$R4_RC" out0="$R4_OUT" calls0
+  calls0="$(wc -l < "$R4_CALLS" | tr -d ' ')"
+  rm -f "$sub/new.pdf"
+  : > "$R4_CALLS"
+  r4_run "$kit" "$apps" '\n'
+  local rc1="$R4_RC" out1="$R4_OUT" skips1
+  skips1="$(grep '^skips ' "$R4_CALLS")"
+  : > "$R4_CALLS"
+  r4_run "$kit" "$apps" '\n'
+  local rc2="$R4_RC" calls2
+  calls2="$(wc -l < "$R4_CALLS" | tr -d ' ')"
+  rm -f "$sf"; : > "$R4_CALLS"
+  R4_SKIPS_STATUS=404 r4_run "$kit" "$apps" '\n'
+  local rc3="$R4_RC" out3="$R4_OUT"
+  local remembered3=0; [ ! -s "$sf" ] || remembered3=1
+  local logged3
+  logged3="$(grep -c '^SKIPS	not sent: older server' "$kit/upload-log.txt" | tr -d ' ')"
+  rm -f "$kit/skipped-files.csv"
+  R4_DOWN=1 r4_run "$kit" "$apps" '\n'
+  local rc4="$R4_RC" out4="$R4_OUT"
+  R4_SKIPS_STATUS=401 r4_run "$kit" "$apps" '\n'
+  local rc5="$R4_RC" out5="$R4_OUT"
+  (expect "cancel exit" 0 "$rc0"
+   expect "cancel says so" 1 "$(printf '%s' "$out0" | grep -c '^Cancelled. Nothing was uploaded.' | tr -d ' ')"
+   expect "cancel sends nothing" 0 "$calls0"
+   expect "run 1 exit" 0 "$rc1"
+   expect "run 1 has nothing to send" 1 "$(printf '%s' "$out1" | grep -c '^Nothing new to send.' | tr -d ' ')"
+   expect "run 1 sent one group of skips" 1 "$(printf '%s\n' "$skips1" | grep -c '^skips ' | tr -d ' ')"
+   expect "with a run id" 1 "$(printf '%s' "$skips1" | grep -c '"batchKey":"uploader-[0-9]\{8\}-[0-9]\{6\}-[0-9a-f]\{8\}"' | tr -d ' ')"
+   expect "too large listed" 1 "$(printf '%s' "$skips1" | grep -c "\"path\":\"$P/big.docx\",\"reason\":\"too_large\"" | tr -d ' ')"
+   expect "type listed" 1 "$(printf '%s' "$skips1" | grep -c "\"path\":\"$P/scan.png\",\"reason\":\"file_type\"" | tr -d ' ')"
+   expect "the finished file is not asked about" 0 "$(grep -c '^check ' "$R4_CALLS" | tr -d ' ')"
+   expect "run 1 logged its run id" 1 "$(grep -c '^RUN	uploader-' "$kit/upload-log.txt" | tr -d ' ')"
+   expect "run 2 exit" 0 "$rc2"
+   expect "run 2 sends no skip twice" 0 "$calls2"
+   expect "404 exit" 0 "$rc3"
+   expect "404 no alarm" 0 "$(printf '%s' "$out3" | grep -c -E 'Lost the connection|not accepting|answered with an error|access key' | tr -d ' ')"
+   expect "404 nothing remembered" 0 "$remembered3"
+   expect "404 noted in the log" 1 "$logged3"
+   expect "no connection exit" 1 "$rc4"
+   expect "no connection says so" 1 "$(printf '%s' "$out4" | grep -c '^Lost the connection to Banhall.' | tr -d ' ')"
+   expect "no connection still lists them" 1 "$(grep -c 'big.docx' "$kit/skipped-files.csv" 2>/dev/null | tr -d ' ')"
+   expect "rejected key exit" 1 "$rc5"
+   expect "rejected key says so" 1 "$(printf '%s' "$out5" | grep -c 'access key in uploader-config.json is not valid' | tr -d ' ')") | head -1
+  unset R4_STATES R4_CALLS
+}
+check "fixes-r4 GR-7: a run with nothing to send still sends its skips once, and says so when Banhall cannot be reached" case_r4_full_run_skips_only
+
+# GR-7: a folder with no documents at all sends its skips too when it is
+# under an Applications folder, and nothing when it is not (most likely the
+# wrong pick: those file names are not Banhall's to keep).
+case_r4_zero_found_skips() {
+  local base="$TMP/r4-zero" kit="$TMP/r4-zero/kit" kit2="$TMP/r4-zero/kit2"
+  local apps="$TMP/r4-zero/Applications" loose="$TMP/r4-zero/Pictures"
+  mkdir -p "$apps/Cedarline Systems/2025 - Mar 31/Submitted" "$loose/Cedarline Systems/2025 - Mar 31"
+  printf 'png' > "$apps/Cedarline Systems/2025 - Mar 31/Submitted/photo.png"
+  printf 'png' > "$loose/Cedarline Systems/2025 - Mar 31/holiday.png"
+  r4_kit "$kit"; r4_kit "$kit2"; R4_BIN="$base/bin"; r4_write_curl "$R4_BIN"
+  export R4_STATES="$base/states.tsv" R4_CALLS="$base/calls.log"
+  : > "$R4_STATES"; : > "$R4_CALLS"
+  r4_run "$kit" "$apps" '\n'
+  local rc1="$R4_RC" out1="$R4_OUT" skips1
+  skips1="$(grep '^skips ' "$R4_CALLS")"
+  : > "$R4_CALLS"
+  r4_run "$kit2" "$loose" '\n'
+  local rc2="$R4_RC" out2="$R4_OUT" calls2
+  calls2="$(wc -l < "$R4_CALLS" | tr -d ' ')"
+  (expect "anchored exit" 0 "$rc1"
+   expect "anchored says nothing to upload" 1 "$(printf '%s' "$out1" | grep -c '^Nothing to upload.' | tr -d ' ')"
+   expect "anchored sent the skip" 1 "$(printf '%s' "$skips1" | grep -c '"path":"Cedarline Systems/2025 - Mar 31/Submitted/photo.png","reason":"file_type"' | tr -d ' ')"
+   expect "loose exit" 0 "$rc2"
+   expect "loose says nothing to upload" 1 "$(printf '%s' "$out2" | grep -c '^Nothing to upload.' | tr -d ' ')"
+   expect "loose sent nothing" 0 "$calls2") | head -1
+  unset R4_STATES R4_CALLS
+}
+check "fixes-r4 GR-7: a folder with no documents sends its skips only when it is under an Applications folder" case_r4_zero_found_skips
 
 fi
 

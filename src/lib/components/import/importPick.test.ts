@@ -8,9 +8,11 @@ import {
   isYearFolder,
   needsChecklist,
   needsCompany,
+  offersSortLater,
   planPick,
   readPick,
   tickedByDefault,
+  unplacedWithoutCompany,
   checklistNote,
   freshFile,
   planWalkSkips,
@@ -198,8 +200,36 @@ describe("a folder Banhall cannot place (F1)", () => {
     for (const entry of [...inside.files, ...withYear.files, ...asIs.files, ...ownWithYear.files]) {
       expect(contextPath(entry.path, entry.context), entry.path).toBe(entry.path);
     }
-    // "Sort them later" sends the paths as they are.
+    // planPick alone still keeps the paths with no answer (the import dry run), but the page
+    // never sends an unplaced folder that way: the server would take its name as the company (GR-5).
     expect(planPick(roots, null, null).files.map((entry) => entry.path)).toEqual(["Financial Info/Invoices/March.pdf"]);
+    expect(offersSortLater(roots)).toBe(false);
+    expect(unplacedWithoutCompany(roots, null)).toBe(true);
+  });
+
+  it("offers Sort them later for a year, stage or loose files, never with a folder Banhall could not place (GR-5)", () => {
+    for (const paths of [["2026 - Jul 31/WIP/Invoice.pdf"], ["Submitted/PD.docx"], ["notes.pdf"], ["2026 - Jul 31/a.pdf", "notes.pdf"]]) {
+      const roots = readPick(entries(paths), known);
+      expect(needsCompany(roots), paths.join()).toBe(true);
+      expect(offersSortLater(roots), paths.join()).toBe(true);
+    }
+    for (const paths of [["Financial Info/a.pdf"], ["Financial Info/a.pdf", "Technical/b.pdf"], ["Financial Info/a.pdf", "notes.pdf"], ["Submitted/PD.docx", "Project 01/b.pdf"]]) {
+      const roots = readPick(entries(paths), known);
+      expect(roots.some((root) => root.kind === "unknown"), paths.join()).toBe(true);
+      expect(offersSortLater(roots), paths.join()).toBe(false);
+    }
+    // No question at all: nothing to offer.
+    expect(offersSortLater(readPick(entries(["Halden Foods/2025 - Mar 31/PD.docx"]), known))).toBe(false);
+  });
+
+  it("asks again on Resume only when an unplaced folder has no company kept for it (GR-5)", () => {
+    const unplaced = readPick(entries(["Financial Info/a.pdf"]), known);
+    expect(unplacedWithoutCompany(unplaced, null)).toBe(true);
+    expect(unplacedWithoutCompany(unplaced, { companyName: "  ", fiscalYearLabel: null })).toBe(true);
+    expect(unplacedWithoutCompany(unplaced, { companyName: "Halden Foods", fiscalYearLabel: null })).toBe(false);
+    // Loose files kept with no company ("Sort them later") carry on as they were.
+    expect(unplacedWithoutCompany(readPick(entries(["notes.pdf"]), known), null)).toBe(false);
+    expect(unplacedWithoutCompany(readPick(entries(["Halden Foods/2025 - Mar 31/PD.docx"]), known), null)).toBe(false);
   });
 
   it("offers no single folder name when several folders cannot be placed", () => {

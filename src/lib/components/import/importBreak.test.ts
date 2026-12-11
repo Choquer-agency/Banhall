@@ -4,6 +4,7 @@ import { contextPath } from "../../../../convex/lib/ingestionClassify";
 import {
   companyQuestion,
   folderNameOf,
+  offersSortLater,
   planPick,
   planWalkSkips,
   readPick,
@@ -303,11 +304,13 @@ describe("planPick name cleaning and folderNameOf", () => {
     expect(files[0]!.context).toEqual({ companyName: "Café Nord", fiscalYearLabel: "2025 - Mar 31" });
   });
 
-  it("keeps paths untouched with no context when Sort them later is chosen for an unknown folder", () => {
+  it("keeps paths untouched with no context when planPick gets no answer for an unknown folder, which the page never offers", () => {
     const roots = readPick([makeIntake("Financial Info/budget.pdf")], []);
     const { files } = planPick(roots, null, null);
     expect(files[0]!.path).toBe("Financial Info/budget.pdf");
     expect(files[0]!.context).toBeUndefined();
+    // Sent like this, the server would take "Financial Info" as the company: no "Sort them later" for it (GR-5).
+    expect(offersSortLater(roots)).toBe(false);
   });
 });
 

@@ -552,7 +552,15 @@ function Get-SkipReasonText([string]$code) {
     return "Not taken in"
 }
 
-function ConvertTo-CsvField([string]$value) { return '"' + ("$value" -replace '"', '""') + '"' }
+# One quoted CSV field. A value that starts with = + - @, a tab or a carriage
+# return gets a ' in front, as the Import page's list does (csvCell in
+# src/lib/components/import/importSkips.ts): Excel would otherwise run it as a
+# formula when the admin opens skipped-files.csv.
+function ConvertTo-CsvField([string]$value) {
+    $v = "$value"
+    if ($v -match '^[=+\-@\t\r]') { $v = "'" + $v }
+    return '"' + ($v -replace '"', '""') + '"'
+}
 
 function Get-SkipCsvHeader { return "Path,Size (bytes),Why it was not taken in,Reason code,Detail" }
 
@@ -612,10 +620,12 @@ function Get-ResumeKey([string]$path, [long]$size, [long]$mtime) {
 
 # The keys of every finished file in the resume log lines, for this server
 # only. A torn last line (the run was stopped mid-write) is ignored. With
-# $addedOnly, only the files whose one outcome so far is "added": filed in an
-# earlier run, but Banhall may have failed to read them since, so the run
-# asks about them again (Split-ResumedEntries).
-function Read-ResumeKeys($lines, [string]$server, [switch]$addedOnly) {
+# $toRecheck, only the files whose outcomes so far are all "added" or "here":
+# filed in an earlier run, or already in Banhall, but Banhall may still fail
+# to read them ("here" also means still waiting to be read), so the run asks
+# about them again (Split-ResumedEntries). Only "in_deleted" and a lasting
+# "refused" are final without asking.
+function Read-ResumeKeys($lines, [string]$server, [switch]$toRecheck) {
     $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $final = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $wantServer = ConvertTo-JsonString $server
@@ -627,19 +637,19 @@ function Read-ResumeKeys($lines, [string]$server, [switch]$addedOnly) {
         if ($Matches[5] -ne $wantServer) { continue }
         if ($finished -notcontains $Matches[4]) { continue }
         $k = $Matches[1] + "|" + $Matches[2] + "|" + $Matches[3]
-        if ($addedOnly -and $Matches[4] -ne "added") { [void]$final.Add($k); continue }
+        if ($toRecheck -and $Matches[4] -ne "added" -and $Matches[4] -ne "here") { [void]$final.Add($k); continue }
         [void]$keys.Add($k)
     }
-    if ($addedOnly) { $keys.ExceptWith($final) }
+    if ($toRecheck) { $keys.ExceptWith($final) }
     return ,$keys
 }
 
 # The run's files ($entries, {Rel; Size; MtimeMs}) split by the resume log,
 # each file's key worked out once (a run can hold 20,000 files): Keep, the
 # files still to ask about or send; Resumed, how many finished in an earlier
-# run; Recheck, those of them the log has only as "added" ($addedKeys), to
-# ask Banhall about again.
-function Split-ResumedEntries($entries, $doneKeys, $addedKeys) {
+# run; Recheck, those of them the log has only as "added" or "here"
+# ($recheckKeys, from Read-ResumeKeys -toRecheck), to ask Banhall about again.
+function Split-ResumedEntries($entries, $doneKeys, $recheckKeys) {
     $keep = New-Object System.Collections.Generic.List[object]
     $recheck = New-Object System.Collections.Generic.List[object]
     $resumed = 0
@@ -648,7 +658,7 @@ function Split-ResumedEntries($entries, $doneKeys, $addedKeys) {
         $k = Get-ResumeKey $e.Rel $e.Size $e.MtimeMs
         if ($null -eq $doneKeys -or -not $doneKeys.Contains($k)) { $keep.Add($e); continue }
         $resumed++
-        if ($null -ne $addedKeys -and $addedKeys.Contains($k)) { $recheck.Add($e) }
+        if ($null -ne $recheckKeys -and $recheckKeys.Contains($k)) { $recheck.Add($e) }
     }
     return [pscustomobject]@{ Keep = $keep.ToArray(); Resumed = $resumed; Recheck = $recheck.ToArray() }
 }
@@ -1289,8 +1299,10 @@ function Invoke-StageBuffer([string]$base, [string]$key, [string]$batchKey, $buf
 # never stops the run (skipped-files.csv still lists them). $onSent, when
 # given, runs with the skips of each group the server accepted. Accepted
 # means Banhall said how many it recorded: a 200 from a proxy or a Wi-Fi
-# sign-in page, with no "recorded" in it, is not Banhall.
-function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips, [scriptblock]$onSent) {
+# sign-in page, with no "recorded" in it, is not Banhall. $onFailed, when
+# given, runs with the HTTP status (0 for no answer) and the reason of each
+# group that was not accepted.
+function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips, [scriptblock]$onSent, [scriptblock]$onFailed) {
     $list = @($skips)
     $recorded = 0
     for ($start = 0; $start -lt $list.Count; $start += 200) {
@@ -1313,6 +1325,10 @@ function Send-ImportSkips([string]$base, [string]$key, [string]$batchKey, $skips
             $res.Data.PSObject.Properties['recorded'] -and "$($res.Data.recorded)" -match '^\d+$') {
             $recorded += [int]"$($res.Data.recorded)"
             if ($onSent) { & $onSent @($list[$start..$end]) }
+        } elseif ($onFailed) {
+            $why = "$($res.Error)"
+            if ($res.Status -ge 200 -and $res.Status -lt 300) { $why = "the answer did not come from Banhall" }
+            & $onFailed ([int]$res.Status) $why
         }
     }
     return $recorded

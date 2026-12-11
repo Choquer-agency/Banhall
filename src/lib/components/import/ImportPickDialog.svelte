@@ -17,7 +17,8 @@
     company it knows, such as "Financial Info" or "Project 01"): the same
     question, with the folder's own name on the list as a new company but
     not picked: a new company's folder is two clicks, and no other folder is
-    made a company without someone choosing it.
+    made a company without someone choosing it. No "Sort them later" here:
+    sent as it is, the folder's own name would be taken as the company.
 
   Cancel sends nothing.
 -->
@@ -40,6 +41,7 @@
     folderNameOf,
     needsChecklist,
     needsCompany,
+    offersSortLater,
     tickedByDefault,
     yearLabelOk,
     type ChecklistAnswer,
@@ -65,6 +67,7 @@
   const containers = $derived(roots.filter((root) => root.kind === "container"));
   const askChecklist = $derived(needsChecklist(roots));
   const askCompany = $derived(needsCompany(roots));
+  const sortLater = $derived(offersSortLater(roots));
   const question = $derived(askCompany ? companyQuestion(roots) : null);
   const hasLoose = $derived(roots.some((root) => root.kind === "loose"));
 
@@ -177,6 +180,8 @@
   function finish(withCompany: boolean) {
     tried = true;
     if (withCompany && (companyProblem || yearProblem)) return;
+    // A folder Banhall could not place is never sent with no company.
+    if (!withCompany && askCompany && !sortLater) return;
     const answer: CompanyAnswer | null =
       withCompany && askCompany
         ? {
@@ -192,7 +197,7 @@
 
 {#snippet footer()}
   <button type="button" data-import-pick-cancel onclick={() => (open = false)} class={formCancel}>Cancel</button>
-  {#if askCompany}
+  {#if sortLater}
     <button type="button" data-import-pick-later onclick={() => finish(false)} class={formCancel}>Sort them later</button>
   {/if}
   <button type="button" data-import-pick-done disabled={askChecklist && tickedCount === 0 && !askCompany} onclick={() => finish(true)} class={formPrimary}>

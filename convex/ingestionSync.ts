@@ -165,7 +165,7 @@ function truncateUtf8(text: string, maxBytes: number): { text: string; truncated
 export async function extractText(
   bytes: ArrayBuffer,
   fileName: string
-): Promise<{ text?: string; note?: string }> {
+): Promise<{ text?: string; note?: string; rowsCut?: true }> {
   // The import keeps up to MAX_TEXT_BYTES, as before the shared reader;
   // finishExtraction cuts it to bytes and notes the cut.
   const reading = await readFileOnServer(new Uint8Array(bytes), fileName, {
@@ -174,7 +174,11 @@ export async function extractText(
     spreadsheetMaxRows: SPREADSHEET_MAX_ROWS,
   });
   if (reading.failed) throw new Error(reading.note ?? "The file could not be read");
-  return { text: reading.text, ...(reading.note ? { note: reading.note } : {}) };
+  return {
+    text: reading.text,
+    ...(reading.note ? { note: reading.note } : {}),
+    ...(reading.rowsCut ? { rowsCut: true as const } : {}),
+  };
 }
 
 /** Store extracted text (bounded) and mark the item reviewed-ready. */
@@ -186,7 +190,7 @@ async function finishExtraction(
   fileName: string,
   expectedContentHash: string
 ) {
-  const { text, note } = await extractText(bytes, fileName);
+  const { text, note, rowsCut } = await extractText(bytes, fileName);
   const trimmed = text?.trim();
   if (!trimmed) {
     await ctx.runMutation(internal.ingestion.markItemProcessed, {
@@ -221,10 +225,14 @@ async function finishExtraction(
     expectedContentHash,
     text: bounded.text.slice(0, PREVIEW_CHARS),
     textStorageId,
-    textCut: bounded.truncated,
+    // A spreadsheet past the row cap is cut too (2026-12-11), so the file view
+    // warns and approval never treats its text as whole.
+    textCut: bounded.truncated || rowsCut === true,
     extractNote: bounded.truncated
       ? `${note ? `${note}; ` : ""}${IMPORT_TEXT_CUT_NOTE} ${MAX_TEXT_BYTES} bytes`
-      : note,
+      : rowsCut
+        ? `${note ? `${note}; ` : ""}${IMPORT_TEXT_CUT_NOTE} ${SPREADSHEET_MAX_ROWS} rows a sheet`
+        : note,
     extractedTextHash,
     ...(sectionA.claimantName ? { documentClaimantName: sectionA.claimantName } : {}),
     ...(sectionA.projectTitle ? { documentTitle: sectionA.projectTitle } : {}),

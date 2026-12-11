@@ -303,7 +303,11 @@ function Write-SkipList {
 # Send the skips not sent yet to Banhall, less those an earlier run already
 # sent with the same reason. Only for a server with the new routes; best
 # effort. The ones Banhall recorded are remembered in skips-sent-<server>.txt.
+# The first group Banhall did not accept is kept in $script:skipsFailure
+# ({Status; Reason}) for Send-SkipsBeforeExit.
 $script:sentSkipKeys = $null
+$script:batchKey = ""
+$script:skipsFailure = $null
 function Send-NewSkips {
     if ($script:skipsSent -ge $script:skips.Count) { return }
     if ($null -eq $script:sentSkipKeys) {
@@ -315,13 +319,39 @@ function Send-NewSkips {
     $script:skipsSent = $script:skips.Count
     $toSend = (Select-SkipsToSend $fresh $script:sentSkipKeys).ToArray()
     if ($toSend.Count -eq 0) { return }
+    # A run that ends with nothing to send has no run id yet.
+    if (-not $script:batchKey) {
+        $script:batchKey = New-BatchKey
+        Write-Log ("RUN`t" + $script:batchKey)
+    }
     [void](Send-ImportSkips $appUrl $key $script:batchKey $toSend {
         param($sent)
         $lines = (Get-SentSkipLines $sent $appUrl).ToArray()
         if ($lines.Count -eq 0) { return }
         try { Add-Content -LiteralPath $sentSkipsPath -Value $lines -Encoding UTF8 } catch {}
         foreach ($s in $sent) { [void]$script:sentSkipKeys.Add((Get-SentSkipKey "$($s.Path)" "$($s.Reason)")) }
+    } {
+        param($status, $why)
+        if ($null -eq $script:skipsFailure) { $script:skipsFailure = [pscustomobject]@{ Status = $status; Reason = $why } }
     })
+}
+
+# A run that ends with nothing to send still tells Banhall about the files it
+# left out, so History lists them (a remembered one only once, as in a normal
+# run). When Banhall cannot be reached, the run stops the way a normal run
+# does. An older server without the route (HTTP 404) is passed quietly.
+function Send-SkipsBeforeExit {
+    $script:skipsFailure = $null
+    Send-NewSkips
+    $failure = $script:skipsFailure
+    if ($null -eq $failure) { return }
+    if ($failure.Status -eq 404) {
+        Write-Log "SKIPS`tnot sent: older server"
+        return
+    }
+    $kind = Get-AbortKind $failure.Status
+    if (-not $kind) { if ($failure.Status -eq 0) { $kind = "network" } else { $kind = "server" } }
+    Stop-Run $kind ("skips: HTTP {0} {1}" -f $failure.Status, $failure.Reason).Trim()
 }
 
 # Finished files for the resume log, written in small groups.
@@ -503,6 +533,11 @@ if (@($entries).Count -eq 0) {
     # The files left out are listed even when none is left to send: the
     # warning above already points at skipped-files.csv for unreadable folders.
     if ((Write-SkipList) -and $walkErrorCount -eq 0) { Write-Host "Files not taken in are listed in $skipListPath" }
+    # Banhall hears about them too, but only from folders under an
+    # Applications folder: a folder with no documents and no Applications
+    # folder above it is most likely the wrong pick, and the names of the
+    # files in it are not Banhall's to keep.
+    if ($unanchored.Count -eq 0) { Send-SkipsBeforeExit }
     Read-Host "Nothing to upload. Press Enter to close"
     exit 0
 }
@@ -546,19 +581,21 @@ if ($companies.Count -gt 1) {
 $resumeText = @()
 try { if (Test-Path -LiteralPath $resumePath) { $resumeText = @(Get-Content -LiteralPath $resumePath -Encoding UTF8) } } catch {}
 $doneKeys = Read-ResumeKeys $resumeText $appUrl
-$addedKeys = $null
-if ($doneKeys.Count -gt 0) { $addedKeys = Read-ResumeKeys $resumeText $appUrl -addedOnly }
-$split = Split-ResumedEntries $entries $doneKeys $addedKeys
+$recheckKeys = $null
+if ($doneKeys.Count -gt 0) { $recheckKeys = Read-ResumeKeys $resumeText $appUrl -toRecheck }
+$split = Split-ResumedEntries $entries $doneKeys $recheckKeys
 $entries = $split.Keep
 $resumed = $split.Resumed
-# Asked again: a file the resume log has only as "added" was filed in an
-# earlier run, but Banhall may have failed to read it since. Banhall is asked
-# about those by path, size and date (no bytes read): "changed" or "new" go
-# back into the files to send, and "in_deleted" is written to the resume log.
-# "here" is not written: Banhall also says "here" for a file still waiting to
-# be read, and that read can still fail, so the file is asked about again on
-# every run (one call per 500 files). When Banhall cannot be asked (no
-# connection, or an older server), they stay skipped as before.
+# Asked again: a file the resume log has only as "added" or "here" was filed
+# in an earlier run or was already in Banhall, but Banhall may have failed to
+# read it since ("here" also means still waiting to be read, staged from the
+# Import page or another kit). Banhall is asked about those by path, size and
+# date (no bytes read): "changed" or "new" go back into the files to send, and
+# "in_deleted" is written to the resume log. "here" is not written again, so
+# the file is asked about again on every run (one call per 500 files). Only
+# "in_deleted" and a lasting "refused" are final without asking. When Banhall
+# cannot be asked (no connection, or an older server), they stay skipped as
+# before.
 if ($resumed -gt 0) {
     $recheck = $split.Recheck
     if ($recheck.Count -gt 0) {
@@ -597,6 +634,7 @@ $entries = $sendable.ToArray()
 if (@($entries).Count -eq 0) {
     Write-Host "Nothing new to send."
     if (Write-SkipList) { Write-Host "Files not taken in are listed in $skipListPath" }
+    Send-SkipsBeforeExit
     Read-Host "Press Enter to close"
     exit 0
 }

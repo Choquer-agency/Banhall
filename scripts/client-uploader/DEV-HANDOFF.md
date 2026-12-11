@@ -212,14 +212,16 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
    not_this_batch, in_use, bytes_missing, hash) is tried again next run. One file per server URL, same name on both
    platforms (`Get-ResumeLogName` / `resume_log_name`); a torn last line is
    ignored, and so is the byte-order mark Windows PowerShell 5.1 writes.
-   Files whose only logged outcome is "added" are then asked about again
-   (`Split-ResumedEntries` / `recheck_added`, `/ingestion/check`, 500 a
-   call, no bytes) before the count and the "all or test" question: a
+   Files whose logged outcomes are all "added" or "here" are then asked
+   about again (`Split-ResumedEntries` / `recheck_added`, `/ingestion/check`,
+   500 a call, no bytes) before the count and the "all or test" question: a
    server that failed to read one answers "changed" or "new", and it goes
    back into the files to send. "in_deleted" is appended to the resume log.
-   "here" is not: the server also says "here" for a file still waiting to be
-   read, and that read can still fail, so such a file is asked about again
-   on every run (one call per 500 files). When the check
+   "here" is not written again: the server also says "here" for a file still
+   waiting to be read (staged from the Import page or another kit), and that
+   read can still fail, so such a file is asked about again on every run
+   (one call per 500 files). Only "in_deleted" and a lasting "refused" are
+   final without asking. When the check
    fails (no connection, 404 from an older server, 503), they stay skipped
    and only the log notes it (`RECHECK`).
 3. `POST /ingestion/check`, 500 files a call, path + size + mtime, no hash.
@@ -302,6 +304,28 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
      last try still frees the OneDrive space it used, the closing count of
      unopened folders follows the company pick, and skips count as sent
      only when the answer has `recorded` (as on the Mac).
+
+10. Fix round 4 (2026-12-11, Greptile review of PR #85), both platforms
+    unless noted:
+   - A file the main check answered "here" for is logged "here" and asked
+     about again on later runs, like one logged "added" (step 2).
+   - A run with nothing to send ("Nothing new to send", or no documents
+     found) still sends its skips to `/ingestion/skips` before it ends,
+     with the same remembered-skips rules, under a run id made then
+     (`Send-SkipsBeforeExit` / `send_skips_before_exit`). A run that found
+     no documents sends them only when every chosen folder is under an
+     Applications folder: a folder with no Applications folder above it and
+     no documents is most likely the wrong pick. No connection, a bad key or
+     a 503 stops the run as a normal run does; a 404 (older server) is only
+     logged (`SKIPS`). A cancelled run and a test batch send none, as before.
+   - `skipped-files.csv` puts a `'` before a cell that starts with `=`, `+`,
+     `-`, `@`, a tab or a carriage return, as the Import page does
+     (`csvCell` in `src/lib/components/import/importSkips.ts`), so Excel
+     does not run it as a formula.
+   - Mac only: the millisecond date in the file list is printed with
+     `%.0f` (`meta_rows`). An awk that turns a large number into text with
+     CONVFMT would print `1.797e+12`, and a same-size edit minutes later
+     would look unchanged.
 
 Windows only:
 - `freeUpSpace` (default on): after a file that was online-only at walk time
