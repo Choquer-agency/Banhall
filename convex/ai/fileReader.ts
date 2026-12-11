@@ -24,7 +24,7 @@ import {
   pdfPageStopMarker,
 } from "../../shared/documentStatus";
 import { capContent, joinPdfTextItems, locatePageOffsets, MAX_CONTENT_CHARS } from "../../shared/documentContent";
-import { spreadsheetText } from "../../shared/spreadsheetText";
+import { spreadsheetRead } from "../../shared/spreadsheetText";
 import { emailToText, emlToText, fmtPerson, MAX_MBOX_MESSAGES, splitMbox } from "../../shared/emailText";
 import { wordToMarkdown } from "../../shared/wordMarkdown";
 
@@ -52,6 +52,8 @@ export type ServerReading = {
   failed?: true;
   /** Word files read as Markdown (shared/wordMarkdown.ts). */
   textFormat?: "markdown";
+  /** Spreadsheets only: the row cap (spreadsheetMaxRows) left rows out. */
+  rowsCut?: true;
   reader: typeof SERVER_READER_VERSION;
 };
 
@@ -186,11 +188,28 @@ async function readMbox(raw: string): Promise<string> {
  * it cannot read: the reading comes back empty with a note (a damaged file,
  * a picture, an unsupported type), so callers store what they have.
  */
+/** The first `count` lines of a text. */
+/** The first `count` lines, and whether any non-empty line was left out. */
+function firstLines(text: string, count: number): { text: string; cut: boolean } {
+  let at = -1;
+  for (let line = 0; line < count; line++) {
+    at = text.indexOf("\n", at + 1);
+    if (at === -1) return { text, cut: false };
+  }
+  return { text: text.slice(0, at), cut: text.slice(at + 1).trim().length > 0 };
+}
+
 export async function readFileOnServer(
   bytes: Uint8Array,
   fileName: string,
   /** `word: "plain"` keeps mammoth's plain text (the OneDrive import, whose text feeds the Brain). */
-  options: { pdfTimeoutMs?: number; maxChars?: number; word?: "markdown" | "plain" } = {}
+  options: {
+    pdfTimeoutMs?: number;
+    maxChars?: number;
+    word?: "markdown" | "plain";
+    /** Rows read from each sheet of a spreadsheet (the Import's row cap); all when absent. */
+    spreadsheetMaxRows?: number;
+  } = {}
 ): Promise<ServerReading> {
   const ext = getFileExtension(fileName);
   // The browser's cap unless the caller keeps more (the OneDrive import).
@@ -222,10 +241,14 @@ export async function readFileOnServer(
       case "pdf":
         return await readPdf(bytes, options.pdfTimeoutMs ?? SERVER_PDF_TIMEOUT_MS, options.maxChars ?? MAX_CONTENT_CHARS);
       case "xlsx":
-      case "xls":
-        return reading("xlsx", spreadsheetText(bytes));
-      case "csv":
-        return reading("xlsx", cap(utf8(bytes)));
+      case "xls": {
+        const sheet = spreadsheetRead(bytes, undefined, options.spreadsheetMaxRows);
+        return { ...reading("xlsx", sheet.text), ...(sheet.rowsCut ? { rowsCut: true as const } : {}) };
+      }
+      case "csv": {
+        const rows = options.spreadsheetMaxRows ? firstLines(utf8(bytes), options.spreadsheetMaxRows) : { text: utf8(bytes), cut: false };
+        return { ...reading("xlsx", cap(rows.text)), ...(rows.cut ? { rowsCut: true as const } : {}) };
+      }
       case "msg":
         return reading("msg", cap(await readMsg(bytes)));
       case "eml":

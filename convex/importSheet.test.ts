@@ -3205,7 +3205,7 @@ describe("the writer check on each imported file", () => {
     // A drop on the Import page.
     const bytes = await uploaded(t, "Dana's PD");
     const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: 1, alreadyHere: 0 });
-    await admin.mutation(api.ingestion.stageImportFiles, { batchId, files: [{ path: pdPath("DW", 4), ...bytes, lastModifiedAt: 1 }] });
+    await admin.mutation(api.ingestion.stageImportFiles, { batchId, files: [pageFile(pdPath("DW", 4), bytes, 1)] });
     const dropped = (await itemAt(t, pdPath("DW", 4)))._id;
     // Put back: a file deleted while two people had KT (no writer); once only
     // Kim has KT, putting it back gives it Kim.
@@ -4893,13 +4893,40 @@ async function sha256Hex(text: string): Promise<string> {
 /** What the browser uploads: the bytes stored through an upload URL, and their hash. */
 async function uploaded(t: T, text: string) {
   const storageId = await t.run((ctx) => ctx.storage.store(new Blob([text])));
-  return { storageId, contentHash: await sha256Hex(text) };
+  return { storageId, contentHash: await sha256Hex(text), size: new TextEncoder().encode(text).length };
 }
 
+/** One file as stageImportFiles takes it (2026-12-10 contract): its path, name, size, hash and upload. */
+function pageFile(
+  path: string,
+  bytes: { storageId?: Id<"_storage">; contentHash: string; size?: number },
+  lastModifiedAt: number
+) {
+  return {
+    path,
+    name: path.split("/").pop() ?? path,
+    size: bytes.size ?? 0,
+    lastModifiedAt,
+    hash: bytes.contentHash,
+    ...(bytes.storageId ? { storageId: bytes.storageId } : {}),
+  };
+}
+
+/** A batch row with its read counts added up from its read-count rows (importBatchReadCounts). */
 async function batchOf(t: T, id: Id<"importBatches">) {
-  const batch = await t.run((ctx) => ctx.db.get(id));
+  const { batch, shards } = await t.run(async (ctx) => ({
+    batch: await ctx.db.get(id),
+    shards: await ctx.db
+      .query("importBatchReadCounts")
+      .withIndex("by_batchId_and_shard", (q) => q.eq("batchId", id))
+      .collect(),
+  }));
   if (!batch) throw new Error("batch missing");
-  return batch;
+  return {
+    ...batch,
+    read: batch.read + shards.reduce((sum, shard) => sum + shard.read, 0),
+    couldNotRead: batch.couldNotRead + shards.reduce((sum, shard) => sum + shard.couldNotRead, 0),
+  };
 }
 
 async function itemAt(t: T, path: string) {
@@ -4923,9 +4950,9 @@ describe("adding files on the Import page", () => {
     const batchId = await page.admin.mutation(api.ingestion.startImportBatch, { toSend: 1, alreadyHere: 0 });
     const outcomes = await page.admin.mutation(api.ingestion.stageImportFiles, {
       batchId,
-      files: [{ path: DROP_PD, ...bytes, lastModifiedAt: 1_700_000_000_000 }],
+      files: [pageFile(DROP_PD, bytes, 1_700_000_000_000)],
     });
-    expect(outcomes).toEqual([{ path: DROP_PD, outcome: "added" }]);
+    expect(outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([{ path: DROP_PD, outcome: "staged" }]);
     const fromPage = await itemAt(page.t, DROP_PD);
 
     // The uploader: the upload route's two steps for the same path and bytes.
@@ -4979,31 +5006,51 @@ describe("adding files on the Import page", () => {
     await admin.mutation(api.ingestion.stageImportFiles, {
       batchId,
       files: [
-        { path: `${CEDARLINE_FY}/Drafts/kept.docx`, ...kept, lastModifiedAt: 1 },
-        { path: `${CEDARLINE_FY}/Drafts/broken.docx`, ...broken, lastModifiedAt: 1 },
+        pageFile(`${CEDARLINE_FY}/Drafts/kept.docx`, kept, 1),
+        pageFile(`${CEDARLINE_FY}/Drafts/broken.docx`, broken, 1),
       ],
     });
     const brokenRow = await itemAt(t, `${CEDARLINE_FY}/Drafts/broken.docx`);
     await t.mutation(internal.ingestion.markItemFailed, { itemId: brokenRow._id, error: "Damaged" });
     const fresh = await sha256Hex("never seen");
-    // Matched by bytes, whatever folder the file sits in now.
+    const keptPath = `${CEDARLINE_FY}/Drafts/kept.docx`;
+    const brokenPath = `${CEDARLINE_FY}/Drafts/broken.docx`;
+    // 2026-12-10: here only at the same path with the same bytes; the same
+    // bytes at another path reuse the stored bytes; a file that could not be
+    // read is read again (from its stored bytes).
     expect(
       await admin.query(api.ingestion.importFilesHere, {
-        hashes: [kept.contentHash, broken.contentHash, fresh, "not a hash"],
+        files: [
+          { path: keptPath, hash: kept.contentHash, size: kept.size },
+          { path: `${CEDARLINE_FY}/Moved/kept.docx`, hash: kept.contentHash, size: kept.size },
+          { path: brokenPath, hash: broken.contentHash, size: broken.size },
+          { path: `${CEDARLINE_FY}/new.docx`, hash: fresh, size: 10 },
+          { path: `${CEDARLINE_FY}/odd.docx`, hash: "not a hash", size: 10 },
+        ],
       })
-    ).toEqual([kept.contentHash]);
-    expect(await writer.query(api.ingestion.importFilesHere, { hashes: [kept.contentHash] })).toBeNull();
+    ).toEqual([
+      { path: keptPath, state: "here", itemId: (await itemAt(t, keptPath))._id },
+      { path: `${CEDARLINE_FY}/Moved/kept.docx`, state: "bytes_known" },
+      { path: brokenPath, state: "bytes_known" },
+      { path: `${CEDARLINE_FY}/new.docx`, state: "new" },
+      { path: `${CEDARLINE_FY}/odd.docx`, state: "new" },
+    ]);
     await expect(
-      admin.query(api.ingestion.importFilesHere, { hashes: Array.from({ length: 201 }, () => fresh) })
-    ).rejects.toThrow(/at most 200/);
+      writer.query(api.ingestion.importFilesHere, { files: [{ path: keptPath, hash: kept.contentHash, size: kept.size }] })
+    ).rejects.toThrow(/Admin only/);
+    await expect(
+      admin.query(api.ingestion.importFilesHere, {
+        files: Array.from({ length: 501 }, (_, i) => ({ path: `${i}.docx`, hash: fresh, size: 1 })),
+      })
+    ).rejects.toThrow(/at most 500/);
 
     // Sent anyway (another tab raced it): skipped, and its upload deleted.
     const again = await uploaded(t, "kept bytes");
     const outcomes = await admin.mutation(api.ingestion.stageImportFiles, {
       batchId,
-      files: [{ path: `${CEDARLINE_FY}/Drafts/kept.docx`, ...again, lastModifiedAt: 1 }],
+      files: [pageFile(`${CEDARLINE_FY}/Drafts/kept.docx`, again, 1)],
     });
-    expect(outcomes).toEqual([{ path: `${CEDARLINE_FY}/Drafts/kept.docx`, outcome: "already_here" }]);
+    expect(outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([{ path: `${CEDARLINE_FY}/Drafts/kept.docx`, outcome: "already_here" }]);
     expect(await t.run((ctx) => ctx.db.system.get("_storage", again.storageId))).toBeNull();
     expect(await batchOf(t, batchId)).toMatchObject({ added: 2, alreadyHere: 1 });
   });
@@ -5024,12 +5071,12 @@ describe("adding files on the Import page", () => {
     const outcomes = await admin.mutation(api.ingestion.stageImportFiles, {
       batchId,
       files: [
-        { path: `${CEDARLINE_FY}/a.docx`, storageId: wrong.storageId, contentHash: await sha256Hex("other bytes"), lastModifiedAt: 1 },
-        { path: `${CEDARLINE_FY}/budget.xlsx`, ...sheet, lastModifiedAt: 1 },
-        { path: `${CEDARLINE_FY}/~$a.docx`, ...lock, lastModifiedAt: 1 },
-        { path: `${CEDARLINE_FY}/empty.docx`, ...empty, lastModifiedAt: 1 },
-        { path: `${CEDARLINE_FY}/held.docx`, ...held, lastModifiedAt: 1 },
-        { path: "../..", ...badPath, lastModifiedAt: 1 },
+        pageFile(`${CEDARLINE_FY}/a.docx`, { storageId: wrong.storageId, contentHash: await sha256Hex("other bytes") }, 1),
+        pageFile(`${CEDARLINE_FY}/drawing.png`, sheet, 1),
+        pageFile(`${CEDARLINE_FY}/~$a.docx`, lock, 1),
+        pageFile(`${CEDARLINE_FY}/empty.docx`, empty, 1),
+        pageFile(`${CEDARLINE_FY}/held.docx`, held, 1),
+        pageFile("../..", badPath, 1),
       ],
     });
     expect(outcomes.map((outcome) => [outcome.outcome, outcome.reason])).toEqual([
@@ -5053,14 +5100,14 @@ describe("adding files on the Import page", () => {
     expect(
       await admin.mutation(api.ingestion.stageImportFiles, {
         batchId,
-        files: [{ path: `${CEDARLINE_FY}/stale.docx`, ...stale, lastModifiedAt: 1 }],
+        files: [pageFile(`${CEDARLINE_FY}/stale.docx`, stale, 1)],
       })
     ).toEqual([{ path: `${CEDARLINE_FY}/stale.docx`, outcome: "refused", reason: "missing" }]);
 
     // Only the admin who started a batch adds to it, finishes or reopens it.
     const mine = await bytes("mine");
     await expect(
-      other.mutation(api.ingestion.stageImportFiles, { batchId, files: [{ path: `${CEDARLINE_FY}/m.docx`, ...mine, lastModifiedAt: 1 }] })
+      other.mutation(api.ingestion.stageImportFiles, { batchId, files: [pageFile(`${CEDARLINE_FY}/m.docx`, mine, 1)] })
     ).rejects.toThrow(/another upload/);
     await expect(other.mutation(api.ingestion.finishImportBatch, { batchId, failed: 0 })).rejects.toThrow(/another upload/);
     await expect(writer.mutation(api.ingestion.startImportBatch, { toSend: 1, alreadyHere: 0 })).rejects.toThrow(/Admin only/);
@@ -5068,9 +5115,9 @@ describe("adding files on the Import page", () => {
     await expect(
       admin.mutation(api.ingestion.stageImportFiles, {
         batchId,
-        files: Array.from({ length: 11 }, (_, index) => ({ path: `${CEDARLINE_FY}/${index}.docx`, ...mine, lastModifiedAt: 1 })),
+        files: Array.from({ length: 51 }, (_, index) => pageFile(`${CEDARLINE_FY}/${index}.docx`, mine, 1)),
       })
-    ).rejects.toThrow(/at most 10/);
+    ).rejects.toThrow(/at most 50/);
   });
 
   it("counts a batch's files as they are read, and what the browser could not send", async () => {
@@ -5078,7 +5125,7 @@ describe("adding files on the Import page", () => {
     const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: 3, alreadyHere: 12 });
     const files = [];
     for (const name of ["a", "b", "c"]) {
-      files.push({ path: `${CEDARLINE_FY}/Drafts/${name}.docx`, ...(await uploaded(t, `bytes ${name}`)), lastModifiedAt: 1 });
+      files.push(pageFile(`${CEDARLINE_FY}/Drafts/${name}.docx`, await uploaded(t, `bytes ${name}`), 1));
     }
     await admin.mutation(api.ingestion.stageImportFiles, { batchId, files });
     await admin.mutation(api.ingestion.finishImportBatch, { batchId, failed: 2 });
@@ -5294,7 +5341,7 @@ describe("adding files on the Import page", () => {
     });
     const first = await admin.query(api.ingestion.importHistory, { paginationOpts: { numItems: 1, cursor: null } });
     expect(first).toMatchObject({
-      page: [{ key: expect.any(String), startedAt: 300, source: "page", who: "Dana", added: 50, alreadyHere: 12, couldNotRead: 1, notSent: 2 }],
+      page: [{ key: expect.any(String), startedAt: 300, source: "page", who: "Dana", added: 50, alreadyHere: 12, couldNotRead: 1, notSent: 2, skipped: 0 }],
       isDone: false,
     });
     // The pages after it: the other batch, then the old sync run once no batches are left.
@@ -5307,8 +5354,8 @@ describe("adding files on the Import page", () => {
       cursor = next.continueCursor;
     }
     expect(rest).toEqual([
-      { key: expect.any(String), startedAt: 200, source: "uploader", who: null, added: 30, alreadyHere: 5, couldNotRead: 2, notSent: 0 },
-      { key: expect.any(String), startedAt: 100, source: "onedrive", who: "Dana", added: 40, alreadyHere: null, couldNotRead: null, notSent: 0 },
+      { key: expect.any(String), startedAt: 200, source: "uploader", who: null, added: 30, alreadyHere: 5, couldNotRead: 2, notSent: 0, skipped: 0 },
+      { key: expect.any(String), startedAt: 100, source: "onedrive", who: "Dana", added: 40, alreadyHere: null, couldNotRead: null, notSent: 0, skipped: 0 },
     ]);
     const everything = await admin.query(api.ingestion.importHistory, { paginationOpts: { numItems: 25, cursor: null } });
     expect(everything.page.map((row) => row.startedAt)).toEqual([300, 200, 100]);
@@ -5373,7 +5420,10 @@ async function addOnPage(t: T, admin: ReturnType<T["withIdentity"]>, files: Arra
   const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: files.length, alreadyHere: 0 });
   const sent = [];
   for (const entry of files) sent.push({ path: entry.path, ...(await uploaded(t, entry.text)), lastModifiedAt: 1_700_000_000_000 });
-  const outcomes = await admin.mutation(api.ingestion.stageImportFiles, { batchId, files: sent });
+  const outcomes = await admin.mutation(api.ingestion.stageImportFiles, {
+    batchId,
+    files: sent.map((file) => pageFile(file.path, file, file.lastModifiedAt)),
+  });
   return { batchId, sent, outcomes };
 }
 
@@ -5416,7 +5466,7 @@ describe("a file added on the page with a path a row already has", () => {
     const before = await getItem(t, first._id);
 
     const again = await addOnPage(t, admin, [{ path, text: "Halden Foods proofing report" }]);
-    expect(again.outcomes).toEqual([{ path, outcome: "already_here" }]);
+    expect(again.outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([{ path, outcome: "already_here" }]);
     expect(await storedFile(t, again.sent[0].storageId)).toBeNull();
     expect(await rowsWithPath(t, path)).toHaveLength(1);
     expect(await getItem(t, first._id)).toMatchObject({
@@ -5441,7 +5491,7 @@ describe("a file added on the page with a path a row already has", () => {
 
     // A second "Report.docx", dropped on its own: other bytes, same path.
     const second = await addOnPage(t, admin, [{ path, text: "Northgate Labs sensor report" }]);
-    expect(second.outcomes).toEqual([{ path, outcome: "added" }]);
+    expect(second.outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([{ path, outcome: "staged" }]);
     // The first row is exactly as it was: its bytes, labels and status.
     expect(await getItem(t, first._id)).toEqual(before);
     const rows = await rowsWithPath(t, path);
@@ -5471,7 +5521,7 @@ describe("a file added on the page with a path a row already has", () => {
 
     // The second file again: already here, by its own row.
     const repeat = await addOnPage(t, admin, [{ path, text: "Northgate Labs sensor report" }]);
-    expect(repeat.outcomes).toEqual([{ path, outcome: "already_here" }]);
+    expect(repeat.outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([{ path, outcome: "already_here" }]);
     expect(await rowsWithPath(t, path)).toHaveLength(2);
 
     // The uploader's route is unchanged: there the same path is the same synced file.
@@ -5495,7 +5545,7 @@ describe("a file added on the page with a path a row already has", () => {
     expect(before.status).toBe("approved");
 
     const second = await addOnPage(t, admin, [{ path: DROP_PD, text: "Cedarline cold chain PD, another file" }]);
-    expect(second.outcomes).toEqual([{ path: DROP_PD, outcome: "added" }]);
+    expect(second.outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([{ path: DROP_PD, outcome: "staged" }]);
     const after = await getItem(t, first._id);
     expect(after).toEqual(before);
     expect(after.extractNote).toBeUndefined();
@@ -5521,7 +5571,7 @@ describe("a file added on the page with a path a row already has", () => {
     expect(before).toMatchObject({ status: "deleted", sheetTab: "deleted" });
 
     const second = await addOnPage(t, admin, [{ path, text: "Northgate Labs draft, a new one" }]);
-    expect(second.outcomes).toEqual([{ path, outcome: "added" }]);
+    expect(second.outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([{ path, outcome: "staged" }]);
     expect(await getItem(t, first._id)).toEqual(before);
     const added = (await rowsWithPath(t, path)).find((row) => row._id !== first._id)!;
     expect(added).toMatchObject({ status: "fetched", sheetTab: "review", category: "draft", companyKey: "northgate labs" });
@@ -5536,9 +5586,9 @@ describe("a file added on the page with a path a row already has", () => {
       { path, text: "Cedarline report, from downloads" },
       { path, text: "Cedarline report, from the desktop" },
     ]);
-    expect(drop.outcomes).toEqual([
-      { path, outcome: "added" },
-      { path, outcome: "added" },
+    expect(drop.outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([
+      { path, outcome: "staged" },
+      { path, outcome: "staged" },
       { path, outcome: "already_here" },
     ]);
     const rows = await rowsWithPath(t, path);
@@ -5571,7 +5621,7 @@ describe("a file added on the page with a path a row already has", () => {
     await t.run((ctx) => ctx.storage.delete(first.storageId));
 
     const drop = await addOnPage(t, admin, [{ path, text: body }]);
-    expect(drop.outcomes).toEqual([{ path, outcome: "added" }]);
+    expect(drop.outcomes.map(({ path, outcome }) => ({ path, outcome }))).toEqual([{ path, outcome: "staged" }]);
     const row = await getItem(t, existingId);
     expect(row.storageId).toBe(drop.sent[0].storageId);
     expect(row.status).toBe("fetched");
@@ -5600,10 +5650,10 @@ describe("a stored file that may not be this batch's own", () => {
     const outcomes = await admin.mutation(api.ingestion.stageImportFiles, {
       batchId,
       files: [
-        { path: "../..", ...early, lastModifiedAt: 1 },
-        { path: `${CEDARLINE_FY}/~$held.docx`, ...held, lastModifiedAt: 1 },
-        { path: `${CEDARLINE_FY}/budget.xlsx`, ...claimed, lastModifiedAt: 1 },
-        { path: `${CEDARLINE_FY}/gone.docx`, storageId: gone.storageId, contentHash: "not a hash", lastModifiedAt: 1 },
+        pageFile("../..", early, 1),
+        pageFile(`${CEDARLINE_FY}/~$held.docx`, held, 1),
+        pageFile(`${CEDARLINE_FY}/budget.xlsx`, claimed, 1),
+        pageFile(`${CEDARLINE_FY}/gone.docx`, { storageId: gone.storageId, contentHash: "not a hash" }, 1),
       ],
     });
     expect(outcomes.map((outcome) => [outcome.outcome, outcome.reason])).toEqual([
@@ -5620,7 +5670,7 @@ describe("a stored file that may not be this batch's own", () => {
     expect(
       await admin.mutation(api.ingestion.stageImportFiles, {
         batchId,
-        files: [{ path: `${CEDARLINE_FY}/stale.docx`, storageId: stale.storageId, contentHash: "not a hash", lastModifiedAt: 1 }],
+        files: [pageFile(`${CEDARLINE_FY}/stale.docx`, { storageId: stale.storageId, contentHash: "not a hash" }, 1)],
       })
     ).toEqual([{ path: `${CEDARLINE_FY}/stale.docx`, outcome: "refused", reason: "missing" }]);
     expect(await storedFile(t, stale.storageId)).not.toBeNull();
@@ -5668,6 +5718,11 @@ describe("a file rejected or deleted while it is still being read", () => {
     await t.run(async (ctx) => {
       await ctx.db.patch(row._id, { batchReadPending: true });
       await ctx.db.patch(drop.batchId, { read: 0 });
+      const shards = await ctx.db
+        .query("importBatchReadCounts")
+        .withIndex("by_batchId_and_shard", (q) => q.eq("batchId", drop.batchId))
+        .collect();
+      for (const shard of shards) await ctx.db.delete(shard._id);
     });
     await admin.mutation(api.ingestion.removeItems, { ids: [row._id] });
     expect(await batchOf(t, drop.batchId)).toMatchObject({ added: 1, read: 1, couldNotRead: 0 });

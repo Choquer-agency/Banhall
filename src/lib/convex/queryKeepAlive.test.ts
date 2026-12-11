@@ -185,3 +185,12 @@ describe("query keep alive", () => {
     expect(fake.subscriptions.has(13)).toBe(false);
   });
 });
+
+describe("shouldHoldQuery for the Import file view (2026-12-10)", () => {
+  it("never holds a file or its text after the panel moves on", async () => {
+    const { shouldHoldQuery } = await import("./queryKeepAlive");
+    expect(shouldHoldQuery(makeFunctionReference<"query">("ingestion:sheetFile"), { id: "f1" })).toBe(false);
+    expect(shouldHoldQuery(makeFunctionReference<"query">("ingestion:sheetFileText"), { id: "f1" })).toBe(false);
+    expect(shouldHoldQuery(makeFunctionReference<"query">("ingestion:sheetTotals"), { tab: "review" })).toBe(true);
+  });
+});

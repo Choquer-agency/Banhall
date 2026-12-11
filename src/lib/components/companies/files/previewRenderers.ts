@@ -24,47 +24,162 @@ export function previewKind(file: { fileName: string; fileType: string; mimeType
 
 /** Pages drawn per PDF; the rest are counted. */
 export const PDF_PREVIEW_PAGES = 30;
+/** The sharpest a page is drawn: a 3x screen draws at 2x, which reads the same and costs half the memory. */
+const PDF_MAX_RATIO = 2;
+/** How far outside the view a page is drawn ahead of the scroll, and kept once drawn. */
+const PDF_NEAR_MARGIN = "800px 0px";
+
+type PdfDoc = Awaited<ReturnType<typeof import("pdfjs-dist")["getDocument"]>["promise"]>;
+
+function pageCanvas(number: number, aspect: number): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.style.width = "100%";
+  canvas.style.display = "block";
+  canvas.style.aspectRatio = String(aspect);
+  canvas.setAttribute("data-pdf-page", String(number));
+  canvas.setAttribute("aria-label", `Page ${number}`);
+  canvas.setAttribute("role", "img");
+  return canvas;
+}
+
+/** Frees a canvas's bitmap at once (the browser keeps it until the element is collected otherwise). */
+function releaseCanvas(canvas: HTMLCanvasElement) {
+  canvas.width = 0;
+  canvas.height = 0;
+  canvas.removeAttribute("data-pdf-drawn");
+}
+
+async function drawPage(pdf: PdfDoc, number: number, canvas: HTMLCanvasElement, width: number, isCurrent: () => boolean) {
+  const page = await pdf.getPage(number);
+  const base = page.getViewport({ scale: 1 });
+  const ratio = Math.min(window.devicePixelRatio || 1, PDF_MAX_RATIO);
+  const viewport = page.getViewport({ scale: (width / base.width) * ratio });
+  if (!isCurrent()) return false;
+  canvas.style.aspectRatio = `${base.width} / ${base.height}`;
+  canvas.width = Math.floor(viewport.width);
+  canvas.height = Math.floor(viewport.height);
+  const context = canvas.getContext("2d");
+  if (!context) return false;
+  await page.render({ canvasContext: context, viewport }).promise;
+  page.cleanup();
+  if (!isCurrent()) return false;
+  canvas.setAttribute("data-pdf-drawn", "");
+  return true;
+}
+
+/**
+ * The first page's width over its height. When the page cannot be read the
+ * document is closed before the error goes on, so its worker never stays
+ * behind (2026-12-10).
+ */
+export async function firstPageAspect(pdf: Pick<PdfDoc, "getPage" | "destroy">): Promise<number> {
+  try {
+    const first = (await pdf.getPage(1)).getViewport({ scale: 1 });
+    return first.width / first.height;
+  } catch (error) {
+    void pdf.destroy();
+    throw error;
+  }
+}
 
 /**
  * Draws a PDF's pages into `container`, each as wide as the container, and
  * returns how many pages it has. The worker is pdf.js's own build, bundled
  * by Vite, so it always matches the library and needs no copy in static/.
+ *
+ * Given a `signal` (2026-12-10, the Import file view errored after several
+ * files were opened): the first PDF_PREVIEW_PAGES pages get a place at once,
+ * but a page is drawn only when it comes near the view, one at a time, and
+ * its bitmap is freed again when it scrolls far away. When the signal
+ * aborts (the panel closed or moved to another file) drawing stops, every
+ * canvas is freed and the document is closed. Without a signal every page
+ * is drawn before it returns, as before.
  */
 export async function renderPdfPages(
   data: ArrayBuffer,
   container: HTMLElement,
-  isCurrent: () => boolean = () => true
+  isCurrent: () => boolean = () => true,
+  signal?: AbortSignal
 ): Promise<{ pageCount: number; drawn: number }> {
   const [pdfjs, worker] = await Promise.all([import("pdfjs-dist"), import("pdfjs-dist/build/pdf.worker.min.mjs?url")]);
   pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
   const pdf = await pdfjs.getDocument({ data, isEvalSupported: false }).promise;
-  try {
-    const width = container.clientWidth || 540;
-    const ratio = window.devicePixelRatio || 1;
-    const drawn = Math.min(pdf.numPages, PDF_PREVIEW_PAGES);
-    for (let number = 1; number <= drawn; number++) {
-      if (!isCurrent()) break;
-      const page = await pdf.getPage(number);
-      const base = page.getViewport({ scale: 1 });
-      const viewport = page.getViewport({ scale: (width / base.width) * ratio });
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.floor(viewport.width);
-      canvas.height = Math.floor(viewport.height);
-      canvas.style.width = "100%";
-      canvas.style.display = "block";
-      canvas.setAttribute("data-pdf-page", String(number));
-      canvas.setAttribute("aria-label", `Page ${number}`);
-      canvas.setAttribute("role", "img");
-      const context = canvas.getContext("2d");
-      if (!context) break;
-      await page.render({ canvasContext: context, viewport }).promise;
-      if (!isCurrent()) break;
-      container.append(canvas);
+  const width = container.clientWidth || 540;
+  const drawn = Math.min(pdf.numPages, PDF_PREVIEW_PAGES);
+  const live = () => isCurrent() && !signal?.aborted;
+
+  if (!signal || typeof IntersectionObserver === "undefined") {
+    try {
+      for (let number = 1; number <= drawn; number++) {
+        if (!live()) break;
+        const canvas = pageCanvas(number, 1 / Math.SQRT2);
+        if (!(await drawPage(pdf, number, canvas, width, live))) break;
+        container.append(canvas);
+      }
+      return { pageCount: pdf.numPages, drawn };
+    } finally {
+      void pdf.destroy();
     }
-    return { pageCount: pdf.numPages, drawn };
-  } finally {
-    void pdf.destroy();
   }
+
+  // Lazy: places now, pixels only near the view.
+  if (!live()) {
+    void pdf.destroy();
+    return { pageCount: pdf.numPages, drawn };
+  }
+  const aspect = await firstPageAspect(pdf);
+  const canvases: HTMLCanvasElement[] = [];
+  for (let number = 1; number <= drawn; number++) canvases.push(pageCanvas(number, aspect));
+  container.append(...canvases);
+
+  const wanted = new Set<number>();
+  let drawing = false;
+  const pump = async () => {
+    if (drawing) return;
+    drawing = true;
+    try {
+      while (live()) {
+        const next = [...wanted].sort((a, b) => a - b).find((number) => !canvases[number - 1]!.hasAttribute("data-pdf-drawn"));
+        if (next === undefined) break;
+        wanted.delete(next);
+        try {
+          await drawPage(pdf, next, canvases[next - 1]!, width, live);
+        } catch {
+          // A page that cannot be drawn stays blank; the rest still draw.
+        }
+      }
+    } finally {
+      drawing = false;
+    }
+  };
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const canvas = entry.target as HTMLCanvasElement;
+        const number = Number(canvas.dataset.pdfPage);
+        if (entry.isIntersecting) wanted.add(number);
+        else {
+          wanted.delete(number);
+          if (canvas.hasAttribute("data-pdf-drawn")) releaseCanvas(canvas);
+        }
+      }
+      void pump();
+    },
+    { rootMargin: PDF_NEAR_MARGIN }
+  );
+  for (const canvas of canvases) observer.observe(canvas);
+  const close = () => {
+    observer.disconnect();
+    wanted.clear();
+    for (const canvas of canvases) {
+      releaseCanvas(canvas);
+      canvas.remove();
+    }
+    void pdf.destroy();
+  };
+  if (signal.aborted) close();
+  else signal.addEventListener("abort", close, { once: true });
+  return { pageCount: pdf.numPages, drawn };
 }
 
 // ─── Word ───────────────────────────────────────────────────────────────────

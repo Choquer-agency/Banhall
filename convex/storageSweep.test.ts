@@ -205,8 +205,9 @@ const KNOWN_CLIENT_UPLOADERS: Record<string, string> = {
   "../src/routes/project/new/+page.svelte": "projectDocuments.storageId and transcripts.originalStorageId",
   "../src/routes/settings/account/+page.svelte": "users.imageStorageId (account.setMyPhoto)",
   "../src/lib/components/projects/CompanyFiles.svelte": "companyFiles.storageId (companyFiles.generateCompanyUploadUrl, then addCompanyFile)",
-  "../src/lib/components/import/importUploads.svelte.ts": "ingestionItems.storageId (ingestion.generateUploadUrl, then stageImportFiles)",
-  "../src/lib/components/import/ImportPage.svelte": "ingestionItems.storageId (the page hands ingestion.generateUploadUrl to importUploads)",
+  "../src/lib/components/import/importUploads.svelte.ts": "ingestionItems.storageId (ingestion.generateImportUploadUrls, then stageImportFiles)",
+  "../src/lib/components/import/ImportPage.svelte": "ingestionItems.storageId (the page hands ingestion.generateImportUploadUrls to importUploads)",
+  "../src/lib/components/import/importContract.ts": "ingestionItems.storageId (the typed reference to ingestion.generateImportUploadUrls)",
 };
 
 const convexSources = import.meta.glob(["./**/*.ts", "!./_generated/**", "!./**/*.test.ts"], {
@@ -231,7 +232,10 @@ describe("where stored files come from", () => {
 
   it("knows every browser module that uploads through an upload URL", () => {
     const uploaders = Object.entries(browserSources)
-      .filter(([, source]) => /generateUploadUrl/.test(source))
+      // Any upload-URL function (generateUploadUrl, generateCompanyUploadUrl,
+      // generateImportUploadUrls), but not a function name listed as a string
+      // such as "ingestion:generateImportUploadUrls" in src/lib/errors.ts.
+      .filter(([, source]) => /(?<![:"])\bgenerate[A-Za-z]*Upload[A-Za-z]*Url/.test(source))
       .map(([path]) => path)
       .sort();
     expect(uploaders).toEqual(Object.keys(KNOWN_CLIENT_UPLOADERS).sort());

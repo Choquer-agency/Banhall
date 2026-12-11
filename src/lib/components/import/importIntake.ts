@@ -5,21 +5,22 @@
  * line under the toolbar and the History rows. Pure: no Svelte, no Convex
  * client. The page sends the files with importUploads.svelte.ts.
  *
- * The type and size rules are the upload route's own (convex/http.ts reads
- * them from convex/lib/ingestionClassify.ts, as this does), and the junk
- * rule is the one the server checks again when it stages a file.
+ * The type and size rules are the shared list's (importFileRules.ts, a copy
+ * of convex/lib/ingestionClassify.ts's that a test keeps in step), and the
+ * junk rule is the one the server checks again when it stages a file.
+ *
+ * Import at scale (2026-12-10): how a pick is read (a folder of companies,
+ * one company, or a folder or files below company level) moved to
+ * importPick.ts, which asks the admin when the folders cannot say. Every
+ * file left out is listed with its reason ("Not taken in", importSkips.ts).
  */
 import type { FunctionReturnType } from "convex/server";
 import type { api } from "../../../../convex/_generated/api";
-import {
-  extensionOf,
-  fiscalYearOfLabel,
-  INGEST_EXTENSIONS,
-  isJunkPath,
-  MAX_FILE_BYTES,
-  sanitizeRelPath,
-} from "../../../../convex/lib/ingestionClassify";
+import { isJunkPath, sanitizeRelPath } from "../../../../convex/lib/ingestionClassify";
 import { formatCount, plural } from "./importFormat";
+import { IMPORT_MIME_TYPES, isImportType, maxBytesFor } from "./importFileRules";
+import type { SkipEntry } from "./importSkips";
+import { readPick } from "./importPick";
 
 /** One file to add, with its path relative to what was dropped or picked ("Halden Foods/2025/Submitted/PD.docx"). */
 export type IntakeFile = { file: File; path: string };
@@ -28,99 +29,90 @@ export type IntakeFile = { file: File; path: string };
 export type LeftOutReason = "junk" | "type" | "size" | "empty";
 
 /** Whether a file goes in, or why it is left out: junk first, then empty, type and size. */
-export function intakeVerdict(path: string, size: number): "add" | LeftOutReason {
+export function intakeVerdict(rawPath: string, size: number): "add" | LeftOutReason {
+  // A Windows path ("Halden Foods\~$PD.docx") is read as the server reads it, with forward slashes.
+  const path = rawPath.replace(/\\/g, "/");
   if (isJunkPath(path)) return "junk";
   if (size <= 0) return "empty";
   const name = path.split("/").pop() ?? path;
-  if (!INGEST_EXTENSIONS.has(extensionOf(name))) return "type";
-  if (size > MAX_FILE_BYTES) return "size";
+  if (!isImportType(name)) return "type";
+  if (size > maxBytesFor(name)) return "size";
   return "add";
 }
 
-export type SortedIntake = { add: IntakeFile[]; leftOut: Record<LeftOutReason, number> };
+export type SortedIntake = { add: IntakeFile[]; leftOut: Record<LeftOutReason, number>; skips: SkipEntry[] };
 
 /**
- * Paths the way the server reads them: the first folder is the company and
- * the next one the fiscal year ("Halden Foods/2025 - Mar 31/..."). A
- * dropped or picked folder is either one company's folder or a folder that
- * holds company folders (the one the uploader is pointed at). Each dropped
- * folder is read on its own, by where its fiscal year folders sit (a folder
- * whose name gives a year, read as classify reads one):
- * - one level below it ("Halden Foods/2025 - Mar 31/..."): it is the
- *   company, and its paths stay as they are;
- * - two levels below it ("Clients/Halden Foods/2025 - Mar 31/..."): it
- *   holds companies, and its own name is taken off every path under it;
- * - at both levels: the level with more of them wins, and a tie keeps the
- *   paths as they are;
- * - at neither: the paths stay as they are.
- * Loose files (in no folder) stay as they are.
+ * Paths the way the server reads them when nobody is asked: a folder that
+ * holds company folders (their fiscal year folders two levels below it)
+ * loses its own name, every other path stays as it is (importPick.ts
+ * readPick decides; the page asks about the rest). The import dry run
+ * script uses it.
  */
 export function companyFolderPaths(files: readonly IntakeFile[]): IntakeFile[] {
-  const isYear = (name: string | undefined) => name !== undefined && fiscalYearOfLabel(name) !== undefined;
-  // For each dropped folder: its fiscal year folders, and its company folders (those with fiscal year folders in them).
-  const years = new Map<string, Set<string>>();
-  const companies = new Map<string, Set<string>>();
-  const note = (map: Map<string, Set<string>>, top: string, folder: string) => {
-    const set = map.get(top) ?? new Set<string>();
-    set.add(folder);
-    map.set(top, set);
-  };
-  for (const { path } of files) {
-    const [top, first, second] = path.split("/").slice(0, -1);
-    if (first === undefined) continue;
-    if (isYear(first)) note(years, top, first);
-    else if (isYear(second)) note(companies, top, first);
-  }
-  const holders = new Set(
-    [...companies].filter(([top, held]) => held.size > (years.get(top)?.size ?? 0)).map(([top]) => top)
-  );
+  const holders = new Set(readPick(files).filter((root) => root.kind === "container").map((root) => root.name));
   if (holders.size === 0) return [...files];
   return files.map((entry) => {
     const [top, ...rest] = entry.path.split("/");
-    return rest.length > 0 && holders.has(top) ? { file: entry.file, path: rest.join("/") } : entry;
+    return rest.length > 0 && holders.has(top!) ? { file: entry.file, path: rest.join("/") } : entry;
   });
 }
 
 /**
- * The files a drop or a pick brings in, each path cleaned the way the server
- * cleans it and read for the company folders (companyFolderPaths), with how
- * many were left out for each reason. A path the server would refuse
- * outright (nothing safe left) counts as junk. Two files with one path both
- * go in: only their bytes can tell whether they are one file, and the
- * sender skips the same bytes twice (importUploads.svelte.ts).
+ * Paths cleaned the way the server cleans them, junk (hidden and system
+ * files, Office lock files) and paths the server would refuse outright
+ * taken out without a word: nobody meant to add them.
  */
-export function sortIntake(files: readonly IntakeFile[]): SortedIntake {
-  const leftOut: Record<LeftOutReason, number> = { junk: 0, type: 0, size: 0, empty: 0 };
+export function cleanIntake(files: readonly IntakeFile[]): { files: IntakeFile[]; junk: number } {
   const cleaned: IntakeFile[] = [];
+  let junk = 0;
   for (const entry of files) {
     const path = sanitizeRelPath(entry.path);
-    if (!path || isJunkPath(path)) {
-      leftOut.junk += 1;
+    if (!path || isJunkPath(path)) junk += 1;
+    else cleaned.push(entry.path === path ? entry : { ...entry, path });
+  }
+  return { files: cleaned, junk };
+}
+
+const SKIP_REASON_OF: Record<Exclude<LeftOutReason, "junk">, SkipEntry["reason"]> = {
+  type: "file_type",
+  size: "too_large",
+  empty: "empty",
+};
+
+/**
+ * The files a drop or a pick brings in (paths as importPick.ts planned
+ * them), with how many were left out for each reason and each one left out
+ * as a "Not taken in" entry (junk aside). Two files with one path both go
+ * in: only their bytes can tell whether they are one file.
+ */
+export function sortIntake<T extends IntakeFile>(files: readonly T[]): Omit<SortedIntake, "add"> & { add: T[] } {
+  const leftOut: Record<LeftOutReason, number> = { junk: 0, type: 0, size: 0, empty: 0 };
+  const add: T[] = [];
+  const skips: SkipEntry[] = [];
+  for (const entry of files) {
+    const path = sanitizeRelPath(entry.path);
+    const verdict = path ? intakeVerdict(path, entry.file.size) : "junk";
+    if (verdict === "add") {
+      add.push(path === entry.path ? entry : { ...entry, path });
       continue;
     }
-    cleaned.push({ file: entry.file, path });
+    leftOut[verdict] += 1;
+    if (verdict !== "junk") skips.push({ path: path || entry.path, size: entry.file.size, reason: SKIP_REASON_OF[verdict] });
   }
-  const add: IntakeFile[] = [];
-  for (const entry of companyFolderPaths(cleaned)) {
-    const verdict = intakeVerdict(entry.path, entry.file.size);
-    if (verdict !== "add") {
-      leftOut[verdict] += 1;
-      continue;
-    }
-    add.push(entry);
-  }
-  return { add, leftOut };
+  return { add, leftOut, skips };
 }
 
 /**
- * "3 files were left out: 2 are not a type Banhall reads, 1 is over 15 MB."
+ * "3 files were left out: 2 are not a type Banhall reads, 1 is too large."
+ * (PDFs may be up to 50 MB, other files 15 MB.)
  * Junk (hidden and system files, Office lock files) is left out without a
  * word: nobody meant to add it. Null when nothing worth saying was left out.
  */
 export function leftOutText(leftOut: Record<LeftOutReason, number>): string | null {
   const parts: string[] = [];
   if (leftOut.type > 0) parts.push(`${formatCount(leftOut.type)} ${leftOut.type === 1 ? "is not a type" : "are not a type"} Banhall reads`);
-  if (leftOut.size > 0) parts.push(`${formatCount(leftOut.size)} ${leftOut.size === 1 ? "is" : "are"} over 15 MB`);
+  if (leftOut.size > 0) parts.push(`${formatCount(leftOut.size)} ${leftOut.size === 1 ? "is" : "are"} too large`);
   if (leftOut.empty > 0) parts.push(`${formatCount(leftOut.empty)} ${leftOut.empty === 1 ? "is" : "are"} empty`);
   const count = leftOut.type + leftOut.size + leftOut.empty;
   if (count === 0) return null;
@@ -192,8 +184,7 @@ function fileOf(entry: DropEntry): Promise<File | null> {
  * Every file under the dropped entries, each with its path relative to what
  * was dropped: a dropped folder's own name is the path's first part, as it
  * is for a picked folder, so "Halden Foods/2025/..." reads as the company
- * and fiscal year (sortIntake then takes off the name of a folder that
- * holds company folders, companyFolderPaths). Hidden folders are not
+ * and fiscal year (importPick.ts then reads what each top folder is). Hidden folders are not
  * walked. A folder that cannot be read is skipped. Yields to the page
  * between folders, so a big folder never freezes it.
  */
@@ -217,15 +208,6 @@ export async function walkDrop(entries: readonly DropEntry[]): Promise<IntakeFil
 
 // ─── While files are dragged over the page ──────────────────────────────────
 
-/** MIME types of the files Banhall reads. */
-const READ_TYPES = new Set([
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/msword",
-  "application/pdf",
-  "text/plain",
-  "text/vtt",
-]);
-
 /** Whether a drag carries files (not text or a link). */
 export function dragHasFiles(transfer: DataTransfer | null): boolean {
   return Boolean(transfer && [...transfer.types].includes("Files"));
@@ -241,7 +223,7 @@ export function dragFileCount(transfer: DataTransfer | null): number | null {
   if (!transfer) return null;
   const items = [...transfer.items].filter((item) => item.kind === "file");
   if (items.length === 0) return null;
-  return items.every((item) => READ_TYPES.has(item.type)) ? items.length : null;
+  return items.every((item) => IMPORT_MIME_TYPES.has(item.type)) ? items.length : null;
 }
 
 /** The dark bar's first words: "Drop to add 64 files", or "Drop to add these files" when they cannot be counted. */
@@ -271,6 +253,12 @@ export type LocalSending = {
    * `batchId`'s, since "Try again" sends them all (each into its own batch).
    */
   failed: number;
+  /** Files this run found already here (by path and bytes) and did not send. */
+  alreadyHere?: number;
+  /** Files this run did not take in, with a reason each (importSkips.ts). */
+  notTakenIn?: number;
+  /** While a picked or dropped folder is walked: files found so far. */
+  found?: number;
 };
 
 /** A batch whose files stopped arriving this long ago is not running any more. */
@@ -282,7 +270,8 @@ export const DONE_LINGER_MS = 90_000;
 /** A batch read for longer than this with files still unread is not shown any more. */
 const STALE_MS = 6 * 60 * 60_000;
 
-export type StatusLine = { text: string; retry: boolean };
+/** The line's words, whether "Try again" shows, and whether "See which" opens the files not taken in. */
+export type StatusLine = { text: string; retry: boolean; skips?: boolean };
 
 function readSoFar(batch: Pick<ActivityBatch, "added" | "read">): string {
   return batch.read >= batch.added ? "All read." : `${formatCount(batch.read)} read so far.`;
@@ -304,22 +293,27 @@ function gone(batch: ActivityBatch, now: number): boolean {
  * still being sent, and how many could not be sent.
  */
 function ownLine(batch: ActivityBatch, local: LocalSending | null, now: number): StatusLine | null {
-  const failed = local && local.batchId === batch._id ? local.failed : batch.failed;
-  const retry = Boolean(local && local.batchId === batch._id && local.phase === "done" && local.failed > 0);
+  const mine = Boolean(local && local.batchId === batch._id);
+  const notTakenIn = mine ? (local?.notTakenIn ?? 0) : 0;
+  // "Could not be sent" files are among those not taken in when this tab lists them.
+  const failed = mine ? (notTakenIn > 0 ? 0 : local!.failed) : batch.failed;
+  const alreadyHere = Math.max(batch.alreadyHere, mine ? (local?.alreadyHere ?? 0) : 0);
+  const retry = Boolean(mine && local!.phase === "done" && local!.failed > 0);
   if (!batch.sendingDone && now - batch.lastFileAt <= ABANDONED_MS) {
     return { text: `Sending ${plural(batch.toSend ?? batch.added, "file")}. ${formatCount(batch.added)} sent so far.`, retry: false };
   }
   if (gone(batch, now) && !retry) return null;
   const parts: string[] = [];
-  if (batch.added === 0 && batch.alreadyHere > 0) {
-    parts.push(`No new files. ${plural(batch.alreadyHere, "file")} ${batch.alreadyHere === 1 ? "was" : "were"} already here.`);
+  if (batch.added === 0 && alreadyHere > 0) {
+    parts.push(`No new files. ${plural(alreadyHere, "file")} ${alreadyHere === 1 ? "was" : "were"} already here.`);
   } else {
-    const here = batch.alreadyHere > 0 ? `, ${formatCount(batch.alreadyHere)} ${batch.alreadyHere === 1 ? "was" : "were"} already here` : "";
+    const here = alreadyHere > 0 ? `, ${formatCount(alreadyHere)} ${alreadyHere === 1 ? "was" : "were"} already here` : "";
     parts.push(`${plural(batch.added, "file")} added${here}.`);
     if (batch.added > 0) parts.push(readSoFar(batch));
   }
   if (failed > 0) parts.push(`${formatCount(failed)} could not be sent.`);
-  return { text: parts.join(" "), retry };
+  if (notTakenIn > 0) parts.push(`${plural(notTakenIn, "file")} not taken in.`);
+  return { text: parts.join(" "), retry, ...(notTakenIn > 0 ? { skips: true } : {}) };
 }
 
 /** "Sam Okafor is uploading 412 files. 180 here so far." while another admin's batch is coming in. */
@@ -357,6 +351,9 @@ function feederLine(batch: ActivityBatch, now: number): StatusLine | null {
  * files are all read.
  */
 export function statusLine(local: LocalSending | null, batches: readonly ActivityBatch[], now: number): StatusLine | null {
+  if (local?.phase === "checking" && local.found !== undefined) {
+    return { text: `Reading the folder. ${plural(local.found, "file")} found so far.`, retry: false };
+  }
   if (local?.phase === "checking") {
     return { text: `Checking ${plural(local.checking, "file")}. ${formatCount(local.checked)} checked so far.`, retry: false };
   }

@@ -58,7 +58,18 @@
       : items
   );
 
+  /**
+   * The "Add" row's own value: it is an option like the others, so the arrow
+   * keys reach it even when the typed name is part of an existing option
+   * ("Halden" with "Halden Foods" listed). Never kept as the value.
+   */
+  const CREATE_VALUE = "\u0000select-input-create";
+
   function handleValueChange(next: string) {
+    if (next === CREATE_VALUE) {
+      handleCreate();
+      return;
+    }
     value = next;
     searchValue = "";
     onValueChange?.(next);
@@ -91,9 +102,15 @@
   });
 </script>
 
+<!-- The "Add" row's value is never written back: the root keeps showing the value chosen. -->
 <Combobox.Root
   type="single"
-  value={value}
+  bind:value={
+    () => value,
+    (next) => {
+      if (next !== CREATE_VALUE) value = next;
+    }
+  }
   bind:open
   {disabled}
   allowDeselect={false}
@@ -124,6 +141,13 @@
       oninput={(e) => {
         open = true;
         searchValue = e.currentTarget.value;
+      }}
+      onkeydown={(e) => {
+        // Enter adds a typed name that matches no option, so the keyboard can add one too.
+        if (e.key === "Enter" && canCreate && filteredItems.length === 0) {
+          e.preventDefault();
+          handleCreate();
+        }
       }}
       class={`field-control w-full pr-8 text-left font-normal placeholder:text-gray-400 disabled:opacity-50 ${
         size === "md"
@@ -165,19 +189,21 @@
           {/if}
         {/each}
         {#if canCreate}
-          <button
-            type="button"
-            onmousedown={(e) => {
-              e.preventDefault();
-              handleCreate();
-            }}
-            class={`flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left font-medium text-primary-selected transition-colors hover:bg-primary/10 motion-reduce:transition-none ${
-              size === "md" ? "min-h-11 text-sm" : "min-h-11 text-xs sm:min-h-8"
-            }`}
-          >
-            <span aria-hidden="true">+</span>
-            Add “{searchValue.trim()}”
-          </button>
+          <!-- An option the arrow keys reach (Enter adds it); a press keeps focus in the input, a click (or a tap) adds it. -->
+          <Combobox.Item value={CREATE_VALUE} label={`Add ${searchValue.trim()}`} onclick={handleCreate}>
+            {#snippet child({ props })}
+              <button
+                type="button"
+                {...props}
+                class={`flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left font-medium text-primary-selected transition-colors hover:bg-primary/10 data-highlighted:bg-primary/10 motion-reduce:transition-none ${
+                  size === "md" ? "min-h-11 text-sm" : "min-h-11 text-xs sm:min-h-8"
+                }`}
+              >
+                <span aria-hidden="true">+</span>
+                Add “{searchValue.trim()}”
+              </button>
+            {/snippet}
+          </Combobox.Item>
         {/if}
       </Combobox.Viewport>
     </Combobox.Content>

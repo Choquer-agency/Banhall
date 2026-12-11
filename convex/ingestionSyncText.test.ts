@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { extractText } from "./ingestionSync";
+import { SPREADSHEET_MAX_ROWS } from "./lib/ingestionClassify";
 import { textPdf } from "./ai/testFiles.fixture";
 
 const bytesOf = (data: Uint8Array): ArrayBuffer =>
@@ -36,5 +37,13 @@ describe("the OneDrive import's text", () => {
     const doc = await extractText(bytesOf(new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])), "Old.doc");
     expect(doc.text).toBe("");
     expect(doc.note).toMatch(/\.docx/);
+  });
+
+  it("says when a spreadsheet was cut at the row cap, so it is stored as cut (Greptile, PR #85)", async () => {
+    const rows = (count: number) => new TextEncoder().encode(Array.from({ length: count }, (_, i) => `${i},4.2`).join("\n"));
+    const cut = await extractText(bytesOf(rows(SPREADSHEET_MAX_ROWS + 1)), "hours.csv");
+    expect(cut.rowsCut).toBe(true);
+    expect(cut.text?.split("\n")).toHaveLength(SPREADSHEET_MAX_ROWS);
+    expect((await extractText(bytesOf(rows(10)), "hours.csv")).rowsCut).toBeUndefined();
   });
 });

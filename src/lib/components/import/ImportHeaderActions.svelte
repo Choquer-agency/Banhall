@@ -2,18 +2,41 @@
   The Import page's top bar actions (2026-11-12, Paper Files 1): "Get the
   uploader" (a quiet button with a download mark, 38px, radius 9, 14/18 in
   secondary ink) and "Add files" (the filled main button with a plus).
-  Add files opens a small menu, "Files" or "A folder", each a hidden file
-  input; a folder gives every file its path inside the folder, as a drop
-  does, so the company and fiscal year are read from the folder names.
+  Add files opens a small menu, "Files" or "Folders"; a folder gives every
+  file its path inside the folder, as a drop does, so the company and fiscal
+  year are read from the folder names.
+
+  Import at scale (2026-12-10): "Files" picks many files at once. "Folders"
+  uses the browser's folder access where it has it (Chrome and Edge), so the
+  admin can pick the Applications folder and then tick which company
+  folders go in (the page asks), and a stopped run can carry on from the
+  same folder. Elsewhere it falls back to the one-folder file input. The
+  inputs take the shared list of types (importFileRules.ts).
 -->
 <script lang="ts">
   import { DropdownMenu } from "bits-ui";
   import { FileIcon, FolderIcon } from "phosphor-svelte";
   import { filesFromInput, type IntakeFile } from "./importIntake";
+  import { IMPORT_ACCEPT } from "./importFileRules";
   import ImportUploaderDialog from "./ImportUploaderDialog.svelte";
   import BulkImportClientsDialog from "$lib/components/clients/BulkImportClientsDialog.svelte";
 
-  let { onFiles }: { onFiles: (files: IntakeFile[]) => void } = $props();
+  let {
+    onFiles,
+    onChooseFolders,
+    onPickCancel,
+  }: {
+    onFiles: (files: IntakeFile[]) => void;
+    /** Picks folders with the browser's folder access; false where it has none (the folder input opens instead). */
+    onChooseFolders?: () => Promise<boolean>;
+    /** The file or folder picker was closed with nothing picked. */
+    onPickCancel?: () => void;
+  } = $props();
+
+  async function chooseFolders() {
+    if (onChooseFolders && (await onChooseFolders())) return;
+    folderInput?.click();
+  }
 
   let filesInput = $state<HTMLInputElement | null>(null);
   let folderInput = $state<HTMLInputElement | null>(null);
@@ -27,6 +50,7 @@
     // The same files can be picked again later.
     input.value = "";
     if (files.length > 0) onFiles(files);
+    else onPickCancel?.();
   }
 
   const MENU_ITEM =
@@ -83,9 +107,9 @@
           <FileIcon size="0.875rem" aria-hidden="true" class="shrink-0" />
           Files
         </DropdownMenu.Item>
-        <DropdownMenu.Item data-import-add-option="folder" onSelect={() => folderInput?.click()} class={MENU_ITEM}>
+        <DropdownMenu.Item data-import-add-option="folder" onSelect={() => void chooseFolders()} class={MENU_ITEM}>
           <FolderIcon size="0.875rem" aria-hidden="true" class="shrink-0" />
-          A folder
+          Folders
         </DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
@@ -98,8 +122,9 @@
     hidden
     tabindex="-1"
     data-import-files-input
-    accept=".docx,.doc,.pdf,.txt,.vtt"
+    accept={IMPORT_ACCEPT}
     onchange={(event) => picked(event.currentTarget)}
+    oncancel={() => onPickCancel?.()}
   />
   <input
     bind:this={folderInput}
@@ -110,6 +135,7 @@
     webkitdirectory
     data-import-folder-input
     onchange={(event) => picked(event.currentTarget)}
+    oncancel={() => onPickCancel?.()}
   />
 </div>
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  firstPageAspect,
   firstSheetTable,
   previewKind,
   readEmail,
@@ -108,6 +109,45 @@ describe("PDFs", () => {
     expect(pages).toHaveLength(2);
     expect((pages[0] as HTMLCanvasElement).width).toBeGreaterThan(0);
     host.remove();
+  });
+
+  it("with a signal, draw pages near the view and free every canvas when it aborts (2026-12-10)", async () => {
+    const host = document.createElement("div");
+    host.style.width = "33.75rem";
+    document.body.append(host);
+    const controller = new AbortController();
+    const result = await renderPdfPages(buffer(textPdf(["Trial one held.", "Trial two failed."])), host, () => true, controller.signal);
+    expect(result).toEqual({ pageCount: 2, drawn: 2 });
+    const pages = [...host.querySelectorAll<HTMLCanvasElement>("canvas[data-pdf-page]")];
+    expect(pages).toHaveLength(2);
+    await expect.poll(() => pages[0]!.hasAttribute("data-pdf-drawn"), { timeout: 5_000 }).toBe(true);
+    expect(pages[0]!.width).toBeGreaterThan(0);
+    controller.abort();
+    expect(host.querySelectorAll("canvas")).toHaveLength(0);
+    expect(pages.every((canvas) => canvas.width === 0 && canvas.height === 0)).toBe(true);
+    host.remove();
+  });
+  it("close the document when its first page cannot be read, so the worker does not stay behind", async () => {
+    let destroyed = 0;
+    const broken = {
+      getPage: () => Promise.reject(new Error("Invalid page request.")),
+      destroy: () => {
+        destroyed += 1;
+        return Promise.resolve();
+      },
+    } as unknown as Parameters<typeof firstPageAspect>[0];
+    await expect(firstPageAspect(broken)).rejects.toThrow("Invalid page request.");
+    expect(destroyed).toBe(1);
+    // A readable first page leaves the document open.
+    const fine = {
+      getPage: () => Promise.resolve({ getViewport: () => ({ width: 612, height: 792 }) }),
+      destroy: () => {
+        destroyed += 1;
+        return Promise.resolve();
+      },
+    } as unknown as Parameters<typeof firstPageAspect>[0];
+    expect(await firstPageAspect(fine)).toBeCloseTo(612 / 792);
+    expect(destroyed).toBe(1);
   });
 });
 

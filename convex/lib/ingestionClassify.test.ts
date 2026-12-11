@@ -164,10 +164,12 @@ describe("classify folder name matching", () => {
     expect(classify(`${FY}/ToBeSubmitted`, "pd.docx")).toMatchObject({ docKind: "pd", category: "final_pd" });
   });
 
-  it("keeps the Audio test exactly as docKind has it", () => {
-    // docKind looks for a folder named exactly Audio, in any case; so does category.
+  it("keeps the Audio test the same for docKind and category", () => {
+    // An Audio folder in any case, with short numbering in front, is one (2026-12-11, B-S2: "2. Audio" is a stage folder at the top, so its files must be transcripts).
     expect(category(`${FY}/AUDIO`, "call.txt")).toBe("transcript");
-    expect(category(`${FY}/3. Audio`, "call.txt")).toBe("supporting");
+    expect(category(`${FY}/3. Audio`, "call.txt")).toBe("transcript");
+    expect(category(`${FY}/Audio Notes`, "call.txt")).toBe("supporting");
+    expect(category(`${FY}/2025 Audio`, "call.txt")).toBe("supporting");
   });
 });
 
@@ -535,7 +537,8 @@ describe("classify docKind", () => {
       [`${FY}/Overdraft facility`, "pd.docx", "supporting"],
       [`${FY}/WIP/Technical/Audio`, "interview.txt", "transcript"],
       [`${FY}/WIP/Technical/AUDIO`, "interview.vtt", "transcript"],
-      [`${FY}/3. Audio`, "interview.txt", "supporting"],
+      // Changed from main on 2026-12-11 (B-S2): a numbered Audio folder is an Audio folder.
+      [`${FY}/3. Audio`, "interview.txt", "transcript"],
       [`${FY}/In Review/Audio`, "call.docx", "transcript"],
       [`${FY}/Submitted/Audio`, "call.docx", "transcript"],
       [`${FY}/Work-in-Progress`, "notes.docx", "supporting"],

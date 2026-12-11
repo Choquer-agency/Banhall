@@ -128,28 +128,44 @@ export function formatFileSize(bytes?: number | null): string | null {
 }
 
 /**
- * Converts a .docx buffer to safe HTML via the shared preview renderer,
- * unwrapping `<w:moveTo>` tracked moves first so Original matches Word's
- * accepted-changes view and backend extraction.
+ * A .docx's preview and its revision counts from one read of the zip
+ * (2026-12-10: it was unzipped three times, which with several files open
+ * held the page). The zip is opened once to count tracked changes and
+ * comments and to unwrap `<w:moveTo>` tracked moves, so Original matches
+ * Word's accepted-changes view and backend extraction; Mammoth then reads
+ * the bytes for the HTML, and the zip is written again only when a tracked
+ * move had to be unwrapped.
  */
-export async function renderDocxPreview(buffer: ArrayBuffer): Promise<string> {
+export async function readDocxPreview(
+  buffer: ArrayBuffer
+): Promise<{ html: string; trackChangeCount: number; commentCount: number }> {
   let renderBuffer = buffer;
+  let trackChangeCount = 0;
+  let commentCount = 0;
   try {
     const JSZip = (await import("jszip")).default;
     const zip = await JSZip.loadAsync(buffer);
     const docEntry = zip.file("word/document.xml");
     if (docEntry) {
       const xml = await docEntry.async("string");
+      trackChangeCount = countDocxTrackChangesXml(xml);
       const patched = unwrapTrackedMovesXml(xml);
       if (patched !== xml) {
         zip.file("word/document.xml", patched);
         renderBuffer = await zip.generateAsync({ type: "arraybuffer" });
       }
     }
+    const commentsEntry = zip.file("word/comments.xml");
+    if (commentsEntry) commentCount = countDocxCommentsXml(await commentsEntry.async("string"));
   } catch {
     // Non-zip or malformed input falls through to Mammoth's own error handling.
   }
-  return wordToSafeHtml(renderBuffer);
+  return { html: await wordToSafeHtml(renderBuffer), trackChangeCount, commentCount };
+}
+
+/** A .docx as safe HTML (readDocxPreview without the counts). */
+export async function renderDocxPreview(buffer: ArrayBuffer): Promise<string> {
+  return (await readDocxPreview(buffer)).html;
 }
 
 /** Counts tracked changes (content + formatting/property revisions) and comments inside a .docx zip. */
@@ -159,19 +175,12 @@ export async function inspectDocxRevisions(
   try {
     const JSZip = (await import("jszip")).default;
     const zip = await JSZip.loadAsync(buffer);
-    let trackChangeCount = 0;
-    let commentCount = 0;
     const docEntry = zip.file("word/document.xml");
-    if (docEntry) {
-      const xml = await docEntry.async("string");
-      trackChangeCount = countDocxTrackChangesXml(xml);
-    }
     const commentsEntry = zip.file("word/comments.xml");
-    if (commentsEntry) {
-      const xml = await commentsEntry.async("string");
-      commentCount = countDocxCommentsXml(xml);
-    }
-    return { trackChangeCount, commentCount };
+    return {
+      trackChangeCount: docEntry ? countDocxTrackChangesXml(await docEntry.async("string")) : 0,
+      commentCount: commentsEntry ? countDocxCommentsXml(await commentsEntry.async("string")) : 0,
+    };
   } catch {
     return { trackChangeCount: 0, commentCount: 0 };
   }

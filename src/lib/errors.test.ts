@@ -104,3 +104,16 @@ describe("isHandledRefusalLog", () => {
     expect(userErrorData({ data: { message: "no code" } })).toBeNull();
   });
 });
+
+describe("quiet Import failures (2026-12-10)", () => {
+  it("keeps any failure of the file text and the import sender out of the error toast", () => {
+    expect(isHandledRefusalLog(convexLog("ingestion:sheetFileText", null, "A"))).toBe(true);
+    expect(isHandledRefusalLog(convexLog("ingestion:stageImportFiles", null))).toBe(true);
+    expect(isHandledRefusalLog(convexLog("ingestion:importFilesHere", null, "Q"))).toBe(true);
+    expect(isHandledRefusalLog(convexLog("ingestion:generateImportUploadUrls", null))).toBe(true);
+    expect(isHandledRefusalLog(convexLog("ingestion:recordImportSkips", null))).toBe(true);
+    expect(isHandledRefusalLog(convexLog("ingestion:sheetFile", null, "Q"))).toBe(true);
+    // Other import functions still raise it.
+    expect(isHandledRefusalLog(convexLog("ingestion:setSheetLabels", null))).toBe(false);
+  });
+});

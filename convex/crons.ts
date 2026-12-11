@@ -42,6 +42,15 @@ crons.interval(
   {}
 );
 
+// 2026-12-10 (Import at real scale): a file whose read stopped without a
+// result is sent back to be read once, then marked "reading stopped".
+crons.interval(
+  "retry or fail imported files whose read stopped",
+  { minutes: 15 },
+  internal.ingestion.reapStuckReads,
+  {}
+);
+
 crons.interval(
   "purge stale Brief preparations",
   { hours: 1 },

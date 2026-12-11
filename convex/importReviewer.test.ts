@@ -211,7 +211,16 @@ describe("the reviewer check on each imported file", () => {
     const batchId = await admin.mutation(api.ingestion.startImportBatch, { toSend: 1, alreadyHere: 0 });
     await admin.mutation(api.ingestion.stageImportFiles, {
       batchId,
-      files: [{ path: pdPath("DW", "PN", 4), storageId, contentHash: await sha256Hex(text), lastModifiedAt: 1 }],
+      files: [
+        {
+          path: pdPath("DW", "PN", 4),
+          name: pdPath("DW", "PN", 4).split("/").pop()!,
+          size: text.length,
+          storageId,
+          hash: await sha256Hex(text),
+          lastModifiedAt: 1,
+        },
+      ],
     });
     const dropped = (await t.run((ctx) => ctx.db.query("ingestionItems").withIndex("by_driveItemId", (q) => q.eq("driveItemId", `local:${pdPath("DW", "PN", 4)}`)).unique()))!._id;
     // Put back: deleted while two people had KT (no reviewer); once only one has KT, putting it back gives it them.
