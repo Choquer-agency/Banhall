@@ -1798,4 +1798,48 @@ describe("Resume with a file changed on disk since (GR-4)", () => {
     expect(updates[0]).toEqual([]);
     expect(uploads.sent).toBe(2);
   });
+
+  it("keeps the other same-path file still to send when only one of two is picked again unchanged (Greptile, PR #85)", async () => {
+    const store = new MemoryRunStore();
+    const first = makeFile("Cedarline Systems/Report.pdf", "one", { lastModified: 1_000 });
+    await store.begin(
+      { id: "r-half", batchId: "batch-half", startedAt: 1, updatedAt: 1, folderName: "Cedarline Systems", plan: { roots: [] } },
+      [
+        { path: first.path, size: first.file.size, lastModified: 1_000, state: "pending" },
+        // A different file at the same path that was not picked this time.
+        { path: first.path, size: 42, lastModified: 2_000, state: "pending" },
+      ]
+    );
+    const { uploads } = createHarness({ store });
+    await flushMicrotasks();
+    await uploads.add({ files: [first], resume: true });
+
+    expect(uploads.sent).toBe(1);
+    const kept = await store.load();
+    expect(kept?.files.filter((file) => file.state === "pending").map((file) => [file.path, file.size])).toEqual([[first.path, 42]]);
+    await flushMicrotasks();
+    expect(uploads.saved?.left).toBe(1);
+  });
+
+  it("finishes only one old entry for each changed file at a shared path (Greptile, PR #85)", async () => {
+    const store = new MemoryRunStore();
+    const changed = makeFile("Cedarline Systems/Report.pdf", "edited since", { lastModified: 3_000 });
+    await store.begin(
+      { id: "r-one-for-one", batchId: "batch-1for1", startedAt: 1, updatedAt: 1, folderName: "Cedarline Systems", plan: { roots: [] } },
+      [
+        { path: changed.path, size: 3, lastModified: 1_000, state: "pending" },
+        { path: changed.path, size: 42, lastModified: 2_000, state: "pending" },
+      ]
+    );
+    const { uploads } = createHarness({ store });
+    await flushMicrotasks();
+    await uploads.add({ files: [changed], resume: true });
+
+    expect(uploads.sent).toBe(1);
+    const kept = await store.load();
+    // One old entry is finished by the changed file; the other is still to send.
+    expect(kept?.files.filter((file) => file.state === "pending")).toHaveLength(1);
+    await flushMicrotasks();
+    expect(uploads.saved?.left).toBe(1);
+  });
 });

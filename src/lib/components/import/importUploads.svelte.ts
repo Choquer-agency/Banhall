@@ -513,17 +513,28 @@ export class ImportUploads {
         // picked again under a new size or last change: its old entry is finished with (or
         // Resume would offer it for ever), and in the same write the file under its new key
         // is still to send (or a crash now would lose it), as Try again does.
+        // Only a picked file the kept run never had (a new size or last change) finishes
+        // an old entry, one for one at the same path: two different files that share a
+        // path, of which only one is picked again, leave the other still to send.
         const sending = new Set(files.map(keyOf));
-        const sendingPaths = new Set(files.map((entry) => entry.path));
-        const old = kept.files.filter((file) => stillToDo(file) && sendingPaths.has(file.path) && !sending.has(fileKey(file)));
-        if (old.length > 0) {
-          const keptKeys = new Set(kept.files.map(fileKey));
-          const oldPaths = new Set(old.map((file) => file.path));
-          replaced = [
-            ...old.map(retired),
-            ...files.filter((entry) => oldPaths.has(entry.path) && !keptKeys.has(keyOf(entry))).map((entry) => savedOf(entry, "pending")),
-          ];
+        const keptKeys = new Set(kept.files.map(fileKey));
+        const unmatched = new Map<string, SavedFile[]>();
+        for (const file of kept.files) {
+          if (!stillToDo(file) || sending.has(fileKey(file))) continue;
+          const list = unmatched.get(file.path);
+          if (list) list.push(file);
+          else unmatched.set(file.path, [file]);
         }
+        const old: SavedFile[] = [];
+        const fresh: PlannedFile[] = [];
+        for (const entry of files) {
+          if (keptKeys.has(keyOf(entry))) continue;
+          const stale = unmatched.get(entry.path)?.shift();
+          if (!stale) continue;
+          old.push(stale);
+          fresh.push(entry);
+        }
+        if (old.length > 0) replaced = [...old.map(retired), ...fresh.map((entry) => savedOf(entry, "pending"))];
         // A file this run finished that cannot be opened now (open in Word) is in already: not listed as not taken in.
         const toDo = new Set(kept.files.filter(stillToDo).map((file) => file.path));
         const finished = new Set(kept.files.filter((file) => !stillToDo(file) && !toDo.has(file.path)).map((file) => file.path));
