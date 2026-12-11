@@ -13,10 +13,16 @@ import {
   tickedByDefault,
   checklistNote,
   freshFile,
+  planWalkSkips,
+  UNREADABLE_FOLDER_DETAIL,
+  UNREADABLE_WALK_FILE_DETAIL,
   walkFolderHandle,
+  withSavedKinds,
   yearLabelOk,
   type FolderHandle,
 } from "./importPick";
+import { contextPath } from "../../../../convex/lib/ingestionClassify";
+import type { SkipEntry } from "./importSkips";
 
 const file = (name: string, size = 10) => new File(["x".repeat(size)], name);
 const entries = (paths: string[]) => paths.map((path) => ({ file: file(path.split("/").pop()!), path }));
@@ -151,6 +157,83 @@ describe("the company question", () => {
   });
 });
 
+describe("a folder Banhall cannot place (F1)", () => {
+  const known = ["Halden Foods", "Cedarline Systems"];
+
+  it("asks about a folder with no fiscal year folders whose name is no company it knows", () => {
+    for (const name of ["Financial Info", "Project 01", "Technical"]) {
+      const roots = readPick(entries([`${name}/Invoices/March.pdf`, `${name}/Summary.docx`]), known);
+      expect(roots.map((root) => root.kind), name).toEqual(["unknown"]);
+      expect(needsCompany(roots), name).toBe(true);
+      expect(companyQuestion(roots), name).toMatchObject({ what: "folder", folderName: name, askYear: true, yearRequired: false });
+    }
+  });
+
+  it("keeps a folder with fiscal year folders, or with a known company's name, a company as before", () => {
+    const withYears = readPick(entries(["Northgate Labs/2025 - Dec 31/Submitted/PD.docx"]), known);
+    expect(withYears.map((root) => root.kind)).toEqual(["company"]);
+    // The same company key the page uses: case, accents and spacing do not matter.
+    const knownName = readPick(entries(["HALDEN  FOODS/Submitted/PD.docx", "Cédarline Systems/Plan.docx"]), known);
+    expect(knownName.map((root) => root.kind)).toEqual(["company", "company"]);
+    expect(needsCompany(knownName)).toBe(false);
+    // With no list of companies (the dry run), nothing is asked: paths as they are.
+    expect(readPick(entries(["Financial Info/March.pdf"])).map((root) => root.kind)).toEqual(["company"]);
+  });
+
+  it("puts the folder inside the chosen company, or keeps it as the company's own folder when it has its name", () => {
+    const roots = readPick(entries(["Financial Info/Invoices/March.pdf"]), known);
+    const inside = planPick(roots, null, { companyName: "Halden Foods", fiscalYearLabel: null });
+    expect(inside.files.map((entry) => [entry.path, entry.context, entry.from])).toEqual([
+      ["Halden Foods/Financial Info/Invoices/March.pdf", { companyName: "Halden Foods" }, "Financial Info/Invoices/March.pdf"],
+    ]);
+    const withYear = planPick(roots, null, { companyName: "Halden Foods", fiscalYearLabel: "2025 - Dec 31" });
+    expect(withYear.files[0]!.path).toBe("Halden Foods/2025 - Dec 31/Financial Info/Invoices/March.pdf");
+
+    const own = readPick(entries(["Project 01/Submitted/PD.docx"]), known);
+    const asIs = planPick(own, null, { companyName: "Project 01", fiscalYearLabel: null });
+    expect(asIs.files.map((entry) => [entry.path, entry.context])).toEqual([["Project 01/Submitted/PD.docx", { companyName: "Project 01" }]]);
+    const ownWithYear = planPick(own, null, { companyName: "project 01", fiscalYearLabel: "2026 - Jul 31" });
+    expect(ownWithYear.files[0]!.path).toBe("project 01/2026 - Jul 31/Submitted/PD.docx");
+    // The server reads each planned path back as the same path.
+    for (const entry of [...inside.files, ...withYear.files, ...asIs.files, ...ownWithYear.files]) {
+      expect(contextPath(entry.path, entry.context), entry.path).toBe(entry.path);
+    }
+    // "Sort them later" sends the paths as they are.
+    expect(planPick(roots, null, null).files.map((entry) => entry.path)).toEqual(["Financial Info/Invoices/March.pdf"]);
+  });
+
+  it("offers no single folder name when several folders cannot be placed", () => {
+    const roots = readPick(entries(["Financial Info/a.pdf", "Technical/b.pdf"]), known);
+    expect(companyQuestion(roots)).toMatchObject({ what: "folder", folderName: null });
+  });
+
+  it("reads a kept run's folders the way the run first read them", () => {
+    const now = readPick(entries(["Project 01/a.pdf", "Halden Foods/b.pdf"]), [...known, "Project 01"]);
+    expect(now.map((root) => root.kind)).toEqual(["company", "company"]);
+    const again = withSavedKinds(now, [{ name: "Project 01", kind: "unknown" }, { name: "Halden Foods", kind: "company" }]);
+    expect(again.map((root) => root.kind)).toEqual(["unknown", "company"]);
+    // A folder read as something else (a folder of companies) is never changed.
+    const container = readPick(entries(["Applications/Halden Foods/2025 - Mar 31/PD.docx", "Applications/Cedarline Systems/2025 - Dec 31/PD.docx"]), known);
+    expect(withSavedKinds(container, [{ name: "Applications", kind: "unknown" }])[0]!.kind).toBe("container");
+  });
+});
+
+describe("folders the walk could not open, planned like the files (F5)", () => {
+  it("drops the folder of companies' own name, leaves out unticked companies, and keeps other paths", () => {
+    const roots = readPick(entries(["Applications/Halden Foods/2025 - Mar 31/PD.docx", "Applications/Cedarline Systems/2025 - Dec 31/PD.docx", "Northgate Labs/2024 - Jun 30/PD.docx"]));
+    const skip = (path: string): SkipEntry => ({ path, reason: "unreadable", detail: UNREADABLE_FOLDER_DETAIL });
+    const checklist = new Map([["Applications", new Set(["Halden Foods"])]]);
+    expect(
+      planWalkSkips(roots, checklist, [
+        skip("Applications/Halden Foods/2025 - Mar 31/Audio"),
+        skip("Applications/Cedarline Systems/2025 - Dec 31"),
+        skip("Northgate Labs/2024 - Jun 30/Audio"),
+        skip("Applications"),
+      ]).map((entry) => entry.path)
+    ).toEqual(["Halden Foods/2025 - Mar 31/Audio", "Northgate Labs/2024 - Jun 30/Audio", "Applications"]);
+  });
+});
+
 describe("walking a folder picked with folder access", () => {
   it("gives each file its path from the picked folder, skipping hidden ones", async () => {
     const dir = (name: string, children: Array<FolderHandle | { kind: "file"; name: string; getFile(): Promise<File> }>): FolderHandle => ({
@@ -166,6 +249,48 @@ describe("walking a folder picked with folder access", () => {
     const files = await walkFolderHandle(root, (count) => counts.push(count));
     expect(files.map((entry) => entry.path).sort()).toEqual(["Applications/Halden Foods/2025 - Mar 31/PD.docx", "Applications/Read me.txt"]);
     expect(counts.at(-1)).toBe(2);
+  });
+
+  it("lists a folder it cannot open and a file it cannot read as unreadable, never drops them (F5)", async () => {
+    const leaf = (name: string) => ({ kind: "file" as const, name, getFile: async () => file(name) });
+    const locked = (name: string) => ({ kind: "file" as const, name, getFile: async () => Promise.reject(new DOMException("Locked", "NotReadableError")) });
+    const unlisted: FolderHandle = {
+      kind: "directory",
+      name: "Financial Info",
+      values() {
+        return {
+          [Symbol.asyncIterator]() {
+            return { next: () => Promise.reject(new DOMException("Not allowed", "NotAllowedError")) };
+          },
+        };
+      },
+    };
+    const partly: FolderHandle = {
+      kind: "directory",
+      name: "Drafts",
+      async *values() {
+        yield leaf("First.docx");
+        throw new DOMException("Gone", "NotFoundError");
+      },
+    };
+    const root: FolderHandle = {
+      kind: "directory",
+      name: "Halden Foods",
+      async *values() {
+        yield unlisted;
+        yield partly;
+        yield leaf("PD.docx");
+        yield locked("Budget.xlsx");
+      },
+    };
+    const skips: SkipEntry[] = [];
+    const files = await walkFolderHandle(root, undefined, (skip) => skips.push(skip));
+    expect(files.map((entry) => entry.path).sort()).toEqual(["Halden Foods/Drafts/First.docx", "Halden Foods/PD.docx"]);
+    expect(skips).toEqual([
+      { path: "Halden Foods/Budget.xlsx", reason: "unreadable", detail: UNREADABLE_WALK_FILE_DETAIL },
+      { path: "Halden Foods/Financial Info", reason: "unreadable", detail: UNREADABLE_FOLDER_DETAIL },
+      { path: "Halden Foods/Drafts", reason: "unreadable", detail: UNREADABLE_FOLDER_DETAIL },
+    ]);
   });
 });
 

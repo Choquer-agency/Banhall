@@ -18,8 +18,13 @@
  *   (ingestion.generateImportUploadUrls), five at a time, each a Blob of the
  *   bytes already read, never the live File (originalUpload.ts uploadBytes:
  *   three more tries after 1 s, 3 s and 9 s).
+ * - Two files of a group with the same bytes go up once: the first is
+ *   uploaded and staged, the others are staged with no upload after it (the
+ *   server reuses the stored copy, as for "bytes_known").
  * - What went up is staged up to 25 files a call (ingestion.stageImportFiles),
- *   with what the admin chose about the pick (`context`).
+ *   with what the admin chose about the pick (`context`). A staging call
+ *   that fails is tried again one file a call, so one bad file never keeps
+ *   the good ones of its group out.
  * - A file staged with no upload whose stored copy went away in between
  *   (refused "bytes_missing") is read, uploaded and staged again, once, by
  *   itself.
@@ -40,6 +45,7 @@
  * tab is closed while it sends, wherever the person is in the app.
  */
 import type { Id } from "../../../../convex/_generated/dataModel";
+import { userErrorCode } from "$lib/errors";
 import { readFileOnce, UnreadableFileError, uploadBytes } from "$lib/uploads/originalUpload";
 import type { LocalSending } from "./importIntake";
 import {
@@ -185,6 +191,22 @@ function newRunId(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `run-${Date.now()}-${Math.random()}`;
 }
 
+/**
+ * Opens a batch again for more files. False when the server refuses it as
+ * not this admin's own (another admin kept the run) or gone: the files then
+ * go in a new batch, uploaded again, since uploads made for the old batch
+ * are not taken for a new one. Any other failure (offline) is thrown.
+ */
+async function reopened(deps: UploadDeps, batchId: Id<"importBatches">): Promise<boolean> {
+  try {
+    await deps.reopen({ batchId });
+    return true;
+  } catch (error) {
+    if (userErrorCode(error) === "INVALID_INPUT") return false;
+    throw error;
+  }
+}
+
 export class ImportUploads {
   #phase = $state<"idle" | "checking" | "sending" | "done">("idle");
   /** The batch of the latest drop (the status line's own). */
@@ -208,6 +230,8 @@ export class ImportUploads {
   /** The batch of the run kept in the store: only its files are written there. */
   #storeBatch: Id<"importBatches"> | null = null;
   #queue: Promise<void> = Promise.resolve();
+  /** Bumped whenever the kept run changes hands, so a slow look-up of it that started before is dropped. */
+  #loadGeneration = 0;
   #warning = false;
   #warn = (event: BeforeUnloadEvent) => {
     event.preventDefault();
@@ -284,7 +308,10 @@ export class ImportUploads {
   }
 
   async #loadSaved() {
+    const generation = ++this.#loadGeneration;
     const kept = await this.#store?.load();
+    // Forgotten, replaced or taken up (a new run, Resume) while it was looked up: not offered.
+    if (generation !== this.#loadGeneration) return;
     if (!kept) {
       this.saved = null;
       return;
@@ -314,6 +341,7 @@ export class ImportUploads {
 
   /** Forgets the kept run ("Not now" on the resume line keeps it; this is for a new run or a finished one). */
   async forgetSaved() {
+    this.#loadGeneration += 1;
     this.saved = null;
     this.#storeBatch = null;
     await this.#store?.clear();
@@ -336,6 +364,7 @@ export class ImportUploads {
     this.#store = new MemoryRunStore();
     this.#storeBatch = null;
     this.#queue = Promise.resolve();
+    this.#loadGeneration += 1;
   }
 
   /** Adds a run of planned files; a drop while another runs waits its turn. */
@@ -359,17 +388,32 @@ export class ImportUploads {
       if (!deps) return;
       for (const entry of [...this.failedBatches]) {
         try {
-          await deps.reopen({ batchId: entry.batchId });
-          this.batchId = entry.batchId;
+          // A batch another admin started, or one gone since: its files go in a new batch.
+          let batchId = entry.batchId;
+          if (!(await reopened(deps, batchId))) {
+            batchId = await deps.startBatch({ toSend: entry.files.length, alreadyHere: 0 });
+            if (this.#storeBatch === entry.batchId) {
+              this.#storeBatch = batchId;
+              await this.#store?.update({ batchId, updatedAt: Date.now() }, []);
+            }
+          }
+          // Another batch's line: its own count of files already here starts again.
+          if (this.batchId !== batchId) this.alreadyHere = 0;
+          this.batchId = batchId;
           const retried = new Set(entry.files.map((file) => file.path));
           this.skips = this.skips.filter((skip) => !(retried.has(skip.path) && canRetry(skip.reason)));
           this.#keepFailed(entry.batchId, []);
-          const { files, stale } = await this.#refresh(entry);
+          const { files, stale, replaced } = await this.#refresh(entry);
+          // A file taken fresh may have a new size or last change, so a new key in the kept
+          // run: its old entry is finished with, or Resume would offer it for ever.
+          if (replaced.length > 0 && this.#store && this.#storeBatch === batchId) {
+            await this.#store.update({ updatedAt: Date.now() }, replaced.map((file) => savedOf(file, "done")));
+          }
           const before = this.skips.length;
-          await this.#send(deps, entry.batchId, files, callbacks, { handle: entry.handle ?? null, stale });
+          await this.#send(deps, batchId, files, callbacks, { handle: entry.handle ?? null, stale });
           const addAgain = this.skips.slice(before).filter((skip) => skip.detail === ADD_AGAIN_DETAIL).length;
           if (addAgain > 0) callbacks.onAddAgain?.(addAgain);
-          await this.#clearIfDone(entry.batchId);
+          await this.#clearIfDone(batchId);
         } catch (error) {
           this.#setPhase("done");
           callbacks.onError?.(error);
@@ -386,18 +430,21 @@ export class ImportUploads {
    * path it had in the pick. `stale`: the ones that could not be (no folder
    * kept, no permission, or no longer there), sent with the File held.
    */
-  async #refresh(entry: FailedBatch): Promise<{ files: PlannedFile[]; stale: Set<PlannedFile> }> {
+  async #refresh(entry: FailedBatch): Promise<{ files: PlannedFile[]; stale: Set<PlannedFile>; replaced: PlannedFile[] }> {
     const stale = new Set<PlannedFile>();
     const handle = entry.handle ?? null;
     const readable = handle ? await mayReadFolder(handle) : false;
     const files: PlannedFile[] = [];
+    /** The files as they were held, where the fresh one differs in size or last change. */
+    const replaced: PlannedFile[] = [];
     for (const file of entry.files) {
       const fresh = readable && handle ? await freshFile(handle, file.from ?? file.path) : null;
       const next = fresh ? { ...file, file: fresh } : file;
       if (!fresh) stale.add(next);
+      else if (fresh.size !== file.file.size || fresh.lastModified !== file.file.lastModified) replaced.push(file);
       files.push(next);
     }
-    return { files, stale };
+    return { files, stale, replaced };
   }
 
   async #add(input: RunInput, callbacks: AddCallbacks) {
@@ -407,6 +454,10 @@ export class ImportUploads {
     this.#store = store;
     // Files an earlier drop could not send stay with that batch ("Try again").
     const earlier = this.batchId;
+    // A look-up of the kept run still under way must not bring its offer back over this run.
+    this.#loadGeneration += 1;
+    /** The run's batch began (and the kept run is this one): from here its own Try again and store hold it. */
+    let began = false;
     try {
       let files = [...input.files];
       let batchId: Id<"importBatches"> | null = null;
@@ -425,13 +476,12 @@ export class ImportUploads {
         this.batchId = earlier;
         return;
       }
-      if (batchId) {
-        await deps.reopen({ batchId });
-      } else {
-        batchId = await deps.startBatch({ toSend: files.length, alreadyHere: 0 });
-      }
+      // A kept run another admin started, or whose batch is gone, carries on in a new batch.
+      if (batchId && !(await reopened(deps, batchId))) batchId = null;
+      if (!batchId) batchId = await deps.startBatch({ toSend: files.length, alreadyHere: 0 });
       this.batchId = batchId;
       this.#storeBatch = batchId;
+      began = true;
       if (kept) {
         await store.update({ batchId, updatedAt: Date.now() }, []);
       } else {
@@ -454,6 +504,8 @@ export class ImportUploads {
       // Stopped before its batch began: the line goes back to the earlier one.
       if (!this.batchId) this.batchId = earlier;
       this.#setPhase(this.batchId ? "done" : "idle");
+      // Nothing was written to the kept run yet (a failed reopen or start): it can still carry on.
+      if (!began) void this.#loadSaved();
       callbacks.onError?.(error);
     }
   }
@@ -511,18 +563,24 @@ export class ImportUploads {
     const resend: PlannedFile[] = [];
     const again: PlannedFile[] = [];
     const newSkips: SkipEntry[] = [];
+    /** Skips not yet on this.skips: added a group at a time, not a file at a time (20,000 skips would copy the list 20,000 times). */
+    const unlisted: SkipEntry[] = [];
     const changed: SavedFile[] = [];
+    const listSkips = () => {
+      if (unlisted.length > 0) this.skips = this.skips.concat(unlisted.splice(0));
+    };
 
     const skip = (entry: PlannedFile, reason: ImportSkipReason, hash?: string, detail?: string, itemId?: Id<"ingestionItems">) => {
       const item: SkipEntry = { path: entry.path, size: entry.file.size, reason, ...(detail ? { detail } : {}), ...(itemId ? { itemId } : {}) };
       newSkips.push(item);
-      this.skips = [...this.skips, item];
+      unlisted.push(item);
       // Added again, not tried again: the File held can no longer be read.
       if (canRetry(reason) && detail !== ADD_AGAIN_DETAIL) again.push(entry);
       changed.push(savedOf(entry, "skipped", hash, reason, detail));
     };
     const done = (entry: PlannedFile, hash: string) => changed.push(savedOf(entry, "done", hash));
     const flush = async () => {
+      listSkips();
       const skipsNow = newSkips.splice(0);
       const savedNow = changed.splice(0);
       await this.#recordSkips(deps, batchId, skipsNow);
@@ -531,45 +589,54 @@ export class ImportUploads {
 
     // What went up (or needs no upload), waiting to be staged; one staging call at a time.
     const waiting: Ready[] = [];
-    const stageWaiting = async () => {
-      while (waiting.length > 0) {
-        const group = waiting.splice(0, Math.min(STAGE_GROUP, STAGE_FILES_MAX));
-        let rows: StageRow[] = [];
-        try {
-          rows = await deps.stage({ batchId, files: group.map(stageFileOf) });
-        } catch (error) {
-          const detail = error instanceof Error && !/^\[CONVEX/.test(error.message) ? error.message : undefined;
-          for (const ready of group) skip(ready.entry, "upload_failed", ready.hash, detail);
-          continue;
+    /**
+     * Stages one group. A call that fails is tried again one file a call, so
+     * one file the server cannot take never keeps the rest of its group out
+     * (now or on Try again); only a file whose own call fails is not sent.
+     */
+    const stageGroup = async (group: Ready[]) => {
+      let rows: StageRow[] = [];
+      try {
+        rows = await deps.stage({ batchId, files: group.map(stageFileOf) });
+      } catch (error) {
+        if (group.length > 1) {
+          for (const ready of group) await stageGroup([ready]);
+          return;
         }
-        const byPath = new Map<string, StageRow[]>();
-        for (const row of rows) byPath.set(row.path, [...(byPath.get(row.path) ?? []), row]);
-        group.forEach((ready, index) => {
-          // Rows answer in order; by path when the server answers fewer.
-          const row = rows.length === group.length ? rows[index] : byPath.get(ready.entry.path)?.shift();
-          const outcome = row?.outcome;
-          if (outcome === "staged") {
-            this.sent += 1;
-            done(ready.entry, ready.hash);
-            if (!firstAdded) {
-              firstAdded = true;
-              callbacks.onFirstAdded?.();
-            }
-          } else if (outcome === "already_here") {
-            // The server already counts a staging "already here" on the
-            // batch, so only the tab's own count moves (not `here`, which
-            // finishImportBatch adds to the batch).
-            this.alreadyHere += 1;
-            done(ready.entry, ready.hash);
-          } else if (outcome === "in_deleted") {
-            skip(ready.entry, "in_deleted", ready.hash, undefined, row?.itemId);
-          } else if (row?.reason === "bytes_missing" && !ready.uploaded) {
-            resend.push(ready.entry);
-          } else {
-            skip(ready.entry, "refused", ready.hash, row?.reason);
-          }
-        });
+        const detail = error instanceof Error && !/^\[CONVEX/.test(error.message) ? error.message : undefined;
+        for (const ready of group) skip(ready.entry, "upload_failed", ready.hash, detail);
+        return;
       }
+      const byPath = new Map<string, StageRow[]>();
+      for (const row of rows) byPath.set(row.path, [...(byPath.get(row.path) ?? []), row]);
+      group.forEach((ready, index) => {
+        // Rows answer in order; by path when the server answers fewer.
+        const row = rows.length === group.length ? rows[index] : byPath.get(ready.entry.path)?.shift();
+        const outcome = row?.outcome;
+        if (outcome === "staged") {
+          this.sent += 1;
+          done(ready.entry, ready.hash);
+          if (!firstAdded) {
+            firstAdded = true;
+            callbacks.onFirstAdded?.();
+          }
+        } else if (outcome === "already_here") {
+          // The server already counts a staging "already here" on the
+          // batch, so only the tab's own count moves (not `here`, which
+          // finishImportBatch adds to the batch).
+          this.alreadyHere += 1;
+          done(ready.entry, ready.hash);
+        } else if (outcome === "in_deleted") {
+          skip(ready.entry, "in_deleted", ready.hash, undefined, row?.itemId);
+        } else if (row?.reason === "bytes_missing" && !ready.uploaded) {
+          resend.push(ready.entry);
+        } else {
+          skip(ready.entry, "refused", ready.hash, row?.reason);
+        }
+      });
+    };
+    const stageWaiting = async () => {
+      while (waiting.length > 0) await stageGroup(waiting.splice(0, Math.min(STAGE_GROUP, STAGE_FILES_MAX)));
     };
     let staging: Promise<void> | null = null;
     const stageSoon = () => {
@@ -602,6 +669,9 @@ export class ImportUploads {
         }
       }
       const toUpload: Read[] = [];
+      /** Files of this group with the same bytes as one going up: staged after it, with no upload of their own. */
+      const sameBytes = new Map<Read, Read[]>();
+      const firstWith = new Map<string, Read>();
       readable.forEach((read, index) => {
         const row = answers[index];
         const state = row?.state ?? "new";
@@ -618,7 +688,15 @@ export class ImportUploads {
           read.bytes = null;
           stageSoon();
         } else {
-          toUpload.push(read);
+          // Not on the second pass: every file there is uploaded by itself, so a "bytes_missing" is final.
+          const first = upload ? undefined : firstWith.get(`${read.hash}:${read.entry.file.size}`);
+          if (first) {
+            sameBytes.set(first, [...(sameBytes.get(first) ?? []), read]);
+            read.bytes = null;
+          } else {
+            firstWith.set(`${read.hash}:${read.entry.file.size}`, read);
+            toUpload.push(read);
+          }
         }
       });
 
@@ -650,11 +728,15 @@ export class ImportUploads {
             fetch: deps.fetch,
             ...(deps.sleep ? { sleep: deps.sleep } : {}),
           });
+          const copies = sameBytes.get(read) ?? [];
           if (result.ok) {
             waiting.push({ entry: read.entry, hash: read.hash, storageId: result.storageId, uploaded: true });
+            // Staged after the first, they find its stored copy; if it is gone ("bytes_missing") each is sent once by itself.
+            for (const copy of copies) waiting.push({ entry: copy.entry, hash: copy.hash });
             stageSoon();
           } else {
             skip(read.entry, "upload_failed", read.hash, result.reason);
+            for (const copy of copies) skip(copy.entry, "upload_failed", copy.hash, result.reason);
           }
         }
       };
@@ -674,13 +756,18 @@ export class ImportUploads {
       while (staging) await staging;
       await flush();
     };
-    await pipeline(files, false);
-    // Their stored copy went away between the check and staging: read, upload and stage them once more.
-    const missing = resend.splice(0);
-    if (missing.length > 0) {
-      this.checking += missing.length;
-      // Uploaded this time, so a second "bytes_missing" is listed, never sent again.
-      await pipeline(missing, true);
+    try {
+      await pipeline(files, false);
+      // Their stored copy went away between the check and staging: read, upload and stage them once more.
+      const missing = resend.splice(0);
+      if (missing.length > 0) {
+        this.checking += missing.length;
+        // Uploaded this time, so a second "bytes_missing" is listed, never sent again.
+        await pipeline(missing, true);
+      }
+    } finally {
+      // Whatever stopped the run, every skip found so far is listed.
+      listSkips();
     }
 
     const failed = this.failedBatches.find((entry) => entry.batchId === batchId)?.files ?? [];

@@ -29,7 +29,9 @@ export type IntakeFile = { file: File; path: string };
 export type LeftOutReason = "junk" | "type" | "size" | "empty";
 
 /** Whether a file goes in, or why it is left out: junk first, then empty, type and size. */
-export function intakeVerdict(path: string, size: number): "add" | LeftOutReason {
+export function intakeVerdict(rawPath: string, size: number): "add" | LeftOutReason {
+  // A Windows path ("Halden Foods\~$PD.docx") is read as the server reads it, with forward slashes.
+  const path = rawPath.replace(/\\/g, "/");
   if (isJunkPath(path)) return "junk";
   if (size <= 0) return "empty";
   const name = path.split("/").pop() ?? path;
@@ -84,7 +86,7 @@ const SKIP_REASON_OF: Record<Exclude<LeftOutReason, "junk">, SkipEntry["reason"]
  * as a "Not taken in" entry (junk aside). Two files with one path both go
  * in: only their bytes can tell whether they are one file.
  */
-export function sortIntake<T extends IntakeFile>(files: readonly T[]): SortedIntake & { add: T[] } {
+export function sortIntake<T extends IntakeFile>(files: readonly T[]): Omit<SortedIntake, "add"> & { add: T[] } {
   const leftOut: Record<LeftOutReason, number> = { junk: 0, type: 0, size: 0, empty: 0 };
   const add: T[] = [];
   const skips: SkipEntry[] = [];

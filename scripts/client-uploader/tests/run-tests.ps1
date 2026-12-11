@@ -1,4 +1,4 @@
-# Test harness for uploader-lib.ps1 and for the shape of the shipped .ps1
+﻿# Test harness for uploader-lib.ps1 and for the shape of the shipped .ps1
 # files. Plain pwsh, no Pester.
 #
 #   pwsh -NoProfile -File scripts/client-uploader/tests/run-tests.ps1
@@ -2113,6 +2113,1419 @@ if ($InjectFailure) {
         (Expect "output after the harness" "" "$out".Trim()) |
             Where-Object { $_ } | Select-Object -First 1
     }
+}
+
+# ============================================================================
+# Adversarial edge-case suite (import-scale test swarm)
+# ============================================================================
+# Everything below tests edge cases for uploader-lib.ps1, banhall-uploader.ps1,
+# and (for concurrent/server tests) banhall-uploader.sh. Kept 5.1-compatible.
+if (-not $InjectFailure) {
+
+# Configurable fake Banhall HTTP server for fault injection, batch-size audits,
+# timeout simulation and concurrent-run barriers.
+function New-EdgeFakeState {
+    $s = [hashtable]::Synchronized(@{})
+    $s.Key = "k" * 40
+    $s.States = [hashtable]::Synchronized(@{})
+    $s.Refusals = [hashtable]::Synchronized(@{})
+    $s.RouteQueue = [hashtable]::Synchronized(@{})
+    $s.RouteCalls = [hashtable]::Synchronized(@{})
+    $s.CheckBatchSizes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.UrlCounts = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.StageBatchSizes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.SkipBatchSizes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.Staged = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.Checked = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.Skips = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.BatchKeys = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.Blobs = [hashtable]::Synchronized(@{})
+    $s.ServerErrors = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $s.RecordDetails = $true
+    $s.CheckBarrier = $null
+    $s.CheckReached = $null
+    $s.ActiveChecks = 0
+    $s.MaxConcurrentChecks = 0
+    $s.StallEvent = $null
+    return $s
+}
+
+function Start-EdgeFakeBanhall($state) {
+    $probe = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+    $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
+    $listener = New-Object System.Net.HttpListener
+    $listener.Prefixes.Add("http://127.0.0.1:$port/")
+    $listener.Start()
+    $state.Base = "http://127.0.0.1:$port"
+    $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, 4, $iss, $Host)
+    $pool.Open()
+    $workers = New-Object System.Collections.Generic.List[object]
+    $handler = {
+        param($listener, $state)
+        while ($listener.IsListening) {
+            $ctx = $null
+            try { $ctx = $listener.GetContext() } catch { break }
+            try {
+                $req = $ctx.Request
+                $ms = New-Object System.IO.MemoryStream
+                $req.InputStream.CopyTo($ms)
+                $raw = $ms.ToArray()
+                $route = $req.Url.AbsolutePath
+                $bucket = $route
+                if ($route.StartsWith("/upload/")) { $bucket = "/upload/*" }
+                $callNum = 1
+                if ($state.RouteCalls.ContainsKey($bucket)) {
+                    $callNum = [int]$state.RouteCalls[$bucket] + 1
+                }
+                $state.RouteCalls[$bucket] = $callNum
+
+                # Scripted fault queue per route (arraylist of @{Status; Body; ContentType; Stall}).
+                $fault = $null
+                if ($state.RouteQueue.ContainsKey($bucket)) {
+                    $q = $state.RouteQueue[$bucket]
+                    if ($q.Count -gt 0) {
+                        $fault = $q[0]
+                        $q.RemoveAt(0)
+                    }
+                }
+
+                $status = 200
+                $out = ""
+                $ct = "application/json"
+
+                if ($null -ne $fault) {
+                    if ($fault.Stall -and $null -ne $state.StallEvent) {
+                        [void]$state.StallEvent.Wait(5000)
+                    }
+                    $status = [int]$fault.Status
+                    $out = "$($fault.Body)"
+                    if ($fault.ContentType) { $ct = "$($fault.ContentType)" }
+                } elseif ($route.StartsWith("/ingestion/") -and ($req.Headers["Authorization"] -ne ("Bearer " + $state.Key))) {
+                    $status = 401
+                    $out = '{"error":"bad key"}'
+                } elseif ($route -eq "/ingestion/check") {
+                    if ($null -ne $state.CheckReached -and $null -ne $state.CheckBarrier) {
+                        $state.ActiveChecks = [int]$state.ActiveChecks + 1
+                        if ([int]$state.ActiveChecks -gt [int]$state.MaxConcurrentChecks) {
+                            $state.MaxConcurrentChecks = [int]$state.ActiveChecks
+                        }
+                        if ($callNum -eq 1) {
+                            $state.CheckReached.Set()
+                            [void]$state.CheckBarrier.Wait(5000)
+                        } else {
+                            # Second concurrent check arrived: release first immediately.
+                            $state.CheckBarrier.Set()
+                        }
+                    }
+                    $body = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+                    $filesList = @($body.files)
+                    [void]$state.CheckBatchSizes.Add($filesList.Count)
+                    $results = New-Object System.Collections.Generic.List[object]
+                    foreach ($f in $filesList) {
+                        if ($state.RecordDetails) { [void]$state.Checked.Add($f) }
+                        $s = "new"
+                        if ($state.States.ContainsKey("$($f.path)")) { $s = $state.States["$($f.path)"] }
+                        $results.Add([ordered]@{ path = "$($f.path)"; state = $s })
+                    }
+                    $out = ConvertTo-Json -InputObject ([ordered]@{ results = $results.ToArray() }) -Depth 5 -Compress
+                } elseif ($route -eq "/ingestion/upload-url") {
+                    $body = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+                    $cnt = [int]$body.count
+                    [void]$state.UrlCounts.Add($cnt)
+                    $urls = New-Object System.Collections.Generic.List[string]
+                    for ($i = 0; $i -lt $cnt; $i++) {
+                        $id = [Guid]::NewGuid().ToString("N").Substring(0, 10)
+                        $urls.Add(($state.Base + "/upload/" + $id))
+                    }
+                    $out = ConvertTo-Json -InputObject ([ordered]@{ urls = $urls.ToArray() }) -Compress
+                } elseif ($route.StartsWith("/upload/")) {
+                    $sha = [Security.Cryptography.SHA256]::Create()
+                    try { $hex = (($sha.ComputeHash($raw) | ForEach-Object { $_.ToString("x2") }) -join "") } finally { $sha.Dispose() }
+                    $sid = "sid-" + $route.Substring(8)
+                    $state.Blobs[$sid] = [pscustomobject]@{ Hash = $hex; Size = $raw.Length }
+                    $out = '{"storageId":"' + $sid + '"}'
+                } elseif ($route -eq "/ingestion/stage") {
+                    $body = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+                    $filesList = @($body.files)
+                    [void]$state.StageBatchSizes.Add($filesList.Count)
+                    if ("$($body.batchKey)") { [void]$state.BatchKeys.Add("$($body.batchKey)") }
+                    $results = New-Object System.Collections.Generic.List[object]
+                    foreach ($f in $filesList) {
+                        if ($state.RecordDetails) { [void]$state.Staged.Add($f) }
+                        $p = "$($f.path)"
+                        if ($state.Refusals.ContainsKey($p)) {
+                            $results.Add([ordered]@{ path = $p; outcome = "refused"; reason = "$($state.Refusals[$p])" })
+                        } else {
+                            $results.Add([ordered]@{ path = $p; outcome = "staged" })
+                        }
+                    }
+                    $out = ConvertTo-Json -InputObject ([ordered]@{ results = $results.ToArray() }) -Depth 5 -Compress
+                } elseif ($route -eq "/ingestion/skips") {
+                    $body = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+                    $skipsList = @($body.skips)
+                    [void]$state.SkipBatchSizes.Add($skipsList.Count)
+                    if ($state.RecordDetails) {
+                        foreach ($sk in $skipsList) { [void]$state.Skips.Add($sk) }
+                    }
+                    $out = '{"recorded":' + $skipsList.Count + '}'
+                } else {
+                    $status = 404
+                    $out = '{"error":"not found"}'
+                }
+
+                $bytes = [Text.Encoding]::UTF8.GetBytes($out)
+                $ctx.Response.StatusCode = $status
+                $ctx.Response.ContentType = $ct
+                $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                $ctx.Response.Close()
+            } catch {
+                [void]$state.ServerErrors.Add("$($_.Exception.Message)")
+                try { $ctx.Response.StatusCode = 500; $ctx.Response.Close() } catch { }
+            }
+        }
+    }
+    for ($w = 0; $w -lt 2; $w++) {
+        $ps = [PowerShell]::Create()
+        $ps.RunspacePool = $pool
+        [void]$ps.AddScript($handler).AddArgument($listener).AddArgument($state)
+        $workers.Add([pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() })
+    }
+    return [pscustomobject]@{ Listener = $listener; Pool = $pool; Workers = $workers }
+}
+
+function Stop-EdgeFakeBanhall($server, $state) {
+    if ($null -ne $state -and $null -ne $state.StallEvent) { try { $state.StallEvent.Set() } catch { } }
+    if ($null -ne $state -and $null -ne $state.CheckBarrier) { try { $state.CheckBarrier.Set() } catch { } }
+    try { $server.Listener.Stop(); $server.Listener.Close() } catch { }
+    foreach ($w in $server.Workers) { try { $w.PS.Stop(); $w.PS.Dispose() } catch { } }
+    try { $server.Pool.Close(); $server.Pool.Dispose() } catch { }
+}
+
+function Add-RouteFault($state, [string]$route, [int]$status, [string]$body, [string]$contentType = "application/json", [bool]$stall = $false) {
+    if (-not $state.RouteQueue.ContainsKey($route)) {
+        $state.RouteQueue[$route] = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    }
+    [void]$state.RouteQueue[$route].Add([pscustomobject]@{ Status = $status; Body = $body; ContentType = $contentType; Stall = $stall })
+}
+
+function New-TempKit([string]$dir, [string]$baseUrl, [string]$key, [int]$parallel = 2) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $psText = (Get-Content -LiteralPath $uploaderPath -Raw).Replace('if (-not $appUrl.StartsWith("https://")) {', 'if ($false) {')
+    Set-Content -LiteralPath (Join-Path $dir "banhall-uploader.ps1") -Value $psText -Encoding UTF8
+    Copy-Item -LiteralPath (Join-Path $kitDir "uploader-lib.ps1") -Destination (Join-Path $dir "uploader-lib.ps1")
+    $cfg = [ordered]@{ url = $baseUrl; key = $key; root = ""; parallel = $parallel }
+    Set-Content -LiteralPath (Join-Path $dir "uploader-config.json") -Value (ConvertTo-Json -InputObject $cfg) -Encoding UTF8
+}
+
+$script:BanhallRetryUnitMs = 2
+
+# --- edge-names: special characters in file and folder names -----------------
+$edgeNamesDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-edge-names-" + [Guid]::NewGuid().ToString("N"))
+$edgeNamesState = New-EdgeFakeState
+$edgeNamesSrv = $null
+try {
+    $apps = Join-Path $edgeNamesDir "Applications"
+    $kit = Join-Path $edgeNamesDir "kit"
+    $specialRels = @(
+        "Halden Foods/2026 - Jul 31/Submitted/PD final v2.pdf",
+        'Halden Foods/2026 - Jul 31/Submitted/PD "final".docx',
+        "Halden Foods/2026 - Jul 31/Submitted/O'Brien's notes.txt",
+        "Halden Foods/2026 - Jul 31/Submitted/R&D & Tax.pdf",
+        "Client [2026]/2026 - Jul 31/Submitted/PD [1].docx",
+        "Halden Foods/2026 - Jul 31/Submitted/100% claim %20.pdf",
+        ("Halden Foods/2026 - Jul 31/Submitted/report`tv1.pdf"),
+        "Société Éclair/2026 - Jul 31/Submitted/résumé naïve.docx",
+        "Halden Foods/2026 - Jul 31/Submitted/launch 🚀 notes.pdf",
+        "Halden Foods/2026 - Jul 31/Submitted/-summary.pdf",
+        "Halden Foods/2026 - Jul 31/Submitted/--draft.docx"
+    )
+    $i = 0
+    foreach ($rel in $specialRels) {
+        $i++
+        $full = Join-Path $apps $rel
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $full))
+        [IO.File]::WriteAllText($full, ("content-$i-" + $rel))
+    }
+
+    Check "edge-names: Get-UploadCandidates walks all 11 special filename shapes cleanly" {
+        $scan = Get-UploadCandidates $apps (Get-AllowedExtensions)
+        (Expect "walked" 11 $scan.Walked),
+        (Expect "candidates" 11 $scan.Candidates.Count),
+        (Expect "errors" 0 $scan.Errors.Count) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-names: resume log and sent-skips log round-trip all 11 special filename shapes" {
+        $srv = "https://halden.convex.site"
+        $rLines = New-Object System.Collections.Generic.List[string]
+        $sLines = New-Object System.Collections.Generic.List[string]
+        foreach ($rel in $specialRels) {
+            $rLines.Add((Format-ResumeLine $rel 123 1767225600000 "added" $srv))
+            $sLines.Add((Format-SentSkipLine $rel "file_type" $srv))
+        }
+        $rKeys = Read-ResumeKeys $rLines.ToArray() $srv
+        $sKeys = Read-SentSkipKeys $sLines.ToArray() $srv
+        $rMiss = 0; $sMiss = 0
+        foreach ($rel in $specialRels) {
+            if (-not $rKeys.Contains((Get-ResumeKey $rel 123 1767225600000))) { $rMiss++ }
+            if (-not $sKeys.Contains((Get-SentSkipKey $rel "file_type"))) { $sMiss++ }
+        }
+        (Expect "resume count" 11 $rKeys.Count),
+        (Expect "resume misses" 0 $rMiss),
+        (Expect "sent-skip count" 11 $sKeys.Count),
+        (Expect "sent-skip misses" 0 $sMiss) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-names: Format-SkipCsvLine escapes quotes, commas, ampersands, tabs, unicode and emoji" {
+        $skip = [pscustomobject]@{
+            Path   = ('Société Éclair/2026/a, "b" & c' + "`t" + '🚀.pdf')
+            Size   = 55
+            Reason = "refused"
+            Detail = 'bad "path", tab'
+        }
+        $line = Format-SkipCsvLine $skip
+        $expected = '"Société Éclair/2026/a, ""b"" & c' + "`t" + '🚀.pdf",55,"Banhall refused it",refused,"bad ""path"", tab"'
+        Expect "csv row" $expected $line
+    }
+
+    $edgeNamesSrv = Start-EdgeFakeBanhall $edgeNamesState
+    New-TempKit $kit $edgeNamesState.Base $edgeNamesState.Key 3
+    $run1 = Invoke-KitRun $kit $apps "a`ny`n`n"
+    $stagedBefore = $edgeNamesState.Staged.Count
+    $checkedBefore = $edgeNamesState.Checked.Count
+    $run2 = Invoke-KitRun $kit $apps "a`n`n"
+
+    Check "edge-names: full e2e check, upload, stage and resumed second run handle all 11 special filename shapes" {
+        $stagedPaths = @($edgeNamesState.Staged | ForEach-Object { "$($_.path)" })
+        $missing = @($specialRels | Where-Object { $stagedPaths -notcontains $_ })
+        $badHashes = 0
+        foreach ($row in $edgeNamesState.Staged) {
+            $blob = $edgeNamesState.Blobs["$($row.storageId)"]
+            if ($null -eq $blob -or $blob.Hash -ne "$($row.hash)") { $badHashes++ }
+        }
+        (Expect "run1 exit" 0 $run1.Exit),
+        (Expect "all 11 staged" 11 $stagedPaths.Count),
+        (Expect "no missing special paths" "" ($missing -join "|")),
+        (Expect "all blobs match staged hashes" 0 $badHashes),
+        (Expect "run2 exit" 0 $run2.Exit),
+        (Expect "run2 resumed all 11" $true $run2.Text.Contains("11 file(s) were finished in an earlier run")),
+        (Expect "run2 checked nothing" 0 ($edgeNamesState.Checked.Count - $checkedBefore)),
+        (Expect "run2 staged nothing" 0 ($edgeNamesState.Staged.Count - $stagedBefore)),
+        (Expect "server errors" "" ($edgeNamesState.ServerErrors -join ";")) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-names: banhall-uploader.ps1 launches from a kit folder whose path contains brackets" {
+        $bracketKit = Join-Path $edgeNamesDir "Banhall Kit [2026]"
+        New-TempKit $bracketKit $edgeNamesState.Base $edgeNamesState.Key 2
+        $res = Invoke-KitRun $bracketKit $apps "a`nn`n`n"
+        (Expect "exit 0 on cancel" 0 $res.Exit),
+        (Expect "did not fail missing lib" $false $res.Text.Contains("Missing uploader-lib.ps1")),
+        (Expect "found documents" $true $res.Text.Contains("Found 11 document(s)")) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($edgeNamesSrv) { Stop-EdgeFakeBanhall $edgeNamesSrv $edgeNamesState }
+    Remove-Item -LiteralPath $edgeNamesDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-longpath: paths over 260 characters --------------------------------
+$longDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-long-" + [Guid]::NewGuid().ToString("N"))
+$longState = New-EdgeFakeState
+$longSrv = $null
+try {
+    $apps = Join-Path $longDir "Applications"
+    $kit = Join-Path $longDir "kit"
+    $segA = "Halden Foods Manufacturing International Group Corporation"
+    $segB = "2026 - Jul 31 Fiscal Year Submission Package"
+    $segC = "Submitted Technical Documentation And Supporting Workpapers"
+    $segD = "Project 01 Automated Fermentation Control Subsystem Revisions"
+    $segE = "Final Reviewed Deliverables Approved By Dana Whitlock"
+    $longRel = "$segA/$segB/$segC/$segD/$segE/01 HaldenFoods 2026-07-31 T0.DW.SO FermentationControl.pdf"
+    $longFull = Join-Path $apps $longRel
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $longFull))
+    [IO.File]::WriteAllText($longFull, "long path document bytes")
+
+    $longSrv = Start-EdgeFakeBanhall $longState
+    New-TempKit $kit $longState.Base $longState.Key 2
+    $runLong1 = Invoke-KitRun $kit $apps "y`n`n"
+    $stagedBefore = $longState.Staged.Count
+    $runLong2 = Invoke-KitRun $kit $apps "`n"
+
+    Check "edge-longpath: Get-RootPrefix, Get-UploadCandidates, check, upload, stage and resume handle paths over 260 chars" {
+        $pref = Get-RootPrefix (Split-Path -Parent $longFull)
+        (Expect "rel exceeds 260 chars" $true ($longRel.Length -gt 260)),
+        (Expect "full path exceeds 300 chars" $true ($longFull.Length -gt 300)),
+        (Expect "prefix preserves deep ancestry" "$segA/$segB/$segC/$segD/$segE/" $pref),
+        (Expect "run1 exit" 0 $runLong1.Exit),
+        (Expect "staged exact long rel" $longRel "$($longState.Staged[0].path)"),
+        (Expect "run2 exit" 0 $runLong2.Exit),
+        (Expect "run2 skipped via resume log" 0 ($longState.Staged.Count - $stagedBefore)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($longSrv) { Stop-EdgeFakeBanhall $longSrv $longState }
+    Remove-Item -LiteralPath $longDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-midrun: 0-byte files and files disappearing or changing size mid-run
+$midDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-midrun-" + [Guid]::NewGuid().ToString("N"))
+$midState = New-EdgeFakeState
+$midSrv = $null
+try {
+    New-Item -ItemType Directory -Path $midDir -Force | Out-Null
+    $midSrv = Start-EdgeFakeBanhall $midState
+    $base = $midState.Base
+    $key = $midState.Key
+
+    # 1. Walk-time 0-byte file in full run
+    $apps0 = Join-Path $midDir "Applications"
+    $kit0 = Join-Path $midDir "kit"
+    $sub0 = Join-Path (Join-Path (Join-Path $apps0 "Halden Foods") "2026 - Jul 31") "Submitted"
+    [void][IO.Directory]::CreateDirectory($sub0)
+    [IO.File]::WriteAllText((Join-Path $sub0 "zero.pdf"), "")
+    [IO.File]::WriteAllText((Join-Path $sub0 "real.pdf"), "valid pdf bytes")
+    New-TempKit $kit0 $base $key 2
+    $runZero = Invoke-KitRun $kit0 $apps0 "y`n`n"
+
+    Check "edge-midrun: 0-byte file at walk time is skipped as empty before check and never uploaded" {
+        $checkedPaths = @($midState.Checked | ForEach-Object { "$($_.path)" })
+        $emptySkips = @($midState.Skips | Where-Object { "$($_.path)" -like "*zero.pdf" -and "$($_.reason)" -eq "empty" })
+        (Expect "exit" 0 $runZero.Exit),
+        (Expect "zero.pdf never sent to check" $false ($checkedPaths -contains "Halden Foods/2026 - Jul 31/Submitted/zero.pdf")),
+        (Expect "real.pdf checked and staged" 1 $midState.Staged.Count),
+        (Expect "zero.pdf reported as empty skip" 1 $emptySkips.Count) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    # 2. Truncated to 0 bytes, disappeared, changed size, and grown past limit after walk
+    $fTrunc = Join-Path $midDir "trunc.pdf"
+    $fGone = Join-Path $midDir "gone.docx"
+    $fGrown = Join-Path $midDir "grown.txt"
+    $fHuge = Join-Path $midDir "huge.txt"
+    [IO.File]::WriteAllText($fTrunc, "initially non-empty")
+    [IO.File]::WriteAllText($fGone, "will vanish")
+    [IO.File]::WriteAllText($fGrown, "short")
+    [IO.File]::WriteAllText($fHuge, "initially small")
+
+    $makeItem = {
+        param([string]$path, [string]$rel)
+        $fi = Get-Item -LiteralPath $path
+        return [pscustomobject]@{ File = $fi; Rel = $rel; FullName = $fi.FullName; Size = [long]$fi.Length; MtimeMs = (Get-FileMtimeMs $fi); Ext = "$($fi.Extension)".ToLower() }
+    }
+    $itTrunc = & $makeItem $fTrunc "Halden Foods/2026/trunc.pdf"
+    $itGone = & $makeItem $fGone "Halden Foods/2026/gone.docx"
+    $itGrown = & $makeItem $fGrown "Halden Foods/2026/grown.txt"
+
+    # Mutate files AFTER walk metadata was captured
+    [IO.File]::WriteAllBytes($fTrunc, [byte[]]@())
+    Remove-Item -LiteralPath $fGone
+    $newText = "grown content that is much longer than the walk-time size"
+    [IO.File]::WriteAllText($fGrown, $newText)
+    $expectedGrownBytes = [IO.File]::ReadAllBytes($fGrown)
+    $expectedGrownHash = Get-Sha256Hex $expectedGrownBytes
+
+    $stagedStart = $midState.Staged.Count
+    $blobsStart = $midState.Blobs.Count
+    $script:midDone = @{}
+    $qRun = Invoke-UploadQueue $base $key "uploader-midrun" @($itTrunc, $itGone, $itGrown) 2 {
+        param($item, $outcome, $code, $detail, $bytesRead)
+        $script:midDone[$item.Rel] = [pscustomobject]@{ Outcome = $outcome; Code = $code; Detail = $detail; Bytes = $bytesRead }
+    } $null
+
+    Check "edge-midrun: file truncated to 0 bytes after check is skipped as empty by Send-UploadBytes without uploading" {
+        $d = $script:midDone[$itTrunc.Rel]
+        $stagedTrunc = @($midState.Staged | Where-Object { "$($_.path)" -eq $itTrunc.Rel })
+        (Expect "queue not aborted" "" $qRun.Aborted),
+        (Expect "outcome" "skipped" $d.Outcome),
+        (Expect "code" "empty" $d.Code),
+        (Expect "bytes read" 0 $d.Bytes),
+        (Expect "never staged" 0 $stagedTrunc.Count) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-midrun: file that disappears after check is reported unreadable and not staged" {
+        $d = $script:midDone[$itGone.Rel]
+        $stagedGone = @($midState.Staged | Where-Object { "$($_.path)" -eq $itGone.Rel })
+        (Expect "outcome" "skipped" $d.Outcome),
+        (Expect "code" "unreadable" $d.Code),
+        (Expect "bytes read" 0 $d.Bytes),
+        (Expect "never staged" 0 $stagedGone.Count) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-midrun: file that changes size and content mid-run stages the actual uploaded size and matching hash" {
+        $d = $script:midDone[$itGrown.Rel]
+        $row = @($midState.Staged | Where-Object { "$($_.path)" -eq $itGrown.Rel })[0]
+        $blob = $midState.Blobs["$($row.storageId)"]
+        (Expect "outcome" "added" $d.Outcome),
+        (Expect "staged size matches actual bytes" $expectedGrownBytes.Length ([long]$row.size)),
+        (Expect "staged hash matches actual bytes" $expectedGrownHash "$($row.hash)"),
+        (Expect "stored blob matches staged hash" $expectedGrownHash $blob.Hash),
+        (Expect "only one blob uploaded in queue run" 1 ($midState.Blobs.Count - $blobsStart)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-midrun: file that grows past the size cap mid-run is rejected as too_large by Send-UploadBytes without uploading" {
+        [IO.File]::WriteAllBytes($fHuge, (New-Object byte[] 200))
+        $blobsBefore = $midState.Blobs.Count
+        $res = Send-UploadBytes $fHuge ($base + "/upload/should-not-hit") "text/plain" 100
+        (Expect "ok" $false $res.Ok),
+        (Expect "code" "too_large" $res.Code),
+        (Expect "bytes read recorded" 200 $res.Size),
+        (Expect "nothing uploaded" 0 ($midState.Blobs.Count - $blobsBefore)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($midSrv) { Stop-EdgeFakeBanhall $midSrv $midState }
+    Remove-Item -LiteralPath $midDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-onedrive: online-only attributes and attrib +U -P (stubbed) --------
+$odDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-onedrive-" + [Guid]::NewGuid().ToString("N"))
+$odState = New-EdgeFakeState
+$odSrv = $null
+try {
+    New-Item -ItemType Directory -Path $odDir -Force | Out-Null
+
+    Check "edge-onedrive: Test-CloudOnly handles Offline, RecallOnDataAccess, combined, hydrated, Pinned, negative and bad attributes" {
+        $recall = 0x400000
+        $pinned = 0x80000
+        $offline = [int][IO.FileAttributes]::Offline
+        $archive = [int][IO.FileAttributes]::Archive
+        $reparse = [int][IO.FileAttributes]::ReparsePoint
+        (Expect "Offline" $true (Test-CloudOnly ([pscustomobject]@{ Attributes = $offline }))),
+        (Expect "RecallOnDataAccess" $true (Test-CloudOnly ([pscustomobject]@{ Attributes = $recall }))),
+        (Expect "Combined OneDrive placeholder" $true (Test-CloudOnly ([pscustomobject]@{ Attributes = ($archive -bor $reparse -bor $offline -bor $recall) }))),
+        (Expect "Hydrated local" $false (Test-CloudOnly ([pscustomobject]@{ Attributes = ($archive -bor $reparse) }))),
+        (Expect "Hydrated Pinned" $false (Test-CloudOnly ([pscustomobject]@{ Attributes = ($archive -bor $reparse -bor $pinned) }))),
+        (Expect "Negative -1" $false (Test-CloudOnly ([pscustomobject]@{ Attributes = -1 }))),
+        (Expect "Non-numeric string" $false (Test-CloudOnly ([pscustomobject]@{ Attributes = "not-a-number" }))) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-onedrive: Invoke-FreeSpace calls stubbed attrib +U -P only for cloud-only files and swallows runner errors" {
+        $script:attribCalls = New-Object System.Collections.Generic.List[string]
+        $stub = { param($p) $script:attribCalls.Add($p) }
+        $throwStub = { param($p) throw "attrib failed" }
+        $fCloud1 = [pscustomobject]@{ FullName = 'C:\OneDrive\Client [2026]\PD.pdf'; Attributes = ([int][IO.FileAttributes]::Offline) }
+        $fCloud2 = [pscustomobject]@{ FullName = 'C:\OneDrive\Société\notes.docx'; Attributes = (0x400000 -bor [int][IO.FileAttributes]::Archive) }
+        $fLocal = [pscustomobject]@{ FullName = 'C:\OneDrive\local.pdf'; Attributes = ([int][IO.FileAttributes]::Archive) }
+        $fPinned = [pscustomobject]@{ FullName = 'C:\OneDrive\pinned.pdf'; Attributes = (0x80000 -bor [int][IO.FileAttributes]::Archive) }
+        $r1 = Invoke-FreeSpace $fCloud1 $stub
+        $r2 = Invoke-FreeSpace $fCloud2 $stub
+        $r3 = Invoke-FreeSpace $fLocal $stub
+        $r4 = Invoke-FreeSpace $fPinned $stub
+        $r5 = Invoke-FreeSpace $fCloud1 $throwStub
+        (Expect "offline freed" $true $r1),
+        (Expect "recall freed" $true $r2),
+        (Expect "local skipped" $false $r3),
+        (Expect "pinned skipped" $false $r4),
+        (Expect "throwing runner swallowed" $true $r5),
+        (Expect "called twice" 2 $script:attribCalls.Count),
+        (Expect "exact path 1" 'C:\OneDrive\Client [2026]\PD.pdf' $script:attribCalls[0]),
+        (Expect "exact path 2" 'C:\OneDrive\Société\notes.docx' $script:attribCalls[1]) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    $odSrv = Start-EdgeFakeBanhall $odState
+    $fCloudOk = Join-Path $odDir "cloud-ok.pdf"
+    $fCloudFail = Join-Path $odDir "cloud-fail.pdf"
+    $fCloudEmpty = Join-Path $odDir "cloud-empty.pdf"
+    $fCloudGone = Join-Path $odDir "cloud-gone.pdf"
+    $fLocalOk = Join-Path $odDir "local-ok.pdf"
+    [IO.File]::WriteAllText($fCloudOk, "cloud bytes ok")
+    [IO.File]::WriteAllText($fCloudFail, "cloud bytes fail upload")
+    [IO.File]::WriteAllBytes($fCloudEmpty, [byte[]]@())
+    [IO.File]::WriteAllText($fLocalOk, "local bytes ok")
+
+    # Fail storage upload 4 times for the second file by targeting its single worker run
+    $itCloudOk = [pscustomobject]@{ File = [pscustomobject]@{ FullName = $fCloudOk; Attributes = 0x400000 }; Rel = "Halden Foods/2026/cloud-ok.pdf"; FullName = $fCloudOk; Size = 14; MtimeMs = 1000; Ext = ".pdf" }
+    $itCloudFail = [pscustomobject]@{ File = [pscustomobject]@{ FullName = $fCloudFail; Attributes = ([int][IO.FileAttributes]::Offline) }; Rel = "Halden Foods/2026/cloud-fail.pdf"; FullName = $fCloudFail; Size = 23; MtimeMs = 1000; Ext = ".pdf" }
+    $itCloudEmpty = [pscustomobject]@{ File = [pscustomobject]@{ FullName = $fCloudEmpty; Attributes = 0x400000 }; Rel = "Halden Foods/2026/cloud-empty.pdf"; FullName = $fCloudEmpty; Size = 0; MtimeMs = 1000; Ext = ".pdf" }
+    $itCloudGone = [pscustomobject]@{ File = [pscustomobject]@{ FullName = $fCloudGone; Attributes = 0x400000 }; Rel = "Halden Foods/2026/cloud-gone.pdf"; FullName = $fCloudGone; Size = 10; MtimeMs = 1000; Ext = ".pdf" }
+    $itLocalOk = [pscustomobject]@{ File = [pscustomobject]@{ FullName = $fLocalOk; Attributes = ([int][IO.FileAttributes]::Archive) }; Rel = "Halden Foods/2026/local-ok.pdf"; FullName = $fLocalOk; Size = 14; MtimeMs = 1000; Ext = ".pdf" }
+
+    $script:freedPaths = New-Object System.Collections.Generic.List[string]
+    $odDone = {
+        param($item, $outcome, $code, $detail, $bytesRead)
+        if ($bytesRead -gt 0) {
+            [void](Invoke-FreeSpace $item.File { param($p) $script:freedPaths.Add($p) })
+        }
+    }
+    [void](Invoke-UploadQueue $odState.Base $odState.Key "uploader-od1" @($itCloudOk, $itCloudEmpty, $itCloudGone, $itLocalOk) 2 $odDone $null)
+    for ($t = 0; $t -lt 4; $t++) { Add-RouteFault $odState "/upload/*" 500 '{"error":"boom"}' }
+    [void](Invoke-UploadQueue $odState.Base $odState.Key "uploader-od2" @($itCloudFail) 1 $odDone $null)
+
+    Check "edge-onedrive: stubbed attrib +U -P frees space only for cloud-only files whose bytes were read" {
+        (Expect "freed count" 2 $script:freedPaths.Count),
+        (Expect "cloud-ok freed" $true ($script:freedPaths.Contains($fCloudOk))),
+        (Expect "cloud-fail freed because bytes were read" $true ($script:freedPaths.Contains($fCloudFail))),
+        (Expect "cloud-empty not freed" $false ($script:freedPaths.Contains($fCloudEmpty))),
+        (Expect "cloud-gone not freed" $false ($script:freedPaths.Contains($fCloudGone))),
+        (Expect "local-ok not freed" $false ($script:freedPaths.Contains($fLocalOk))) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($odSrv) { Stop-EdgeFakeBanhall $odSrv $odState }
+    Remove-Item -LiteralPath $odDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-resume: crash mid-batch, corruption, different folder --------------
+$resDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-resume-" + [Guid]::NewGuid().ToString("N"))
+$resState = New-EdgeFakeState
+$resSrv = $null
+try {
+    $kit = Join-Path $resDir "kit"
+    $appsA = Join-Path (Join-Path $resDir "FolderA") "Applications"
+    $appsB = Join-Path (Join-Path $resDir "FolderB") "Applications"
+    $subA = Join-Path (Join-Path (Join-Path $appsA "Halden Foods") "2026 - Jul 31") "Submitted"
+    $subB = Join-Path (Join-Path (Join-Path $appsB "Cedarline Systems") "2025 - Mar 31") "Submitted"
+    [void][IO.Directory]::CreateDirectory($subA)
+    [void][IO.Directory]::CreateDirectory($subB)
+
+    # Create 28 files in Folder A so upload-url is called twice (25 + 3).
+    # Crash on the 2nd /ingestion/upload-url call with 503.
+    for ($i = 1; $i -le 28; $i++) {
+        $name = ("doc-{0:00}.pdf" -f $i)
+        [IO.File]::WriteAllText((Join-Path $subA $name), "body $i")
+    }
+    [IO.File]::WriteAllText((Join-Path $subA "scan-a.png"), "png a")
+    [IO.File]::WriteAllText((Join-Path $subB "cedar.pdf"), "cedar body")
+    [IO.File]::WriteAllText((Join-Path $subB "scan-b.png"), "png b")
+
+    $resSrv = Start-EdgeFakeBanhall $resState
+    New-TempKit $kit $resState.Base $resState.Key 1
+
+    # Let the first /ingestion/upload-url succeed normally; inject 503 on the second!
+    # We use RouteQueue: 1st call null? No, RouteQueue pops from index 0, so let's
+    # test crash on 2nd /ingestion/stage instead: easier to control 25 + 3!
+    # Wait: with parallel=1, batch 1 stages 25 files on stage call #1, then batch 2
+    # calls upload-url #2 (for 3 files). Instead, inject 503 on /ingestion/stage #2!
+    # Wait: if we want call #1 to pass and call #2 to fail with 503, queue 25 urls on #1?
+    # Better: just use a direct 26-file run where batch 1 stages 25, then call #2 gets 503
+    # by injecting 503 on /ingestion/stage after pre-seeding call #1? No, we can test
+    # Invoke-UploadQueue + Save-Resume OR seed 1st /ingestion/upload-url response!
+    $urls25 = @()
+    for ($u = 1; $u -le 25; $u++) { $urls25 += ($resState.Base + "/upload/b1-$u") }
+    Add-RouteFault $resState "/ingestion/upload-url" 200 (ConvertTo-Json -InputObject ([ordered]@{ urls = $urls25 }) -Compress)
+    Add-RouteFault $resState "/ingestion/upload-url" 503 '{"error":"maintenance"}'
+
+    $crashRun = Invoke-KitRun $kit $appsA "y`n`n"
+    $donePath = Join-Path $kit (Get-ResumeLogName $resState.Base)
+    $doneAfterCrash = 0
+    if (Test-Path -LiteralPath $donePath) { $doneAfterCrash = @(Get-Content -LiteralPath $donePath).Count }
+    $checkedBeforeResume = $resState.Checked.Count
+    $stagedBeforeResume = $resState.Staged.Count
+
+    # Second run recovers after server is back up
+    $recoverRun = Invoke-KitRun $kit $appsA "y`n`n"
+
+    Check "edge-resume: crash mid-batch (503 on second chunk) preserves finished first-batch files and skips them on re-run" {
+        $checkedOnResume = $resState.Checked.Count - $checkedBeforeResume
+        $stagedOnResume = $resState.Staged.Count - $stagedBeforeResume
+        (Expect "crash run exited 1" 1 $crashRun.Exit),
+        (Expect "crash run saved 25 finished files" 25 $doneAfterCrash),
+        (Expect "recover run exited 0" 0 $recoverRun.Exit),
+        (Expect "recover run skipped 25 via resume" $true $recoverRun.Text.Contains("25 file(s) were finished in an earlier run")),
+        (Expect "recover run checked only remaining 3" 3 $checkedOnResume),
+        (Expect "recover run staged only remaining 3" 3 $stagedOnResume) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-resume: corrupted, truncated, garbage, empty and wrong-type lines in upload-done and skips-sent are ignored without losing valid neighbors" {
+        $srv = "https://halden.convex.site"
+        $badDone = @(
+            (Format-ResumeLine "Halden Foods/2026/before.pdf" 10 100 "added" $srv),
+            "",
+            "   ",
+            "not json at all",
+            '{"path":"Halden Foods/2026/half.pdf","size":10',
+            '{"path":"Halden Foods/2026/badsize.pdf","size":"ten","mtime":100,"outcome":"added","server":"https://halden.convex.site"}',
+            '{"path":"Halden Foods/2026/pending.pdf","size":10,"mtime":100,"outcome":"pending","server":"https://halden.convex.site"}',
+            ('{"path":"Halden Foods/2026/merged1.pdf","size":10,"mtime":100,"outcome":"added"{"path":"Halden Foods/2026/merged2.pdf","size":20,"mtime":200,"outcome":"added","server":"https://halden.convex.site"}'),
+            (Format-ResumeLine "Halden Foods/2026/after.pdf" 20 200 "here" $srv),
+            '{"path":"Halden Foods/2026/torn-tail.pdf","size":30,"mt'
+        )
+        $rKeys = Read-ResumeKeys $badDone $srv
+        $badSkips = @(
+            (Format-SentSkipLine "Halden Foods/2026/a.png" "file_type" $srv),
+            "",
+            "garbage line",
+            '{"path":"Halden Foods/2026/half.png","reason":"file_',
+            '{"path":"Halden Foods/2026/bad.png","reason":"123","server":"https://halden.convex.site"}',
+            (Format-SentSkipLine "Halden Foods/2026/b.png" "empty" $srv)
+        )
+        $sKeys = Read-SentSkipKeys $badSkips $srv
+        (Expect "exactly 2 valid resume keys" 2 $rKeys.Count),
+        (Expect "before kept" $true $rKeys.Contains((Get-ResumeKey "Halden Foods/2026/before.pdf" 10 100))),
+        (Expect "after kept" $true $rKeys.Contains((Get-ResumeKey "Halden Foods/2026/after.pdf" 20 200))),
+        (Expect "merged rejected" $false $rKeys.Contains((Get-ResumeKey "Halden Foods/2026/merged1.pdf" 10 100))),
+        (Expect "exactly 2 valid skip keys" 2 $sKeys.Count),
+        (Expect "skip a kept" $true $sKeys.Contains((Get-SentSkipKey "Halden Foods/2026/a.png" "file_type"))),
+        (Expect "skip b kept" $true $sKeys.Contains((Get-SentSkipKey "Halden Foods/2026/b.png" "empty"))) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    # Now run Folder B with the SAME kit directory (carrying Folder A's upload-done & skips-sent)
+    $stagedBeforeB = $resState.Staged.Count
+    $skipsBeforeB = $resState.Skips.Count
+    $runB = Invoke-KitRun $kit $appsB "y`n`n"
+    $checkedBeforeA2 = $resState.Checked.Count
+    $skipsBeforeA2 = $resState.Skips.Count
+    $runA2 = Invoke-KitRun $kit $appsA "`n"
+
+    Check "edge-resume: resume log and skips-sent from Folder A do not skip Folder B and preserve Folder A entries" {
+        $stagedB = @($resState.Staged)[$stagedBeforeB..($resState.Staged.Count - 1)]
+        $skipsB = @($resState.Skips)[$skipsBeforeB..($resState.Skips.Count - 1)]
+        (Expect "Folder B exit" 0 $runB.Exit),
+        (Expect "Folder B staged cedar.pdf" "Cedarline Systems/2025 - Mar 31/Submitted/cedar.pdf" "$($stagedB[0].path)"),
+        (Expect "Folder B sent scan-b.png skip" 1 $skipsB.Count),
+        (Expect "Folder A re-run exit" 0 $runA2.Exit),
+        (Expect "Folder A still all resumed" $true $runA2.Text.Contains("28 file(s) were finished in an earlier run")),
+        (Expect "Folder A checked nothing" 0 ($resState.Checked.Count - $checkedBeforeA2)),
+        (Expect "Folder A sent no walk skip again" 0 ($resState.Skips.Count - $skipsBeforeA2)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-resume: same relative path with changed size or mtime is not skipped by resume log" {
+        $srv = "https://halden.convex.site"
+        $keys = Read-ResumeKeys @((Format-ResumeLine "Halden Foods/2026/PD.pdf" 500 1700000000000 "added" $srv)) $srv
+        (Expect "exact match skipped" $true $keys.Contains((Get-ResumeKey "Halden Foods/2026/PD.pdf" 500 1700000000000))),
+        (Expect "changed size not skipped" $false $keys.Contains((Get-ResumeKey "Halden Foods/2026/PD.pdf" 501 1700000000000))),
+        (Expect "changed mtime not skipped" $false $keys.Contains((Get-ResumeKey "Halden Foods/2026/PD.pdf" 500 1700000001000))) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($resSrv) { Stop-EdgeFakeBanhall $resSrv $resState }
+    Remove-Item -LiteralPath $resDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-checkfirst: skipping files that are here without reading them ------
+$cfDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-checkfirst-" + [Guid]::NewGuid().ToString("N"))
+$cfState = New-EdgeFakeState
+$cfSrv = $null
+$chmodBin = Get-Command chmod -ErrorAction SilentlyContinue
+if (-not $chmodBin) {
+    Write-Host "SKIP  edge-checkfirst - chmod not available on this host"
+} else {
+    try {
+        $apps = Join-Path $cfDir "Applications"
+        $kit = Join-Path $cfDir "kit"
+        $sub = Join-Path (Join-Path (Join-Path $apps "Halden Foods") "2026 - Jul 31") "Submitted"
+        [void][IO.Directory]::CreateDirectory($sub)
+        $fHere = Join-Path $sub "already-here.pdf"
+        $fDel = Join-Path $sub "was-deleted.pdf"
+        $fNew = Join-Path $sub "brand-new.pdf"
+        [IO.File]::WriteAllText($fHere, "never open me")
+        [IO.File]::WriteAllText($fDel, "never open me either")
+        [IO.File]::WriteAllText($fNew, "try to open me")
+        & $chmodBin.Source 000 $fHere $fDel $fNew
+
+        $canReadLocked = $false
+        try { [void][IO.File]::ReadAllBytes($fHere); $canReadLocked = $true } catch { }
+        if ($canReadLocked) {
+            Write-Host "SKIP  edge-checkfirst - cannot make files unreadable (running as root?)"
+        } else {
+            $cfState.States["Halden Foods/2026 - Jul 31/Submitted/already-here.pdf"] = "here"
+            $cfState.States["Halden Foods/2026 - Jul 31/Submitted/was-deleted.pdf"] = "in_deleted"
+            $cfSrv = Start-EdgeFakeBanhall $cfState
+            New-TempKit $kit $cfState.Base $cfState.Key 2
+            $cfRun = Invoke-KitRun $kit $apps "y`n`n"
+
+            Check "edge-checkfirst: chmod 000 files marked here or in_deleted are skipped without reading, while new reports unreadable" {
+                $unreadable = @($cfState.Skips | Where-Object { "$($_.reason)" -eq "unreadable" } | ForEach-Object { "$($_.path)" })
+                $inDel = @($cfState.Skips | Where-Object { "$($_.reason)" -eq "in_deleted" } | ForEach-Object { "$($_.path)" })
+                $anyHashInCheck = @($cfState.Checked | Where-Object { $null -ne $_.hash }).Count
+                (Expect "exit" 0 $cfRun.Exit),
+                (Expect "check sent no hashes" 0 $anyHashInCheck),
+                (Expect "already there count" $true $cfRun.Text.Contains("Already there: 1")),
+                (Expect "here never uploaded" 0 $cfState.Staged.Count),
+                (Expect "in_deleted recorded" "Halden Foods/2026 - Jul 31/Submitted/was-deleted.pdf" ($inDel -join "|")),
+                (Expect "only new failed unreadable" "Halden Foods/2026 - Jul 31/Submitted/brand-new.pdf" ($unreadable -join "|")) |
+                    Where-Object { $_ } | Select-Object -First 1
+            }
+        }
+    } finally {
+        try { & $chmodBin.Source -R u+rwX $cfDir 2>$null } catch { }
+        if ($cfSrv) { Stop-EdgeFakeBanhall $cfSrv $cfState }
+        Remove-Item -LiteralPath $cfDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- edge-refusals: all 11 server refusal codes end-to-end -------------------
+$refDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-refusals-" + [Guid]::NewGuid().ToString("N"))
+$refState = New-EdgeFakeState
+$refSrv = $null
+try {
+    $apps = Join-Path $refDir "Applications"
+    $kit = Join-Path $refDir "kit"
+    $sub = Join-Path (Join-Path (Join-Path $apps "Northgate Labs") "2026 - Jul 31") "Submitted"
+    [void][IO.Directory]::CreateDirectory($sub)
+    $lasting = @("type", "size", "junk", "empty", "path", "path_taken")
+    $transient = @("missing", "not_this_batch", "in_use", "bytes_missing", "hash")
+    foreach ($code in ($lasting + $transient)) {
+        $rel = "Northgate Labs/2026 - Jul 31/Submitted/ref-$code.txt"
+        [IO.File]::WriteAllText((Join-Path $sub "ref-$code.txt"), "payload $code")
+        $refState.Refusals[$rel] = $code
+    }
+    $refSrv = Start-EdgeFakeBanhall $refState
+    New-TempKit $kit $refState.Base $refState.Key 3
+    $r1 = Invoke-KitRun $kit $apps "y`n`n"
+
+    # On run 2, clear refusals so retried transient files now succeed!
+    $refState.Refusals.Clear()
+    $checkedBefore2 = $refState.Checked.Count
+    $stagedBefore2 = $refState.Staged.Count
+    $r2 = Invoke-KitRun $kit $apps "y`n`n"
+
+    # On run 3, nothing left to check or upload.
+    $checkedBefore3 = $refState.Checked.Count
+    $r3 = Invoke-KitRun $kit $apps "`n"
+
+    Check "edge-refusals: full e2e finishes all 6 lasting refusals and retries all 5 transient refusals until they succeed" {
+        $retriedPaths = @(@($refState.Checked)[$checkedBefore2..($refState.Checked.Count - 1)] | ForEach-Object { "$($_.path)" } | Sort-Object)
+        $expectedRetried = @($transient | ForEach-Object { "Northgate Labs/2026 - Jul 31/Submitted/ref-$_.txt" } | Sort-Object)
+        (Expect "run1 exit" 0 $r1.Exit),
+        (Expect "run2 exit" 0 $r2.Exit),
+        (Expect "run2 resumed 6 lasting" $true $r2.Text.Contains("6 file(s) were finished in an earlier run")),
+        (Expect "run2 retried exact 5 transient" ($expectedRetried -join "|") ($retriedPaths -join "|")),
+        (Expect "run2 staged all 5 transient" 5 ($refState.Staged.Count - $stagedBefore2)),
+        (Expect "run3 exit" 0 $r3.Exit),
+        (Expect "run3 resumed all 11" $true $r3.Text.Contains("11 file(s) were finished in an earlier run")),
+        (Expect "run3 checked nothing" 0 ($refState.Checked.Count - $checkedBefore3)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($refSrv) { Stop-EdgeFakeBanhall $refSrv $refState }
+    Remove-Item -LiteralPath $refDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-http: 401, 413, 429, 500, 503, timeouts, non-JSON replies ----------
+$httpDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-http-" + [Guid]::NewGuid().ToString("N"))
+$httpState = New-EdgeFakeState
+$httpSrv = $null
+try {
+    New-Item -ItemType Directory -Path $httpDir -Force | Out-Null
+    $fOne = Join-Path $httpDir "one.pdf"
+    [IO.File]::WriteAllText($fOne, "http test bytes")
+    $fi = Get-Item -LiteralPath $fOne
+    $oneItem = [pscustomobject]@{ File = $fi; Rel = "Halden Foods/2026/one.pdf"; FullName = $fi.FullName; Size = [long]$fi.Length; MtimeMs = (Get-FileMtimeMs $fi); Ext = ".pdf" }
+
+    $httpSrv = Start-EdgeFakeBanhall $httpState
+    $base = $httpState.Base
+    $key = $httpState.Key
+
+    Check "edge-http: 401 and 503 abort immediately with 1 attempt (no retry) on check, upload-url and stage" {
+        $httpState.RouteCalls.Clear()
+        Add-RouteFault $httpState "/ingestion/check" 401 '{"error":"revoked"}'
+        $c401 = Invoke-CheckFiles $base $key @($oneItem) $null
+        $calls401 = [int]$httpState.RouteCalls["/ingestion/check"]
+
+        $httpState.RouteCalls.Clear()
+        Add-RouteFault $httpState "/ingestion/check" 503 '{"error":"off"}'
+        $c503 = Invoke-CheckFiles $base $key @($oneItem) $null
+        $calls503 = [int]$httpState.RouteCalls["/ingestion/check"]
+
+        $httpState.RouteCalls.Clear()
+        Add-RouteFault $httpState "/ingestion/upload-url" 401 '{"error":"revoked"}'
+        $u401 = Invoke-UploadQueue $base $key "bk" @($oneItem) 1 { param($a,$b,$c,$d,$e) } $null
+        $uCalls401 = [int]$httpState.RouteCalls["/ingestion/upload-url"]
+
+        $httpState.RouteCalls.Clear()
+        Add-RouteFault $httpState "/ingestion/stage" 503 '{"error":"off"}'
+        $s503 = Invoke-UploadQueue $base $key "bk" @($oneItem) 1 { param($a,$b,$c,$d,$e) } $null
+        $sCalls503 = [int]$httpState.RouteCalls["/ingestion/stage"]
+
+        (Expect "check 401 aborted" "key" $c401.Aborted),
+        (Expect "check 401 1 try" 1 $calls401),
+        (Expect "check 503 aborted" "unavailable" $c503.Aborted),
+        (Expect "check 503 1 try" 1 $calls503),
+        (Expect "upload-url 401 aborted" "key" $u401.Aborted),
+        (Expect "upload-url 401 1 try" 1 $uCalls401),
+        (Expect "stage 503 aborted" "unavailable" $s503.Aborted),
+        (Expect "stage 503 1 try" 1 $sCalls503) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-http: 413 does not retry on check or stage (1 attempt) and fails cleanly" {
+        $httpState.RouteCalls.Clear()
+        Add-RouteFault $httpState "/ingestion/check" 413 '<html>Payload Too Large</html>' "text/html"
+        $c413 = Invoke-CheckFiles $base $key @($oneItem) $null
+        $callsCheck = [int]$httpState.RouteCalls["/ingestion/check"]
+
+        $httpState.RouteCalls.Clear()
+        Add-RouteFault $httpState "/ingestion/stage" 413 '{"error":"too big"}'
+        $script:s413Code = ""
+        $q413 = Invoke-UploadQueue $base $key "bk" @($oneItem) 1 { param($it,$o,$code,$det,$b) $script:s413Code = $code } $null
+        $callsStage = [int]$httpState.RouteCalls["/ingestion/stage"]
+
+        (Expect "check 413 aborted server" "server" $c413.Aborted),
+        (Expect "check 413 1 try" 1 $callsCheck),
+        (Expect "stage 413 1 try" 1 $callsStage),
+        (Expect "stage 413 marked upload_failed" "upload_failed" $script:s413Code),
+        (Expect "stage 413 does not abort queue" "" $q413.Aborted) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-http: transient 429 and 500 recover on retry across check, upload-url, storage upload and stage" {
+        $httpState.RouteCalls.Clear()
+        Add-RouteFault $httpState "/ingestion/check" 429 '{"error":"slow down"}'
+        Add-RouteFault $httpState "/ingestion/check" 500 '<html>Oops</html>' "text/html"
+        $chk = Invoke-CheckFiles $base $key @($oneItem) $null
+        $chkCalls = [int]$httpState.RouteCalls["/ingestion/check"]
+
+        $httpState.RouteCalls.Clear()
+        Add-RouteFault $httpState "/ingestion/upload-url" 429 '{"error":"slow down"}'
+        Add-RouteFault $httpState "/upload/*" 429 '{"error":"rate limit"}'
+        Add-RouteFault $httpState "/upload/*" 500 '{"error":"storage blip"}'
+        Add-RouteFault $httpState "/ingestion/stage" 500 '{"error":"transient"}'
+        $script:recOut = ""
+        $qRec = Invoke-UploadQueue $base $key "bk" @($oneItem) 1 { param($it,$o,$code,$det,$b) $script:recOut = $o } $null
+
+        (Expect "check recovered" "new" $chk.Mode),
+        (Expect "check took 3 attempts" 3 $chkCalls),
+        (Expect "queue not aborted" "" $qRec.Aborted),
+        (Expect "file eventually added" "added" $script:recOut),
+        (Expect "upload-url took 4 calls (1 failed + 3 fresh URLs)" 4 ([int]$httpState.RouteCalls["/ingestion/upload-url"])),
+        (Expect "storage upload took 3 tries" 3 ([int]$httpState.RouteCalls["/upload/*"])),
+        (Expect "stage took 2 tries" 2 ([int]$httpState.RouteCalls["/ingestion/stage"])) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-http: permanent 429 and 500 exhaust 4 attempts and report failure cleanly" {
+        $httpState.RouteCalls.Clear()
+        for ($t = 0; $t -lt 4; $t++) { Add-RouteFault $httpState "/ingestion/check" 429 '{"error":"busy"}' }
+        $cFail = Invoke-CheckFiles $base $key @($oneItem) $null
+        $chkCalls = [int]$httpState.RouteCalls["/ingestion/check"]
+
+        $httpState.RouteCalls.Clear()
+        for ($t = 0; $t -lt 4; $t++) { Add-RouteFault $httpState "/ingestion/stage" 500 '{"error":"down"}' }
+        $script:pCode = ""
+        [void](Invoke-UploadQueue $base $key "bk" @($oneItem) 1 { param($it,$o,$code,$det,$b) $script:pCode = $code } $null)
+        $stgCalls = [int]$httpState.RouteCalls["/ingestion/stage"]
+
+        (Expect "check 429 aborted server" "server" $cFail.Aborted),
+        (Expect "check tried 4 times" 4 $chkCalls),
+        (Expect "stage tried 4 times" 4 $stgCalls),
+        (Expect "stage marked upload_failed" "upload_failed" $script:pCode) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-http: Invoke-BanhallApi returns Status 0 cleanly on timeout without throwing" {
+        $httpState.StallEvent = New-Object System.Threading.ManualResetEventSlim $false
+        Add-RouteFault $httpState "/ingestion/check" 200 '{"results":[]}' "application/json" $true
+        $res = Invoke-BanhallApi $base $key "/ingestion/check" ([ordered]@{ files = @() }) 1
+        $httpState.StallEvent.Set()
+        (Expect "status 0 on timeout" 0 $res.Status),
+        (Expect "data null" $true ($null -eq $res.Data)),
+        (Expect "error non-empty" $true ($res.Error.Length -gt 0)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    Check "edge-http: non-JSON HTML 200 and truncated JSON 200 fail cleanly and never mark skips as sent" {
+        for ($t = 0; $t -lt 4; $t++) { Add-RouteFault $httpState "/ingestion/skips" 200 '<html><body>Proxy sign-in</body></html>' "text/html" }
+        $script:htmlSkipSent = 0
+        $rec = Send-ImportSkips $base $key "bk" @(
+            [pscustomobject]@{ Path = "Halden Foods/2026/a.png"; Size = 10; Reason = "file_type"; Detail = "extension" }
+        ) { param($sent) $script:htmlSkipSent++ }
+
+        for ($t = 0; $t -lt 4; $t++) { Add-RouteFault $httpState "/ingestion/check" 200 '{"results":[{"path":"Halden' "application/json" }
+        $chkBad = Invoke-CheckFiles $base $key @($oneItem) $null
+
+        Add-RouteFault $httpState "/upload/*" 200 '<html>Not storage JSON</html>' "text/html"
+        $upBad = Send-UploadBytes $fOne ($base + "/upload/html-bad") "application/pdf" 15MB
+
+        (Expect "skips recorded 0 on HTML 200" 0 $rec),
+        (Expect "onSent never called on HTML 200" 0 $script:htmlSkipSent),
+        (Expect "check fails on truncated JSON 200" "network" $chkBad.Aborted),
+        (Expect "storage upload fails on HTML 200" "upload_failed" $upBad.Code) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($httpSrv) { Stop-EdgeFakeBanhall $httpSrv $httpState }
+    Remove-Item -LiteralPath $httpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-limits: batch/count caps (25, 50, 200, 500) ------------------------
+$limDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-limits-" + [Guid]::NewGuid().ToString("N"))
+$limState = New-EdgeFakeState
+$limSrv = $null
+try {
+    New-Item -ItemType Directory -Path $limDir -Force | Out-Null
+    $limSrv = Start-EdgeFakeBanhall $limState
+    $base = $limState.Base
+    $key = $limState.Key
+
+    # 1001 items -> check batches of 500, 500, 1
+    $chkItems = New-Object System.Collections.Generic.List[object]
+    for ($i = 1; $i -le 1001; $i++) {
+        $chkItems.Add([pscustomobject]@{ Rel = "Halden Foods/2026/f$i.pdf"; Size = 10; MtimeMs = 1000 })
+    }
+    $chkRes = Invoke-CheckFiles $base $key $chkItems.ToArray() $null
+
+    # 60 files uploaded -> upload-url always 1..25, stage always 1..50
+    $upItems = New-Object System.Collections.Generic.List[object]
+    for ($i = 1; $i -le 60; $i++) {
+        $p = Join-Path $limDir "u$i.txt"
+        [IO.File]::WriteAllText($p, "payload $i")
+        $fi = Get-Item -LiteralPath $p
+        $upItems.Add([pscustomobject]@{ File = $fi; Rel = "Halden Foods/2026/u$i.txt"; FullName = $fi.FullName; Size = [long]$fi.Length; MtimeMs = (Get-FileMtimeMs $fi); Ext = ".txt" })
+    }
+    $script:limAdded = 0
+    $qRes = Invoke-UploadQueue $base $key "uploader-limits" $upItems.ToArray() 5 {
+        param($it,$o,$c,$d,$b)
+        if ($o -eq "added") { $script:limAdded++ }
+    } $null
+
+    # 401 skips -> skip batches of 200, 200, 1
+    $skipRows = New-Object System.Collections.Generic.List[object]
+    for ($i = 1; $i -le 401; $i++) {
+        $skipRows.Add([pscustomobject]@{ Path = "Halden Foods/2026/s$i.png"; Size = 5; Reason = "file_type"; Detail = "extension" })
+    }
+    $recSkips = Send-ImportSkips $base $key "uploader-limits" $skipRows.ToArray() $null
+
+    Check "edge-limits: check splits at 500, skips at 200, upload-url at 25 and stage at <= 50" {
+        $maxCheck = ($limState.CheckBatchSizes | Measure-Object -Maximum).Maximum
+        $maxUrl = ($limState.UrlCounts | Measure-Object -Maximum).Maximum
+        $minUrl = ($limState.UrlCounts | Measure-Object -Minimum).Minimum
+        $maxStage = ($limState.StageBatchSizes | Measure-Object -Maximum).Maximum
+        $maxSkip = ($limState.SkipBatchSizes | Measure-Object -Maximum).Maximum
+        (Expect "check mode" "new" $chkRes.Mode),
+        (Expect "check batch shape" "500,500,1" ($limState.CheckBatchSizes -join ",")),
+        (Expect "check max <= 500" $true ($maxCheck -le 500)),
+        (Expect "queue ok" "" $qRes.Aborted),
+        (Expect "all 60 added" 60 $script:limAdded),
+        (Expect "upload-url min >= 1" $true ($minUrl -ge 1)),
+        (Expect "upload-url max <= 25" $true ($maxUrl -le 25)),
+        (Expect "stage max <= 50" $true ($maxStage -le 50)),
+        (Expect "skips recorded" 401 $recSkips),
+        (Expect "skip batch shape" "200,200,1" ($limState.SkipBatchSizes -join ",")),
+        (Expect "skip max <= 200" $true ($maxSkip -le 200)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($limSrv) { Stop-EdgeFakeBanhall $limSrv $limState }
+    Remove-Item -LiteralPath $limDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-twice: same run started twice (sequential and concurrent) ----------
+$twiceDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-twice-" + [Guid]::NewGuid().ToString("N"))
+$twiceState = New-EdgeFakeState
+$twiceSrv = $null
+try {
+    $apps = Join-Path $twiceDir "Applications"
+    $sub = Join-Path (Join-Path (Join-Path $apps "Okafor Ltd") "2026 - Jul 31") "Submitted"
+    [void][IO.Directory]::CreateDirectory($sub)
+    [IO.File]::WriteAllText((Join-Path $sub "PD1.pdf"), "pd one bytes")
+    [IO.File]::WriteAllText((Join-Path $sub "PD2.pdf"), "pd two bytes")
+    [IO.File]::WriteAllText((Join-Path $sub "scan.png"), "img bytes")
+
+    $twiceSrv = Start-EdgeFakeBanhall $twiceState
+    $kitSeq = Join-Path $twiceDir "kit-seq"
+    New-TempKit $kitSeq $twiceState.Base $twiceState.Key 2
+    $seq1 = Invoke-KitRun $kitSeq $apps "y`n`n"
+    $chkAfter1 = $twiceState.Checked.Count
+    $stgAfter1 = $twiceState.Staged.Count
+    $skpAfter1 = $twiceState.Skips.Count
+    $seq2 = Invoke-KitRun $kitSeq $apps "`n"
+
+    Check "edge-twice: sequential re-run of the same folder sends zero duplicate files and zero duplicate walk skips" {
+        (Expect "run1 exit" 0 $seq1.Exit),
+        (Expect "run2 exit" 0 $seq2.Exit),
+        (Expect "run2 zero checks" 0 ($twiceState.Checked.Count - $chkAfter1)),
+        (Expect "run2 zero stages" 0 ($twiceState.Staged.Count - $stgAfter1)),
+        (Expect "run2 zero skips" 0 ($twiceState.Skips.Count - $skpAfter1)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    # Concurrent run test for PowerShell uploader using deterministic server barrier.
+    Check "edge-twice: starting banhall-uploader.ps1 twice concurrently blocks the second instance instead of double-uploading" {
+        $kitConc = Join-Path $twiceDir "kit-conc-ps"
+        New-TempKit $kitConc $twiceState.Base $twiceState.Key 2
+        $twiceState.Staged.Clear()
+        $twiceState.BatchKeys.Clear()
+        $twiceState.RouteCalls.Clear()
+        $twiceState.ActiveChecks = 0
+        $twiceState.MaxConcurrentChecks = 0
+        $twiceState.CheckReached = New-Object System.Threading.ManualResetEventSlim $false
+        $twiceState.CheckBarrier = New-Object System.Threading.ManualResetEventSlim $false
+
+        $p1 = [PowerShell]::Create()
+        [void]$p1.AddScript({
+            param($pwsh, $scriptPath, $folder)
+            $out = "y`n`n" | & $pwsh -NoProfile -File $scriptPath $folder 2>&1
+            return [pscustomobject]@{ Exit = $LASTEXITCODE; Text = (@($out) -join "`n") }
+        }).AddArgument($pwshPath).AddArgument((Join-Path $kitConc "banhall-uploader.ps1")).AddArgument($apps)
+        $h1 = $p1.BeginInvoke()
+
+        $reached = $twiceState.CheckReached.Wait(5000)
+        $run2 = Invoke-KitRun $kitConc $apps "y`n`n"
+        $twiceState.CheckBarrier.Set()
+        $run1 = @($p1.EndInvoke($h1)) | Select-Object -Last 1
+        $p1.Dispose()
+        $twiceState.CheckReached = $null
+        $twiceState.CheckBarrier = $null
+
+        $uniqueBatches = @($twiceState.BatchKeys | Select-Object -Unique).Count
+        (Expect "first run reached check" $true $reached),
+        (Expect "first run succeeded" 0 $run1.Exit),
+        (Expect "second concurrent run refused" $true ($run2.Exit -ne 0)),
+        (Expect "only one batch created" 1 $uniqueBatches),
+        (Expect "files staged once, not twice" 2 $twiceState.Staged.Count) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+
+    if ($bashForKit) {
+        Check "edge-twice: starting banhall-uploader.sh twice concurrently blocks the second instance instead of double-uploading" {
+            $kitConcSh = Join-Path $twiceDir "kit-conc-sh"
+            New-Item -ItemType Directory -Path $kitConcSh -Force | Out-Null
+            $shText = (Get-Content -LiteralPath (Join-Path $kitDir "banhall-uploader.sh") -Raw).Replace('  https://*) : ;;', '  http*) : ;;')
+            [IO.File]::WriteAllText((Join-Path $kitConcSh "banhall-uploader.sh"), $shText)
+            [IO.File]::WriteAllText((Join-Path $kitConcSh "uploader-config.json"), "{`n  ""url"": ""$($twiceState.Base)"",`n  ""key"": ""$($twiceState.Key)"",`n  ""root"": """",`n  ""parallel"": 2`n}`n")
+
+            $twiceState.Staged.Clear()
+            $twiceState.BatchKeys.Clear()
+            $twiceState.RouteCalls.Clear()
+            $twiceState.ActiveChecks = 0
+            $twiceState.MaxConcurrentChecks = 0
+            $twiceState.CheckReached = New-Object System.Threading.ManualResetEventSlim $false
+            $twiceState.CheckBarrier = New-Object System.Threading.ManualResetEventSlim $false
+
+            $p1 = [PowerShell]::Create()
+            [void]$p1.AddScript({
+                param($bashPath, $scriptPath, $folder)
+                $env:RETRY_UNIT = "0"
+                $out = "y`n`n" | & $bashPath $scriptPath $folder 2>&1
+                return [pscustomobject]@{ Exit = $LASTEXITCODE; Text = (@($out) -join "`n") }
+            }).AddArgument($bashForKit.Source).AddArgument((Join-Path $kitConcSh "banhall-uploader.sh")).AddArgument($apps)
+            $h1 = $p1.BeginInvoke()
+
+            $reached = $twiceState.CheckReached.Wait(5000)
+            $env:RETRY_UNIT = "0"
+            $out2 = "y`n`n" | & $bashForKit.Source (Join-Path $kitConcSh "banhall-uploader.sh") $apps 2>&1
+            $exit2 = $LASTEXITCODE
+            Remove-Item Env:RETRY_UNIT -ErrorAction SilentlyContinue
+            $twiceState.CheckBarrier.Set()
+            $run1 = @($p1.EndInvoke($h1)) | Select-Object -Last 1
+            $p1.Dispose()
+            $twiceState.CheckReached = $null
+            $twiceState.CheckBarrier = $null
+
+            $uniqueBatches = @($twiceState.BatchKeys | Select-Object -Unique).Count
+            (Expect "first run reached check" $true $reached),
+            (Expect "first run succeeded" 0 $run1.Exit),
+            (Expect "second concurrent run refused" $true ($exit2 -ne 0)),
+            (Expect "only one batch created" 1 $uniqueBatches),
+            (Expect "files staged once, not twice" 2 $twiceState.Staged.Count) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+    }
+} finally {
+    if ($twiceSrv) { Stop-EdgeFakeBanhall $twiceSrv $twiceState }
+    Remove-Item -LiteralPath $twiceDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- edge-scale20k: 20,000 files (time, memory, nothing quadratic, >10k split)
+$scaleDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-scale20k-" + [Guid]::NewGuid().ToString("N"))
+$scaleState = New-EdgeFakeState
+$scaleState.RecordDetails = $false
+$scaleSrv = $null
+try {
+    $apps20k = Join-Path $scaleDir "Applications"
+    [void][IO.Directory]::CreateDirectory($apps20k)
+    for ($c = 0; $c -lt 200; $c++) {
+        $d = Join-Path (Join-Path (Join-Path $apps20k ("Company $c")) "2026 - Jul 31") "Submitted"
+        [void][IO.Directory]::CreateDirectory($d)
+        for ($f = 0; $f -lt 100; $f++) {
+            [IO.File]::WriteAllText((Join-Path $d "doc-$f.pdf"), "x")
+        }
+    }
+    $scaleSrv = Start-EdgeFakeBanhall $scaleState
+
+    Check "edge-scale20k: 20,000 real files walk, label, company-tally, resume-filter, check (40x500) and skip-send (51x200) linearly with bounded memory" {
+        [GC]::Collect()
+        $memBefore = [GC]::GetTotalMemory($true)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+
+        $scan = Get-UploadCandidates $apps20k (Get-AllowedExtensions)
+        $rootLen = $apps20k.Length
+        $rels = New-Object System.Collections.Generic.List[string] $scan.Candidates.Count
+        $items = New-Object System.Collections.Generic.List[object] $scan.Candidates.Count
+        foreach ($f in $scan.Candidates) {
+            $rel = ($f.FullName.Substring($rootLen).TrimStart("\", "/") -replace "\\", "/")
+            $rels.Add($rel)
+            $items.Add([pscustomobject]@{ Rel = $rel; Size = [long]$f.Length; MtimeMs = (Get-FileMtimeMs $f) })
+        }
+        $labels = @(Get-LabelLines $rels)
+        $companies = @(Get-CompanyFolders $rels)
+
+        # Resume log with 20,000 entries
+        $srvUrl = "https://halden.convex.site"
+        $rLines = New-Object System.Collections.Generic.List[string] 20000
+        for ($i = 0; $i -lt 20000; $i++) {
+            $rLines.Add(('{"path":"Company ' + ($i % 200) + '/2026 - Jul 31/Submitted/doc-' + [int][Math]::Floor($i / 200) + '.pdf","size":1,"mtime":1000,"outcome":"added","server":"' + $srvUrl + '"}'))
+        }
+        $doneKeys = Read-ResumeKeys $rLines $srvUrl
+
+        # 20,000 items through Invoke-CheckFiles (40 batches of 500)
+        $chk = Invoke-CheckFiles $scaleState.Base $scaleState.Key $items.ToArray() $null
+
+        # 10,005 skips through Send-ImportSkips (51 batches of 200)
+        $manySkips = New-Object System.Collections.Generic.List[object] 10005
+        for ($i = 0; $i -lt 10005; $i++) {
+            $manySkips.Add([pscustomobject]@{ Path = "Company $($i % 200)/2026 - Jul 31/scan-$i.png"; Size = 10; Reason = "file_type"; Detail = "extension" })
+        }
+        $sentSkipsCount = Send-ImportSkips $scaleState.Base $scaleState.Key "uploader-20k" $manySkips.ToArray() $null
+
+        $sw.Stop()
+        [GC]::Collect()
+        $memAfter = [GC]::GetTotalMemory($true)
+        $memDeltaMb = [Math]::Round(($memAfter - $memBefore) / 1MB, 1)
+
+        (Expect "walked 20000" 20000 $scan.Walked),
+        (Expect "candidates 20000" 20000 $scan.Candidates.Count),
+        (Expect "companies 200" 200 $companies.Count),
+        (Expect "labels capped at 5 + tail" 6 $labels.Count),
+        (Expect "resume keys 20000" 20000 $doneKeys.Count),
+        (Expect "check mode new" "new" $chk.Mode),
+        (Expect "check 40 batches of 500" 40 $scaleState.CheckBatchSizes.Count),
+        (Expect "check max batch 500" 500 (($scaleState.CheckBatchSizes | Measure-Object -Maximum).Maximum)),
+        (Expect "skips recorded 10005" 10005 $sentSkipsCount),
+        (Expect "skips 51 batches" 51 $scaleState.SkipBatchSizes.Count),
+        (Expect "skips max batch 200" 200 (($scaleState.SkipBatchSizes | Measure-Object -Maximum).Maximum)),
+        (Expect "completed under 45s (got $($sw.ElapsedMilliseconds)ms)" $true ($sw.ElapsedMilliseconds -lt 45000)),
+        (Expect "memory growth under 250 MB (got ${memDeltaMb}MB)" $true ($memDeltaMb -lt 250)) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($scaleSrv) { Stop-EdgeFakeBanhall $scaleSrv $scaleState }
+    Remove-Item -LiteralPath $scaleDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ============================================================================
+# Fix round 2: folders the walk cannot open, reads that hang, the resume log
+# and the one-run lock
+# ============================================================================
+
+# --- F4: a folder the walk cannot open is listed, never lost ----------------
+Check "walk-errors: a denied folder and a path over 260 characters become unreadable skips with a plain detail" {
+    $root = "C:\Users\Dana Whitlock\OneDrive\Applications"
+    $denied = New-Object Management.Automation.ErrorRecord ((New-Object UnauthorizedAccessException "Access to the path 'C:\Users\Dana Whitlock\OneDrive\Applications\Halden Foods\2026 - Jul 31\Locked' is denied.")),
+        "DirUnauthorizedAccessError", ([Management.Automation.ErrorCategory]::PermissionDenied), "C:\Users\Dana Whitlock\OneDrive\Applications\Halden Foods\2026 - Jul 31\Locked"
+    $tooLong = New-Object Management.Automation.ErrorRecord ((New-Object IO.PathTooLongException "The specified path, file name, or both are too long.")),
+        "DirIOError", ([Management.Automation.ErrorCategory]::ReadError), "C:\Users\Dana Whitlock\OneDrive\Applications\Cedarline Systems\2025 - Mar 31\Deep"
+    $noTarget = New-Object Management.Automation.ErrorRecord ((New-Object IO.IOException "The cloud file provider is not running.")),
+        "DirIOError", ([Management.Automation.ErrorCategory]::ReadError), $null
+    $skips = (Get-WalkErrorSkips @($denied, $tooLong, $denied, $noTarget) $root "").ToArray()
+    (Expect "one skip per folder, repeats dropped" 3 $skips.Count),
+    (Expect "denied path is relative" "Halden Foods/2026 - Jul 31/Locked" $skips[0].Path),
+    (Expect "denied reason" "unreadable" $skips[0].Reason),
+    (Expect "denied detail" "folder or file could not be opened: access denied" $skips[0].Detail),
+    (Expect "no size" $null $skips[0].Size),
+    (Expect "long path detail names 260" $true ("$($skips[1].Detail)".Contains("over 260 characters"))),
+    (Expect "no target still listed" $true ("$($skips[2].Path)".StartsWith("(a folder under"))),
+    (Expect "no target keeps the message" $true ("$($skips[2].Detail)".Contains("cloud file provider"))) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
+$weDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-walkerr-" + [Guid]::NewGuid().ToString("N"))
+$weState = New-EdgeFakeState
+$weSrv = $null
+$weChmod = Get-Command chmod -ErrorAction SilentlyContinue
+if (-not $weChmod) {
+    Write-Host "SKIP  walk-errors full run - chmod not available on this host"
+} else {
+    try {
+        $apps = Join-Path $weDir "Applications"
+        $kit = Join-Path $weDir "kit"
+        $year = Join-Path (Join-Path $apps "Halden Foods") "2026 - Jul 31"
+        $locked = Join-Path $year "Locked"
+        [void][IO.Directory]::CreateDirectory($locked)
+        [IO.File]::WriteAllText((Join-Path $year "PD final.pdf"), "open pd")
+        [IO.File]::WriteAllText((Join-Path $locked "hidden.pdf"), "locked pd")
+        & $weChmod.Source 000 $locked
+        $lockedReadable = $true
+        try { [void][IO.Directory]::GetFiles($locked) } catch { $lockedReadable = $false }
+        if ($lockedReadable) {
+            Write-Host "SKIP  walk-errors full run - cannot make a folder unreadable (running as root?)"
+        } else {
+            $weSrv = Start-EdgeFakeBanhall $weState
+            New-TempKit $kit $weState.Base $weState.Key 2
+            $run = Invoke-KitRun $kit $apps "y`n`n"
+            & $weChmod.Source 755 $locked
+            Check "walk-errors full run: the locked folder is in skipped-files.csv and Banhall's skips, with a one-line count" {
+                $csvPath = Join-Path $kit "skipped-files.csv"
+                $csv = ""
+                if (Test-Path -LiteralPath $csvPath) { $csv = Get-Content -LiteralPath $csvPath -Raw }
+                $sent = @($weState.Skips | Where-Object { "$($_.path)" -eq "Halden Foods/2026 - Jul 31/Locked" })
+                (Expect "exit 0" 0 $run.Exit),
+                (Expect "warned before the question" $true $run.Text.Contains("1 folder(s) or file(s) could not be opened")),
+                (Expect "count in the summary" $true $run.Text.Contains("Folders or files that could not be opened: 1")),
+                (Expect "csv row" $true $csv.Contains('"Halden Foods/2026 - Jul 31/Locked",,"Could not be read on this computer",unreadable,')),
+                (Expect "sent to Banhall once" 1 $sent.Count),
+                (Expect "sent reason" "unreadable" "$($sent[0].reason)"),
+                (Expect "the open file still went" 1 @($weState.Staged).Count) |
+                    Where-Object { $_ } | Select-Object -First 1
+            }
+        }
+    } finally {
+        if ($weChmod) { try { & $weChmod.Source -R 755 $weDir 2>$null } catch { } }
+        if ($weSrv) { Stop-EdgeFakeBanhall $weSrv $weState }
+        Remove-Item -LiteralPath $weDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- F11: a read that hangs is listed as read_failed and the run moves on ---
+Check "read-limit: Get-WorkerTimeout tells a hung read from a slow upload" {
+    $script:BanhallReadLimitSec = 10
+    $script:BanhallUploadLimitSec = 20
+    try {
+        $t0 = [DateTime]::UtcNow
+        $reading = [pscustomobject]@{ Started = $t0; Mark = [hashtable]::Synchronized(@{}) }
+        $read = [hashtable]::Synchronized(@{}); $read["ReadDone"] = $t0.AddSeconds(5)
+        $uploading = [pscustomobject]@{ Started = $t0; Mark = $read }
+        (Expect "reading, in time" "" (Get-WorkerTimeout $reading $t0.AddSeconds(9))),
+        (Expect "reading, too long" "read" (Get-WorkerTimeout $reading $t0.AddSeconds(10))),
+        (Expect "read, uploading in time" "" (Get-WorkerTimeout $uploading $t0.AddSeconds(24))),
+        (Expect "read, upload too long" "upload" (Get-WorkerTimeout $uploading $t0.AddSeconds(25))) |
+            Where-Object { $_ } | Select-Object -First 1
+    } finally {
+        $script:BanhallReadLimitSec = $null
+        $script:BanhallUploadLimitSec = $null
+    }
+}
+
+$rlDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-readlimit-" + [Guid]::NewGuid().ToString("N"))
+$rlState = New-EdgeFakeState
+$rlSrv = $null
+$mkfifo = Get-Command mkfifo -ErrorAction SilentlyContinue
+if (-not $mkfifo) {
+    Write-Host "SKIP  read-limit queue - mkfifo not available on this host"
+} else {
+    $fifos = New-Object System.Collections.Generic.List[string]
+    try {
+        [void][IO.Directory]::CreateDirectory($rlDir)
+        $rlSrv = Start-EdgeFakeBanhall $rlState
+        # A FIFO with no writer blocks a read the way a paused OneDrive does.
+        $mkItem = {
+            param([string]$name, [bool]$hang)
+            $p = Join-Path $rlDir $name
+            if ($hang) { & $mkfifo.Source $p; $fifos.Add($p) } else { [IO.File]::WriteAllText($p, "bytes of $name") }
+            return [pscustomobject]@{ File = $null; Rel = "Halden Foods/2026 - Jul 31/$name"; FullName = $p; Size = [long]20; MtimeMs = [long]1000; Ext = ".pdf" }
+        }
+        $items = @((& $mkItem "stuck.pdf" $true), (& $mkItem "fine-1.pdf" $false), (& $mkItem "fine-2.pdf" $false))
+        $script:BanhallReadLimitSec = 1
+        $script:rlOut = New-Object System.Collections.Generic.List[string]
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $q1 = Invoke-UploadQueue $rlState.Base $rlState.Key "uploader-readlimit" $items 2 {
+            param($it, $o, $c, $d, $b)
+            $script:rlOut.Add(("{0}|{1}|{2}|{3}" -f $it.Rel, $o, $c, $d))
+        } $null
+        $sw.Stop()
+        $stuckLine = @($script:rlOut | Where-Object { $_.StartsWith("Halden Foods/2026 - Jul 31/stuck.pdf|") })
+        $added = @($script:rlOut | Where-Object { $_ -like "*|added||" }).Count
+
+        # Every read hangs (OneDrive paused): the run stops as stalled instead
+        # of waiting on file after file.
+        $stuckItems = @((& $mkItem "p1.pdf" $true), (& $mkItem "p2.pdf" $true), (& $mkItem "p3.pdf" $true), (& $mkItem "p4.pdf" $true), (& $mkItem "p5.pdf" $true))
+        $script:rlOut2 = New-Object System.Collections.Generic.List[string]
+        $q2 = Invoke-UploadQueue $rlState.Base $rlState.Key "uploader-readlimit-2" $stuckItems 2 {
+            param($it, $o, $c, $d, $b)
+            $script:rlOut2.Add(("{0}|{1}" -f $it.Rel, $c))
+        } $null
+
+        Check "read-limit queue: a hung read is listed as read_failed after the limit while the other files go through" {
+            (Expect "queue not stopped" "" $q1.Aborted),
+            (Expect "two files added" 2 $added),
+            (Expect "stuck file reported once" 1 $stuckLine.Count),
+            (Expect "stuck file is read_failed" $true ("$($stuckLine[0])".Contains("|skipped|read_failed|reading it took over"))),
+            (Expect "finished within 20 s (got $($sw.ElapsedMilliseconds) ms)" $true ($sw.ElapsedMilliseconds -lt 20000)) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+        Check "read-limit queue: reads that all hang stop the run as stalled and leave the rest for the next run" {
+            $failedReads = @($script:rlOut2 | Where-Object { $_.EndsWith("|read_failed") }).Count
+            (Expect "stopped as stalled" "stalled" $q2.Aborted),
+            (Expect "at least 3 reads timed out" $true ($failedReads -ge 3)),
+            (Expect "not every file was tried" $true ($failedReads -lt 5)) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+    } finally {
+        $script:BanhallReadLimitSec = $null
+        # Give each abandoned read a writer so its thread can finish. The
+        # writer runs in a shell that gives up after a second: opening a FIFO
+        # nobody reads would block this harness instead.
+        $shBin = Get-Command sh -ErrorAction SilentlyContinue
+        foreach ($f in $fifos) {
+            if ($shBin) { & $shBin.Source -c 'printf x > "$1" & w=$!; sleep 1; kill $w 2>/dev/null; wait $w 2>/dev/null; exit 0' fifo-writer $f }
+        }
+        if ($rlSrv) { Stop-EdgeFakeBanhall $rlSrv $rlState }
+        Remove-Item -LiteralPath $rlDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- F6: the resume log skips a file only while its size and date match ----
+$rsDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-resume-changed-" + [Guid]::NewGuid().ToString("N"))
+$rsState = New-EdgeFakeState
+$rsSrv = $null
+try {
+    $apps = Join-Path $rsDir "Applications"
+    $kit = Join-Path $rsDir "kit"
+    $sub = Join-Path (Join-Path (Join-Path $apps "Northgate Labs") "2026 - Jul 31") "Submitted"
+    [void][IO.Directory]::CreateDirectory($sub)
+    $pd = Join-Path $sub "PD final.pdf"
+    [IO.File]::WriteAllText($pd, "first bytes")
+    [IO.File]::WriteAllText((Join-Path $sub "notes.txt"), "kept as is")
+    $rsSrv = Start-EdgeFakeBanhall $rsState
+    New-TempKit $kit $rsState.Base $rsState.Key 2
+    $r1 = Invoke-KitRun $kit $apps "y`n`n"
+    $checkedAfter1 = $rsState.Checked.Count
+    $stagedAfter1 = $rsState.Staged.Count
+    # Same path, new date: Banhall answers "changed" for it, so it goes again.
+    (Get-Item -LiteralPath $pd).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5)
+    $rsState.States["Northgate Labs/2026 - Jul 31/Submitted/PD final.pdf"] = "changed"
+    $r2 = Invoke-KitRun $kit $apps "y`n`n"
+    Check "resume: a logged file whose date changed is asked about and sent again; an unchanged one is skipped without a check" {
+        $asked = @($rsState.Checked | Select-Object -Skip $checkedAfter1 | ForEach-Object { "$($_.path)" })
+        $sentAgain = @($rsState.Staged | Select-Object -Skip $stagedAfter1 | ForEach-Object { "$($_.path)" })
+        (Expect "run 1 exit" 0 $r1.Exit),
+        (Expect "run 1 sent both" 2 $stagedAfter1),
+        (Expect "run 2 exit" 0 $r2.Exit),
+        (Expect "run 2 skipped the unchanged file" $true $r2.Text.Contains("1 file(s) were finished in an earlier run")),
+        (Expect "run 2 asked only about the changed file" "Northgate Labs/2026 - Jul 31/Submitted/PD final.pdf" ($asked -join "|")),
+        (Expect "run 2 sent it again" "Northgate Labs/2026 - Jul 31/Submitted/PD final.pdf" ($sentAgain -join "|")) |
+            Where-Object { $_ } | Select-Object -First 1
+    }
+} finally {
+    if ($rsSrv) { Stop-EdgeFakeBanhall $rsSrv $rsState }
+    Remove-Item -LiteralPath $rsDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- G-D2: the one-run lock -------------------------------------------------
+Check "run-lock: a second open is busy while the first holds it, and free once it is let go" {
+    $lockDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-lock-" + [Guid]::NewGuid().ToString("N"))
+    [void][IO.Directory]::CreateDirectory($lockDir)
+    $lockPath = Join-Path $lockDir ".uploader-running"
+    try {
+        $first = Open-RunLock $lockPath
+        $second = Open-RunLock $lockPath
+        if ($first.Stream) { $first.Stream.Dispose() }
+        # A lock file left behind by a run that ended is no lock.
+        $third = Open-RunLock $lockPath
+        if ($third.Stream) { $third.Stream.Dispose() }
+        (Expect "first holds it" $false $first.Busy),
+        (Expect "first has a stream" $true ($null -ne $first.Stream)),
+        (Expect "second is busy" $true $second.Busy),
+        (Expect "left-behind file is free" $false $third.Busy),
+        (Expect "left-behind file is taken" $true ($null -ne $third.Stream)) |
+            Where-Object { $_ } | Select-Object -First 1
+    } finally {
+        Remove-Item -LiteralPath $lockDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 }
 
 Write-Host ""

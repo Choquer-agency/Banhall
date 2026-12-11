@@ -13,6 +13,11 @@
     also takes a new company's name, the fiscal year where no folder or file
     name gives it, and for loose files an optional category. "Sort them
     later" sends them without a company, to be sorted on To review.
+  - A folder Banhall cannot place (no fiscal year folders in it and not a
+    company it knows, such as "Financial Info" or "Project 01"): the same
+    question, with the folder's own name ready as a new company, so a new
+    company's folder is still one click and any other folder is never made
+    a company without asking.
 
   Cancel sends nothing.
 -->
@@ -87,15 +92,25 @@
     company = "";
   });
   // The guess, matched to a company that exists once the list has loaded.
+  // With no guess from the file names, a folder Banhall could not place
+  // offers its own name as a new company, as it is (never matched to a
+  // company with a similar name: "Technical" is not "Technical Solutions").
   $effect(() => {
     const guess = question?.guess;
-    if (!open || company || !guess || clientsQ.data === undefined) return;
-    const match = closestCompany(guess, companyNames);
-    if (match) company = match;
-    else {
-      created = [...created, guess];
-      company = guess;
+    const folderName = question?.folderName;
+    if (!open || company || clientsQ.data === undefined) return;
+    // The folder's own name is always on the list, so it is one pick away.
+    if (folderName && !companyNames.includes(folderName)) created = [...created, folderName];
+    if (guess) {
+      const match = closestCompany(guess, companyNames);
+      if (match) company = match;
+      else {
+        created = [...created, guess];
+        company = guess;
+      }
+      return;
     }
+    if (folderName) company = folderName;
   });
 
   const fileCount = $derived(roots.reduce((sum, root) => sum + root.files.length, 0));
@@ -113,14 +128,20 @@
     askCompany
       ? question?.what === "loose"
         ? "Which company are these files from?"
-        : "Which company is this folder from?"
+        : question?.what === "folder" && !question.folderName
+          ? "Which company are these folders from?"
+          : "Which company is this folder from?"
       : "Which company folders should go in?"
   );
   const description = $derived(
     askCompany
       ? question?.what === "loose"
         ? `${plural(fileCount, "file")} in no company folder.`
-        : `The folder you picked sits inside a company's folder (${roots.find((root) => root.kind === "year" || root.kind === "stage")?.name ?? ""}).`
+        : question?.what === "folder"
+          ? question.folderName
+            ? `Banhall cannot tell which company "${question.folderName}" belongs to. If it is a new company's own folder, pick "${question.folderName}".`
+            : "Banhall cannot tell which company these folders belong to."
+          : `The folder you picked sits inside a company's folder (${roots.find((root) => root.kind === "year" || root.kind === "stage")?.name ?? ""}).`
       : `${formatCount(tickedCount)} of ${plural(companyTotal, "company folder")} ticked.`
   );
 

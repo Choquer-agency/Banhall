@@ -41,10 +41,35 @@ function uploaderKeyRefusal(req: Request): Response | null {
   return null;
 }
 
-/** A JSON request body, or null when it is not a JSON object. */
-async function jsonBody(req: Request): Promise<Record<string, unknown> | null> {
+/**
+ * The largest JSON body an uploader route reads. A full check call (500
+ * files with long paths) is well under it; anything larger is refused with
+ * 413 before it is parsed, so no oversized value ever reaches a function.
+ */
+const JSON_BODY_MAX_BYTES = 2 * 1024 * 1024;
+/** The longest text one field of an uploader route's JSON may hold. */
+const JSON_TEXT_MAX_CHARS = 128 * 1024;
+
+function bodyTooLarge(): Response {
+  return Response.json({ error: "Request too large: send fewer files at once" }, { status: 413 });
+}
+
+/**
+ * A JSON request body: the object, null when it is not a JSON object, or a
+ * 413 response when it is larger than JSON_BODY_MAX_BYTES.
+ */
+async function jsonBody(req: Request): Promise<Record<string, unknown> | null | Response> {
+  const declared = Number(req.headers.get("Content-Length") ?? "");
+  if (Number.isFinite(declared) && declared > JSON_BODY_MAX_BYTES) return bodyTooLarge();
+  let bytes: ArrayBuffer;
   try {
-    const body: unknown = await req.json();
+    bytes = await req.arrayBuffer();
+  } catch {
+    return null;
+  }
+  if (bytes.byteLength > JSON_BODY_MAX_BYTES) return bodyTooLarge();
+  try {
+    const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
     return body !== null && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -55,7 +80,9 @@ function badRequest(error: string): Response {
   return Response.json({ error }, { status: 400 });
 }
 
-const isString = (value: unknown): value is string => typeof value === "string";
+/** A text field of an uploader route's JSON, no longer than JSON_TEXT_MAX_CHARS. */
+const isString = (value: unknown): value is string =>
+  typeof value === "string" && value.length <= JSON_TEXT_MAX_CHARS;
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -127,6 +154,7 @@ http.route({
     const refusal = uploaderKeyRefusal(req);
     if (refusal) return refusal;
     const body = await jsonBody(req);
+    if (body instanceof Response) return body;
     if (!body) return badRequest("Expected a JSON object");
     const files = listOf(body.files, CHECK_FILES_MAX, "files", (file) =>
       isString(file.path) && isNumber(file.size) && isNumber(file.mtime) && (file.hash === undefined || isString(file.hash))
@@ -146,6 +174,7 @@ http.route({
     const refusal = uploaderKeyRefusal(req);
     if (refusal) return refusal;
     const body = await jsonBody(req);
+    if (body instanceof Response) return body;
     const count = body?.count;
     if (!isNumber(count) || !Number.isInteger(count) || count < 1 || count > UPLOAD_URLS_MAX) {
       return badRequest(`Ask for 1 to ${UPLOAD_URLS_MAX} upload URLs`);
@@ -163,6 +192,7 @@ http.route({
     const refusal = uploaderKeyRefusal(req);
     if (refusal) return refusal;
     const body = await jsonBody(req);
+    if (body instanceof Response) return body;
     if (!body) return badRequest("Expected a JSON object");
     const batchKey = batchKeyOf(body);
     if (batchKey === null) return badRequest("batchKey must be a short text");
@@ -202,6 +232,7 @@ http.route({
     const refusal = uploaderKeyRefusal(req);
     if (refusal) return refusal;
     const body = await jsonBody(req);
+    if (body instanceof Response) return body;
     if (!body) return badRequest("Expected a JSON object");
     const batchKey = batchKeyOf(body);
     if (batchKey === null) return badRequest("batchKey must be a short text");

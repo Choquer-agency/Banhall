@@ -116,6 +116,26 @@ function failureReason(error: unknown, status: number | null): string {
   return "The connection dropped while sending the file.";
 }
 
+/** Waits for `wait`, but stops at once (rejecting with the abort reason) when `signal` aborts. */
+function untilAborted(wait: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) return wait;
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    wait.then(
+      () => {
+        signal.removeEventListener("abort", stop);
+        resolve();
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", stop);
+        reject(error);
+      }
+    );
+  });
+}
+
 /**
  * Sends bytes already in memory to Convex storage. `nextUrl` gives an
  * upload URL for each try (the first may be one asked for in a group). Up to
@@ -142,7 +162,8 @@ export async function uploadBytes({
   let reason = "The file could not be sent.";
   for (let attempt = 0; attempt < tries; attempt++) {
     signal?.throwIfAborted();
-    if (attempt > 0) await sleep(retryDelayMs(attempt, random));
+    // The wait between tries ends at once on an abort, not when its timer does.
+    if (attempt > 0) await untilAborted(sleep(retryDelayMs(attempt, random)), signal);
     signal?.throwIfAborted();
     let status: number | null = null;
     const controller = new AbortController();

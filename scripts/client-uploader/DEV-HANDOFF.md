@@ -245,6 +245,34 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
    408, 429 and other 5xx are tried 4 times with 1, 2, 4 s waits. A stopped
    run loses nothing: re-running carries on.
 
+8. Fix round 2 (2026-12-11), both platforms:
+   - One run per kit folder. Windows holds `.uploader-running` open with
+     `FileShare.None` (`Open-RunLock`; the OS lets it go when the process
+     ends, so there is no stale lock). The Mac makes the folder
+     `.uploader-running` with the pid inside; a lock whose pid is gone, or
+     is not a `banhall-uploader` process, is taken over. A read-only kit
+     folder runs without a lock.
+   - Folders the walk cannot open (access denied, over 260 characters on
+     5.1, find errors on the Mac) become skips with reason `unreadable` and
+     the folder as the path (`Get-WalkErrorSkips` / `walk_error_skips`),
+     plus a warning before the question and a count in the summary.
+   - A read that hangs (OneDrive paused) is listed as `read_failed` after
+     `Get-ReadLimitSec` / `READ_LIMIT_SEC` (600 s). Windows abandons that
+     runspace (BeginStop, the pool grows by one); the Mac stops the hash
+     with `with_time_limit`. As many timeouts in a row as workers (at least
+     3) stop the run as `stalled`. curl has connect, stall and total limits.
+   - The resume log skips a file without a check only while path, size and
+     mtime all match (`drop_resumed` on the Mac). A changed file is asked
+     about again; an unchanged file whose server read failed later is not
+     (see the server's answer for failed rows).
+   - Mac only: the walk forks nothing per file (20,000 files in about 14 s),
+     reads names NUL separated, lists a name with a tab or line break as an
+     `unreadable` skip, hashes from stdin (backslash and leading-dash
+     names), rechecks size before upload, retries every 5xx but 503,
+     decodes `\uXXXX` in answers, cuts a skip detail before escaping it,
+     reads CRLF and rejects run-together lines in the resume and skips
+     files, and remembers skips only when the answer has `recorded`.
+
 Windows only:
 - `freeUpSpace` (default on): after a file that was online-only at walk time
   (`Test-CloudOnly`: `Offline` or `RecallOnDataAccess`) has been read,

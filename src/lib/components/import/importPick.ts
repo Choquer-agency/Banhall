@@ -10,16 +10,25 @@
  *   "Audio") or loose files: the page asks which company they are for (and
  *   the fiscal year when no name gives it), then puts the company (and year)
  *   in front of each path, so the folders below the pick still say the
- *   category, and sends the choice as `context` on every file.
+ *   category, and sends the choice as `context` on every file;
+ * - any other folder with no fiscal year folder right under it and a name
+ *   that is no company Banhall knows ("Financial Info", "Project 01"): it may
+ *   be a folder inside a company, so the page asks which company it is from,
+ *   with its own name ready as a new company.
  */
 import { fiscalYearOfLabel, isFiscalYearFolderName } from "../../../../convex/lib/ingestionClassify";
 import { dashboardCompanyKey } from "../../../../shared/dashboardProjection";
 import { parsePdFilename } from "../../../../shared/pdFilename";
 import type { ImportCategory, ImportContext } from "./importContract";
 import type { IntakeFile } from "./importIntake";
+import type { SkipEntry } from "./importSkips";
 
-/** What one dropped or picked top folder (or the loose files) is. */
-export type RootKind = "container" | "company" | "year" | "stage" | "loose";
+/**
+ * What one dropped or picked top folder (or the loose files) is. "unknown":
+ * a folder that is neither a year, a stage, a company with fiscal year
+ * folders, nor a company Banhall knows; the page asks whose it is.
+ */
+export type RootKind = "container" | "company" | "year" | "stage" | "loose" | "unknown";
 
 export type PickRoot = {
   /** The top folder's name; "" for loose files. */
@@ -82,10 +91,14 @@ export function isYearFolder(name: string): boolean {
  * folders sit (as companyFolderPaths did): its own name a year or a stage,
  * year folders one level below (a company), or two levels below (a folder of
  * companies; more of them at that level than one level below). Files in no
- * folder are "loose". A folder with neither stays a company, its paths as
- * they are.
+ * folder are "loose". A folder with neither is a company when its name is
+ * one of `knownCompanies` (by company key), and "unknown" otherwise, so the
+ * page asks whose it is instead of making "Financial Info" a company. With
+ * no `knownCompanies` given (the import dry run), such a folder stays a
+ * company, its paths as they are.
  */
-export function readPick(files: readonly IntakeFile[]): PickRoot[] {
+export function readPick(files: readonly IntakeFile[], knownCompanies?: readonly string[]): PickRoot[] {
+  const knownKeys = knownCompanies ? new Set(knownCompanies.map(dashboardCompanyKey).filter(Boolean)) : null;
   const byTop = new Map<string, IntakeFile[]>();
   for (const entry of files) {
     const slash = entry.path.indexOf("/");
@@ -123,6 +136,8 @@ export function readPick(files: readonly IntakeFile[]): PickRoot[] {
       // that looks like a fiscal year starts unticked, with a note.
       const names = [...children].sort((a, b) => a.localeCompare(b));
       roots.push({ name, kind: "container", files: list, companies: names });
+    } else if (years.size === 0 && knownKeys && !knownKeys.has(dashboardCompanyKey(name))) {
+      roots.push({ name, kind: "unknown", files: list });
     } else {
       roots.push({ name, kind: "company", files: list });
     }
@@ -130,9 +145,28 @@ export function readPick(files: readonly IntakeFile[]): PickRoot[] {
   return roots;
 }
 
+/** The kinds of root the company question is asked for. */
+function asksCompany(root: PickRoot): boolean {
+  return root.kind === "year" || root.kind === "stage" || root.kind === "loose" || root.kind === "unknown";
+}
+
 /** Whether a pick needs the company question. */
 export function needsCompany(roots: readonly PickRoot[]): boolean {
-  return roots.some((root) => root.kind === "year" || root.kind === "stage" || root.kind === "loose");
+  return roots.some(asksCompany);
+}
+
+/**
+ * A pick read again to carry on a kept run: a folder the first run read as
+ * a company or as "unknown" keeps that reading, so its paths come out the
+ * same even when the companies Banhall knows have changed since.
+ */
+export function withSavedKinds(roots: readonly PickRoot[], saved: ReadonlyArray<{ name: string; kind: RootKind }>): PickRoot[] {
+  const before = new Map(saved.map((root) => [root.name, root.kind]));
+  return roots.map((root) => {
+    const kind = before.get(root.name);
+    const swappable = (value: RootKind | undefined) => value === "company" || value === "unknown";
+    return kind && kind !== root.kind && swappable(kind) && swappable(root.kind) ? { ...root, kind } : root;
+  });
 }
 
 /** Whether a pick needs the company checklist. */
@@ -241,23 +275,31 @@ export type CompanyQuestion = {
   /** The first year, from the picked folder's name or the PD names. */
   year: string | null;
   /** How the files were picked, for the question's words. */
-  what: "year" | "stage" | "loose";
+  what: "year" | "stage" | "loose" | "folder";
+  /**
+   * The name of the one folder Banhall could not place ("unknown"), offered
+   * as a new company so a new company's own folder is one click; null when
+   * there is none, or more than one.
+   */
+  folderName: string | null;
 };
 
-/** The company question for the roots below company level. */
+/** The company question for the roots below company level, and for folders Banhall could not place. */
 export function companyQuestion(roots: readonly PickRoot[]): CompanyQuestion {
-  const below = roots.filter((root) => root.kind === "year" || root.kind === "stage" || root.kind === "loose");
+  const below = roots.filter(asksCompany);
   const files = below.flatMap((root) => root.files);
   const stage = below.some((root) => root.kind === "stage");
-  const loose = below.filter((root) => root.kind === "loose");
-  const askYear = stage || loose.some((root) => !namesGiveYear(root.files));
+  const unknown = below.filter((root) => root.kind === "unknown");
+  const unsure = below.filter((root) => root.kind === "loose" || root.kind === "unknown");
+  const askYear = stage || unsure.some((root) => !namesGiveYear(root.files));
   const yearRoot = below.find((root) => root.kind === "year");
   return {
     guess: companyFromNames(files),
     askYear,
     yearRequired: stage,
     year: yearRoot ? yearRoot.name : yearFromNames(files),
-    what: stage ? "stage" : yearRoot ? "year" : "loose",
+    what: stage ? "stage" : yearRoot ? "year" : unknown.length > 0 ? "folder" : "loose",
+    folderName: unknown.length === 1 ? unknown[0]!.name : null,
   };
 }
 
@@ -278,11 +320,24 @@ export type PlannedFile = IntakeFile & { context?: ImportContext; from?: string 
 export type ExcludedFile = IntakeFile;
 
 /**
+ * A name used as one folder of a path, cleaned the way the server cleans
+ * the company and fiscal year a page sends (convex/lib/ingestionClassify.ts
+ * contextPath): slashes become " - ", spaces are tidied, at most 200
+ * characters. So the path planned here is the path the server stores.
+ */
+export function folderNameOf(raw: string | null | undefined): string | null {
+  const cleaned = raw?.replace(/[\\/]+/g, " - ").replace(/\s+/g, " ").trim().slice(0, 200);
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : null;
+}
+
+/**
  * The files of a pick, each path as the server reads it: a folder of
  * companies loses its own name and its unticked companies (returned as
  * `excluded`); a pick below company level gets the company (and the fiscal
  * year, for a stage folder or loose files) in front, with the same as
- * `context`. One company's folder keeps its paths.
+ * `context`. A folder Banhall could not place ("unknown") goes inside the
+ * chosen company, or is that company's own folder when it has the
+ * company's name. One company's folder keeps its paths.
  */
 export function planPick(
   roots: readonly PickRoot[],
@@ -291,8 +346,8 @@ export function planPick(
 ): { files: PlannedFile[]; excluded: ExcludedFile[] } {
   const files: PlannedFile[] = [];
   const excluded: ExcludedFile[] = [];
-  const company = answer?.companyName.trim() || null;
-  const year = answer?.fiscalYearLabel?.trim() || null;
+  const company = folderNameOf(answer?.companyName);
+  const year = folderNameOf(answer?.fiscalYearLabel);
   for (const root of roots) {
     if (root.kind === "company") {
       files.push(...root.files);
@@ -308,7 +363,8 @@ export function planPick(
       }
       continue;
     }
-    // Below company level: no company chosen leaves the paths as they are.
+    // Below company level, or not placed: no company chosen ("Sort them
+    // later") leaves the paths as they are, to be sorted on To review.
     if (!company) {
       files.push(...root.files);
       continue;
@@ -322,9 +378,38 @@ export function planPick(
       prefix = `${company}/${year}`;
     }
     if (root.kind === "loose" && answer?.category) context.category = answer.category;
-    for (const entry of root.files) files.push({ file: entry.file, path: `${prefix}/${entry.path}`, context: { ...context }, from: entry.path });
+    // The folder is the chosen company's own: its name gives way to the company's.
+    const own = root.kind === "unknown" && dashboardCompanyKey(root.name) === dashboardCompanyKey(company);
+    for (const entry of root.files) {
+      const path = own ? `${prefix}/${entry.path.slice(root.name.length + 1)}` : `${prefix}/${entry.path}`;
+      files.push({ file: entry.file, path, context: { ...context }, from: entry.path });
+    }
   }
   return { files, excluded };
+}
+
+/**
+ * Folders and files the walk could not open, with paths as the planned files
+ * have them: under a folder of companies, without that folder's name, and
+ * none under a company folder left unticked (nothing of it is sent). The
+ * rest keep the path they had in the pick.
+ */
+export function planWalkSkips(roots: readonly PickRoot[], checklist: ChecklistAnswer | null, skips: readonly SkipEntry[]): SkipEntry[] {
+  const containers = new Map(roots.filter((root) => root.kind === "container").map((root) => [root.name, root]));
+  const out: SkipEntry[] = [];
+  for (const skip of skips) {
+    const slash = skip.path.indexOf("/");
+    const root = slash === -1 ? undefined : containers.get(skip.path.slice(0, slash));
+    if (!root) {
+      out.push(skip);
+      continue;
+    }
+    const rest = skip.path.slice(root.name.length + 1);
+    const ticked = checklist?.get(root.name);
+    if (ticked && !ticked.has(rest.split("/")[0]!)) continue;
+    out.push({ ...skip, path: rest });
+  }
+  return out;
 }
 
 /** The checklist as the run store keeps it, and back. */
@@ -389,14 +474,27 @@ export async function freshFile(root: FolderHandle, path: string): Promise<File 
   }
 }
 
+/** The words for a folder the walk could not open. */
+export const UNREADABLE_FOLDER_DETAIL =
+  "Could not open this folder, so none of its files were added. If it is in OneDrive, check that it is synced, then add it again.";
+/** The words for a file the walk could not open. */
+export const UNREADABLE_WALK_FILE_DETAIL =
+  "Could not open this file while reading the folder. If it is in OneDrive, make it available offline, then add it again.";
+
 /**
  * Every file under a folder picked with showDirectoryPicker, each path
  * starting with the folder's own name (as a picked or dropped folder's
- * does). Hidden folders and files are not walked; a file that cannot be
- * opened is left out. Yields to the page between folders, and says how many
- * files it has found so far.
+ * does). Hidden folders and files are not walked. A folder that cannot be
+ * listed and a file that cannot be opened are never dropped without a word:
+ * each goes to `onSkip` as "unreadable", its detail saying folder or file,
+ * so it is listed under "Not taken in". Yields to the page between folders,
+ * and says how many files it has found so far.
  */
-export async function walkFolderHandle(root: FolderHandle, onFound?: (count: number) => void): Promise<IntakeFile[]> {
+export async function walkFolderHandle(
+  root: FolderHandle,
+  onFound?: (count: number) => void,
+  onSkip?: (skip: SkipEntry) => void
+): Promise<IntakeFile[]> {
   const files: IntakeFile[] = [];
   const queue: Array<{ handle: FolderHandle; path: string }> = [{ handle: root, path: root.name }];
   while (queue.length > 0) {
@@ -411,11 +509,13 @@ export async function walkFolderHandle(root: FolderHandle, onFound?: (count: num
             files.push({ file: await child.getFile(), path: childPath });
           } catch {
             // Gone or locked since the folder was listed.
+            onSkip?.({ path: childPath, reason: "unreadable", detail: UNREADABLE_WALK_FILE_DETAIL });
           }
         }
       }
     } catch {
-      // A folder that cannot be listed is skipped.
+      // A folder that cannot be listed (or stops part way): listed, never dropped.
+      onSkip?.({ path, reason: "unreadable", detail: UNREADABLE_FOLDER_DETAIL });
     }
     onFound?.(files.length);
     await new Promise((resolve) => setTimeout(resolve, 0));

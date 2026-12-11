@@ -61,6 +61,13 @@ Files not taken in
     - in a folder that is left out (see below)
     - could not be read on this computer, or could not be sent after 4 tries
       (these are tried again on the next run)
+    - a folder it could not open (no access, or a path over 260 characters
+      on Windows): the folder is listed, and the summary says how many
+    - reading the file took over 10 minutes, for example while OneDrive is
+      paused (tried again on the next run). When several files in a row do
+      this, the run stops and asks you to check OneDrive first.
+    - on a Mac, a file whose name has a tab or a line break in it: rename it
+      and run again
     - refused by Banhall, with Banhall's reason (a reason that can pass,
       such as a file still being saved, is tried again on the next run)
     - deleted or rejected earlier in Banhall: put it back from Deleted in
@@ -83,6 +90,11 @@ Disk space (Windows, OneDrive "online only" files)
   downloaded copies on this computer, add this line to uploader-config.json:
     "freeUpSpace": false,
   Files you keep "always on this device" are never touched.
+
+One run at a time
+  If the uploader is already running from this folder, a second copy stops
+  at once and says so. Let the first one finish, or close its window, then
+  run it again.
 
 Other settings (uploader-config.json, all optional)
   "parallel": 5      how many files are sent at once (1 to 6). Lower it on

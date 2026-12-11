@@ -83,8 +83,10 @@
     needsCompany,
     pickFolder,
     planPick,
+    planWalkSkips,
     readPick,
     walkFolderHandle,
+    withSavedKinds,
     type ChecklistAnswer,
     type CompanyAnswer,
     type FolderHandle,
@@ -260,7 +262,15 @@
       toast(`${count === 1 ? "1 file" : `${formatCount(count)} files`} could not be read again. Add ${count === 1 ? "it" : "them"} again to send ${count === 1 ? "it" : "them"}.`, IMPORT_TOAST),
   };
 
-  type PickSource = { handle?: FolderHandle | null; folderName?: string | null; resume?: boolean };
+  type PickSource = {
+    handle?: FolderHandle | null;
+    folderName?: string | null;
+    resume?: boolean;
+    /** Folders and files the walk could not open, listed with the run's other skips. */
+    walkSkips?: SkipEntry[];
+    /** The companies Banhall knows, asked for while the folder was walked. */
+    known?: Promise<string[]>;
+  };
 
   // ─── What a pick is (2026-12-10) ────────────────────────────────────────
   let pickOpen = $state(false);
@@ -269,14 +279,34 @@
   /** The next pick carries on the kept run (Resume, where the folder was not kept). */
   let resumeNext = false;
 
+  /**
+   * The companies Banhall knows, so a picked folder with one of their names
+   * is that company and any other folder without fiscal year folders is
+   * asked about (importPick.ts readPick). None known when the list cannot be
+   * read: then every such folder is asked about.
+   */
+  async function knownCompanies(): Promise<string[]> {
+    try {
+      const clients = await client.query(api.ingestion.searchCanonicalClients, { text: "" });
+      return (clients ?? []).map((entry) => entry.displayName);
+    } catch {
+      return [];
+    }
+  }
+
   /** Dropped or picked files: read the pick, ask what the folders cannot say, then send. */
-  function takeIn(files: IntakeFile[], source: PickSource = {}) {
+  async function takeIn(files: IntakeFile[], source: PickSource = {}) {
     const { files: clean } = cleanIntake(files);
-    if (clean.length === 0) return;
-    const roots = readPick(clean);
+    if (clean.length === 0) {
+      // Nothing could be opened: still say which folders and files were not.
+      if (source.walkSkips?.length && !source.resume) send([], null, null, source);
+      return;
+    }
+    const read = readPick(clean, await (source.known ?? knownCompanies()));
+    const plan = source.resume ? importUploads.saved?.plan : undefined;
+    const roots = plan ? withSavedKinds(read, plan.roots) : read;
     const folderName = source.folderName ?? (roots.length === 1 && roots[0]!.name ? roots[0]!.name : null);
     if (source.resume) {
-      const plan = importUploads.saved?.plan;
       send(roots, checklistFromSaved(plan?.checklist), plan?.answer ?? null, { ...source, folderName });
       return;
     }
@@ -294,7 +324,11 @@
     const sorted = sortIntake(planned);
     const skips: SkipEntry[] = source.resume
       ? []
-      : [...sorted.skips, ...excluded.map((entry) => ({ path: entry.path, size: entry.file.size, reason: "excluded_folder" as const }))];
+      : [
+          ...sorted.skips,
+          ...excluded.map((entry) => ({ path: entry.path, size: entry.file.size, reason: "excluded_folder" as const })),
+          ...planWalkSkips(roots, checklist, source.walkSkips ?? []),
+        ];
     if (sorted.add.length === 0 && skips.length === 0) return;
     const left = source.resume ? null : leftOutText(sorted.leftOut);
     if (left) toast(left, IMPORT_TOAST);
@@ -318,18 +352,25 @@
   function addFiles(files: IntakeFile[]) {
     const resume = resumeNext;
     resumeNext = false;
-    takeIn(files, { resume });
+    void takeIn(files, { resume });
   }
 
   async function walkAndTakeIn(handle: FolderHandle, resume: boolean) {
     importUploads.reading(0);
     let files: IntakeFile[] = [];
+    const walkSkips: SkipEntry[] = [];
+    // Asked for while the folder is walked, so the pick is read as soon as the walk ends.
+    const known = knownCompanies();
     try {
-      files = await walkFolderHandle(handle, (count) => importUploads.reading(count));
+      files = await walkFolderHandle(
+        handle,
+        (count) => importUploads.reading(count),
+        (skip) => walkSkips.push(skip)
+      );
     } finally {
       importUploads.reading(null);
     }
-    takeIn(files, { handle, folderName: handle.name, resume });
+    await takeIn(files, { handle, folderName: handle.name, resume, walkSkips, known });
   }
 
   /** "Folders": the browser's folder access, where it has it. */

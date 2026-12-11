@@ -118,6 +118,9 @@ export const HANDLED_REFUSAL_FUNCTIONS: ReadonlySet<string> = new Set([
   "ingestion:approveItem",
   // Get the uploader dialog explains missing deployment config inline.
   "ingestion:getUploaderConfig",
+  // 2026-12-11: Resume and Try again carry on in a new batch when the kept
+  // one is another admin's or gone, so its refusal is not an app error.
+  "ingestion:reopenImportBatch",
 ]);
 
 /**

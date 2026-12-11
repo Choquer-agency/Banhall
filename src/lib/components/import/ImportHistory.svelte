@@ -20,7 +20,7 @@
   import { usePaginatedQuery } from "convex-svelte";
   import { useAuth } from "@mmailaender/convex-better-auth-svelte/svelte";
   import { api } from "../../../../convex/_generated/api";
-  import { formatCount } from "./importFormat";
+  import { formatCount, plural } from "./importFormat";
   import { HISTORY_PAGE, historyCount, historyWhen, historyWho, HOW_IT_CAME, type HistoryRow } from "./importIntake";
   import { FIXED_CELL, SHEET_SMALL, SHEET_TEXT, SHOW_MORE } from "./sheetLayout";
   import { skippedOf } from "./importContract";
@@ -74,7 +74,7 @@
                   type="button"
                   data-import-history-skips
                   class={SHOW_MORE}
-                  aria-label={`See the ${formatCount(skippedOf(row))} files not taken in`}
+                  aria-label={`See the ${plural(skippedOf(row), "file")} not taken in`}
                   onclick={() => {
                     skipsBatch = row.key as Id<"importBatches">;
                     skipsOpen = true;

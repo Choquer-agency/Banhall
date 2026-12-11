@@ -20,6 +20,7 @@
   import { formCancel, formPrimary } from "$lib/components/ui/formDialog";
   import { userErrorMessage } from "$lib/errors";
   import { IMPORT_TOAST } from "./importActions";
+  import { skippedText } from "./importEdit";
   import { importSkipsRef } from "./importContract";
   import { canRetry, downloadSkipsCsv, skipReasonText, skipSizeText, type SkipEntry } from "./importSkips";
   import { plural } from "./importFormat";
@@ -60,6 +61,8 @@
         }))
   );
   const loading = $derived(entries === null && serverQ.status === "LoadingFirstPage" && !serverQ.error);
+  /** The batch's list could not be read: no count (it would say "0 files" over the error). */
+  const loadFailed = $derived(entries === null && Boolean(serverQ.error));
   const retryable = $derived(rows.some((row) => canRetry(row.reason)));
 
   const restoreItems = useMutation(api.ingestion.restoreItems);
@@ -67,8 +70,13 @@
 
   async function restore(itemId: Id<"ingestionItems">) {
     try {
-      await restoreItems({ ids: [itemId] });
-      putBack = new Set([...putBack, itemId]);
+      const result = await restoreItems({ ids: [itemId] });
+      // Only a file the server put back says so; one it left (gone, or no longer on Deleted) keeps its button.
+      if (result.changedIds.includes(itemId)) {
+        putBack = new Set([...putBack, itemId]);
+        return;
+      }
+      toast.error(skippedText(result.skipped, "deleted") || "The file could not be put back.", IMPORT_TOAST);
     } catch (error) {
       toast.error(userErrorMessage(error, "The file could not be put back."), IMPORT_TOAST);
     }
@@ -100,14 +108,14 @@
 <FormDialog
   bind:open
   title="Files not taken in"
-  description={loading ? undefined : `${plural(rows.length, "file")}${entries === null && serverQ.status === "CanLoadMore" ? " so far" : ""}, each with the reason.`}
+  description={loading || loadFailed ? undefined : `${plural(rows.length, "file")}${entries === null && serverQ.status === "CanLoadMore" ? " so far" : ""}, each with the reason.`}
   width={720}
   testId="import-skips-dialog"
   {footer}
 >
   {#if loading}
     <p role="status" class={`${SHEET_TEXT} text-ink-secondary`}>Loading the list...</p>
-  {:else if serverQ.error && entries === null}
+  {:else if loadFailed}
     <p role="alert" class={`${SHEET_TEXT} text-ink-secondary`}>The list could not be loaded.</p>
   {:else if rows.length === 0}
     <p class={`${SHEET_TEXT} text-ink-secondary`}>Every file was taken in.</p>

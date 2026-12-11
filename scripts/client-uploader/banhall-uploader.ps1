@@ -63,24 +63,28 @@ try {
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # File selection lives in uploader-lib.ps1 so a test harness can prove it.
+# -LiteralPath everywhere for the kit's own files: a kit unzipped into
+# "Banhall Kit [2026]" is a folder name, not a wildcard. The lib is loaded
+# from its text for the same reason (Windows PowerShell 5.1 can read a
+# bracketed script path as a pattern).
 $libPath = Join-Path $scriptDir "uploader-lib.ps1"
-if (-not (Test-Path $libPath)) {
+if (-not (Test-Path -LiteralPath $libPath)) {
     Write-Host "Missing uploader-lib.ps1 - it must sit next to this script." -ForegroundColor Red
     Write-Host "Unzip the whole kit into one folder and run it from there."
     Read-Host "Press Enter to close"
     exit 1
 }
-. $libPath
+. ([scriptblock]::Create([IO.File]::ReadAllText($libPath, [Text.Encoding]::UTF8)))
 
 $configPath = Join-Path $scriptDir "uploader-config.json"
 $logPath = Join-Path $scriptDir "upload-log.txt"
 
-if (-not (Test-Path $configPath)) {
+if (-not (Test-Path -LiteralPath $configPath)) {
     Write-Host "Missing uploader-config.json next to this script." -ForegroundColor Red
     Read-Host "Press Enter to close"
     exit 1
 }
-$config = Get-Content $configPath -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 
 $appUrl = "$($config.url)".TrimEnd("/")
 $key = "$($config.key)"
@@ -95,10 +99,22 @@ if ($key.Length -lt 32) {
     exit 1
 }
 
+# One run at a time from this kit folder: a second copy started while one
+# runs would send every file again in a batch of its own. The lock is held
+# open for the whole run and Windows lets it go when this window closes, so
+# a run that was killed never leaves a stale lock behind.
+$script:runLock = Open-RunLock (Join-Path $scriptDir ".uploader-running")
+if ($script:runLock.Busy) {
+    Write-Host "The uploader is already running from this folder." -ForegroundColor Red
+    Write-Host "Let that run finish (or close its window), then run this again."
+    Read-Host "Press Enter to close"
+    exit 1
+}
+
 # Remember the chosen folder for next time.
 function Save-Root([string]$chosen) {
     $config.root = $chosen
-    $config | ConvertTo-Json | Set-Content -Path $configPath
+    $config | ConvertTo-Json | Set-Content -LiteralPath $configPath
 }
 
 # Native Windows folder chooser; falls back to typing a path.
@@ -170,7 +186,7 @@ if ($Paths -and $Paths.Count -gt 0) {
         $guess = ""
         $oneDriveRoots = @()
         foreach ($envRoot in @($env:OneDriveCommercial, $env:OneDrive, $env:OneDriveConsumer)) {
-            if ($envRoot -and (Test-Path $envRoot)) { $oneDriveRoots += $envRoot }
+            if ($envRoot -and (Test-Path -LiteralPath $envRoot)) { $oneDriveRoots += $envRoot }
         }
         $oneDriveRoots += Get-ChildItem -Path $HOME -Directory -Filter "OneDrive*" -ErrorAction SilentlyContinue |
             ForEach-Object { $_.FullName }
@@ -251,10 +267,10 @@ $script:logWritten = $false
 function Write-Log([string]$line) {
     try {
         if (-not $script:logStarted) {
-            Set-Content -Path $logPath -Value @() -Encoding UTF8
+            Set-Content -LiteralPath $logPath -Value @() -Encoding UTF8
             $script:logStarted = $true
         }
-        Add-Content -Path $logPath -Value $line -Encoding UTF8
+        Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
         $script:logWritten = $true
     } catch {}
 }
@@ -331,6 +347,10 @@ function Stop-Run([string]$kind, [string]$detail) {
         Write-Host "The server is not accepting uploads right now (HTTP 503)." -ForegroundColor Red
         Write-Host "Contact the dev team, then run this again."
         Write-Log ("ABORTED`tserver unavailable (HTTP 503)")
+    } elseif ($kind -eq "stalled") {
+        Write-Host "OneDrive stopped giving the files: $detail." -ForegroundColor Red
+        Write-Host "Check that OneDrive is running, signed in and not paused, then run this again. Files already sent are skipped."
+        Write-Log ("ABORTED`tfiles could not be read`t$detail")
     } elseif ($kind -eq "network") {
         Write-Host "Lost the connection to Banhall." -ForegroundColor Red
         Write-Host "Check the internet connection and run this again. Files already sent are skipped."
@@ -372,10 +392,15 @@ $scans = New-Object System.Collections.Generic.List[object]
 $refusals = New-Object System.Collections.Generic.List[object]
 $unanchored = New-Object System.Collections.Generic.List[string]
 $excludedCount = 0
+$walkErrorCount = 0
 foreach ($r in $roots) {
     $prefix = Get-RootPrefix $r
     $scan = Get-UploadCandidates $r $allowedExt
     $scans.Add([pscustomobject]@{ Root = $r; Scan = $scan })
+    # Folders the walk could not open are listed, never silently lost.
+    foreach ($s in (Get-WalkErrorSkips $scan.Errors $r $prefix)) {
+        if ($seenRel.Add($s.Path)) { $walkErrorCount++; $script:skips.Add($s) }
+    }
     foreach ($s in $scan.Skips) {
         $skipRel = $prefix + ($s.File.FullName.Substring($r.Length).TrimStart("\", "/") -replace "\\", "/")
         if ($seenRel.Add($skipRel)) { Add-Skip $skipRel $s.File.Length (Get-ScanSkipCode $s.Reason) $s.Reason }
@@ -415,6 +440,11 @@ foreach ($line in @(Get-LabelLines @(@($entries) | ForEach-Object { $_.Rel }))) 
 }
 foreach ($r in $unanchored) {
     $note = "No ""Applications"" folder above $r - treating it as the corpus folder (client folders directly inside it)."
+    Write-Host ("  ! " + $note) -ForegroundColor Yellow
+    Write-Log ("WARN`t" + $note)
+}
+if ($walkErrorCount -gt 0) {
+    $note = "$walkErrorCount folder(s) or file(s) could not be opened and are left out. They are listed in skipped-files.csv with the reason ""unreadable""."
     Write-Host ("  ! " + $note) -ForegroundColor Yellow
     Write-Log ("WARN`t" + $note)
 }
@@ -738,6 +768,9 @@ Write-Host (Format-RunSummary $script:added $script:here $script:skips.Count $li
 if ($script:skips.Count -gt 0) {
     $byReason = @($script:skips | Group-Object Reason | Sort-Object Count -Descending)
     foreach ($g in $byReason) { Write-Host ("  {0}: {1}" -f (Get-SkipReasonText $g.Name), $g.Count) }
+}
+if ($walkErrorCount -gt 0) {
+    Write-Host ("  Folders or files that could not be opened: {0} (listed in skipped-files.csv as unreadable)" -f $walkErrorCount)
 }
 if ($script:logWritten) {
     Write-Host "A log was saved to upload-log.txt next to this script."

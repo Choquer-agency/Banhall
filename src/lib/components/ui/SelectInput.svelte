@@ -125,6 +125,13 @@
         open = true;
         searchValue = e.currentTarget.value;
       }}
+      onkeydown={(e) => {
+        // Enter adds a typed name that matches no option, so the keyboard can add one too.
+        if (e.key === "Enter" && canCreate && filteredItems.length === 0) {
+          e.preventDefault();
+          handleCreate();
+        }
+      }}
       class={`field-control w-full pr-8 text-left font-normal placeholder:text-gray-400 disabled:opacity-50 ${
         size === "md"
           ? "h-11 rounded-lg px-3.5 text-sm"
@@ -165,12 +172,14 @@
           {/if}
         {/each}
         {#if canCreate}
+          <!-- mousedown keeps the input from losing focus first; click is the keyboard's (Enter or Space). -->
           <button
             type="button"
             onmousedown={(e) => {
               e.preventDefault();
               handleCreate();
             }}
+            onclick={handleCreate}
             class={`flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left font-medium text-primary-selected transition-colors hover:bg-primary/10 motion-reduce:transition-none ${
               size === "md" ? "min-h-11 text-sm" : "min-h-11 text-xs sm:min-h-8"
             }`}

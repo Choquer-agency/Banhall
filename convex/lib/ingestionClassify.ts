@@ -168,6 +168,46 @@ const STAGE_FOLDER_RULES: ReadonlyArray<{
   { stage: "draft", workInProgress: true, test: (name) => /\bwork in progress\b/.test(name) || /\bwip\b/.test(name) },
 ];
 
+/** Words a folder name made only of stage words may hold ("2. Submitted for review"). */
+const STAGE_ONLY_WORDS = new Set([
+  "submit",
+  "submits",
+  "submitted",
+  "submission",
+  "submissions",
+  "resubmit",
+  "resubmitted",
+  "resubmission",
+  "to",
+  "be",
+  "for",
+  "in",
+  "review",
+  "reviews",
+  "reviewed",
+  "draft",
+  "drafts",
+  "wip",
+  "work",
+  "progress",
+  "audio",
+]);
+
+/**
+ * True when a folder name is a stage folder and nothing else: "Submitted",
+ * "Drafts", "WIP", "In Review", "Audio", "2. To be submitted". A company
+ * whose name starts with a stage word ("Draftline Foods", "Review Corp") is
+ * not one: every word must be a stage word or a number.
+ */
+export function isStageFolderName(segment: string): boolean {
+  const words = stageFolderName(segment).split(" ").filter(Boolean);
+  const named = words.filter((word) => !/^[0-9]+$/.test(word));
+  if (named.length === 0) return false;
+  if (!named.every((word) => STAGE_ONLY_WORDS.has(word))) return false;
+  const name = named.join(" ");
+  return name === "audio" || STAGE_FOLDER_RULES.some((rule) => rule.test(name));
+}
+
 /**
  * Folders of money papers (2026-12-10): "Financial Info", "Invoices", "Tax
  * returns", "Payroll". A file under one is a supporting file, never a draft
@@ -188,6 +228,8 @@ type PathFacts = {
   docKind: Classified["docKind"];
   /** The stage of the nearest folder below the fiscal year folder that marks one. */
   nearestStage?: FolderStage;
+  /** True when the path starts at a bare stage folder (no company, no year). */
+  startsAtStage: boolean;
 };
 
 /**
@@ -210,6 +252,10 @@ const CATEGORY_RULES: ReadonlyArray<{
 }> = [
   { category: "transcript", when: (f) => f.docKind === "transcript" },
   { category: "final_pd", when: (f) => f.docKind === "pd" },
+  // A path that starts at a bare stage folder keeps that stage with no
+  // company or year.
+  { category: "review_copy", when: (f) => f.startsAtStage && f.nearestStage === "review" },
+  { category: "draft", when: (f) => f.startsAtStage && f.nearestStage === "draft" },
   // A path that starts at a fiscal year folder has a year but no company: it
   // keeps the stage its folders give and waits for a person to set the company.
   { category: "unknown", when: (f) => f.clientName === undefined && f.fiscalYear === undefined },
@@ -239,9 +285,12 @@ function stageFolderName(segment: string): string {
  */
 function nearestStage(segments: string[], ext: string, yearIndex = 1): FolderStage | undefined {
   if (SPREADSHEET_EXTENSIONS.has(ext)) return undefined;
-  for (let i = segments.length - 1; i > yearIndex; i--) {
-    const name = stageFolderName(segments[i]);
-    if (isFinancialFolder(name)) return undefined;
+  const below = segments.slice(yearIndex + 1).map(stageFolderName);
+  // A money folder anywhere below the year wins, even over a stage folder
+  // inside it ("Financial Info/Drafts/T2.pdf" is a supporting file).
+  if (below.some(isFinancialFolder)) return undefined;
+  for (let i = below.length - 1; i >= 0; i--) {
+    const name = below[i];
     const rule = STAGE_FOLDER_RULES.find((r) => r.test(name));
     if (!rule) continue;
     if (rule.workInProgress && ext === "pdf") return undefined;
@@ -266,14 +315,18 @@ function nameFiscalYearEnd(
   return { year, month: month - 1, day };
 }
 
+/** A 19xx or 20xx year that is not part of a longer number. */
+const YEAR_IN_TEXT = /(?<![0-9])(?:19|20)\d{2}(?![0-9])/;
+
 /**
  * The fiscal year a fiscal year folder's name gives ("2025 - Mar 31" gives
- * 2025): its first 19xx or 20xx, or undefined when it has none. classify
+ * 2025): its first 19xx or 20xx that is not part of a longer number
+ * ("1020195 Ontario Inc" has none), or undefined when it has none. classify
  * reads a path's second folder with it, and the Import page reads a dropped
  * folder's shape with it (src/lib/components/import/importIntake.ts).
  */
 export function fiscalYearOfLabel(label: string | undefined): number | undefined {
-  const yearMatch = label?.match(/(19|20)\d{2}/);
+  const yearMatch = label?.match(YEAR_IN_TEXT);
   return yearMatch ? Number(yearMatch[0]) : undefined;
 }
 
@@ -311,8 +364,24 @@ export function classify(
   // a folder picked inside a company with no company given): that folder is
   // the year, never a company. The company is the one a scheme-named file
   // gives, or none, and the file waits for a person to set it.
-  const yearIndex = segments[0] !== undefined && isFiscalYearFolderName(segments[0]) ? 0 : 1;
-  if (yearIndex === 0) {
+  //
+  // A path that starts at a bare stage folder ("Submitted/x.docx", "Drafts",
+  // "Audio": a stage folder picked on its own and sorted later) has no
+  // company and no year either: its stage folders count from the top
+  // (yearIndex -1), and the file waits for a person to set the company.
+  const yearIndex =
+    segments[0] === undefined
+      ? 1
+      : isFiscalYearFolderName(segments[0])
+        ? 0
+        : isStageFolderName(segments[0])
+          ? -1
+          : 1;
+  if (yearIndex === -1) {
+    fiscalYearLabel = undefined;
+    fiscalYear = undefined;
+    clientName = parsed?.clientName ? cleanFilenameClientName(parsed.clientName) || undefined : undefined;
+  } else if (yearIndex === 0) {
     fiscalYearLabel = segments[0];
     fiscalYear = fiscalYearOfLabel(fiscalYearLabel);
     clientName = parsed?.clientName ? cleanFilenameClientName(parsed.clientName) || undefined : undefined;
@@ -360,6 +429,7 @@ export function classify(
     fiscalYear,
     docKind,
     nearestStage: nearestStage(segments, ext, yearIndex),
+    startsAtStage: yearIndex === -1,
   };
   // A category a person set wins; otherwise a scheme version code (T/S/R/W)
   // decides before falling back to folder-based stage rules.
@@ -628,7 +698,7 @@ const JUNK_FILE_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
  * file ("~$Report.docx"). The client uploader skips the same (its README).
  */
 export function isJunkPath(path: string): boolean {
-  const segments = path.split("/").filter(Boolean);
+  const segments = path.split(/[\\/]/).filter(Boolean);
   const name = segments[segments.length - 1] ?? "";
   if (JUNK_FILE_NAMES.has(name.toLowerCase())) return true;
   if (name.startsWith("~$")) return true;
@@ -711,13 +781,15 @@ const FISCAL_YEAR_FOLDER_WORDS =
  */
 export function isFiscalYearFolderName(segment: string): boolean {
   const text = segment.toLowerCase();
-  if (!/(?:^|[^0-9])(?:19|20)\d{2}(?![0-9])/.test(text)) return false;
+  if (!YEAR_IN_TEXT.test(text)) return false;
+  // Only whole years and one or two digit days come out, never digits of a
+  // longer number ("1020195 (2025)"); then punctuation and spaces. Anything
+  // left (a letter of any script, an emoji, a longer number) is a name.
   const rest = text
-    .replace(/(?:19|20)\d{2}/g, " ")
-    .replace(/\d{1,2}(?:st|nd|rd|th)?/g, " ")
+    .replace(new RegExp(YEAR_IN_TEXT.source, "g"), " ")
+    .replace(/(?<![0-9])\d{1,2}(?:st|nd|rd|th)?(?![0-9])/g, " ")
     .replace(FISCAL_YEAR_FOLDER_WORDS, " ")
-    .replace(/[^a-z]+/g, " ")
-    .trim();
+    .replace(/[\p{P}\p{Z}\s]+/gu, "");
   return rest === "";
 }
 
@@ -761,10 +833,15 @@ export function contextCompanyName(context: ImportContext | undefined): string |
  * Null when nothing safe remains (sanitizeRelPath).
  */
 export function contextPath(relPath: string, context: ImportContext | undefined): string | null {
-  const segments = relPath.split("/").filter(Boolean);
+  // A path that ends in "." or ".." names no file.
+  const last = relPath.split(/[\\/]/).filter((s) => s.trim().length > 0).pop()?.trim();
+  if (last === undefined || last === "." || last === "..") return null;
+  const clean = sanitizeRelPath(relPath);
+  if (clean === null) return null;
+  const segments = clean.split("/");
   const company = folderName(context?.companyName);
   const year = folderName(context?.fiscalYearLabel);
-  if (!company && !year) return sanitizeRelPath(relPath);
+  if (!company && !year) return clean;
   const file = segments.pop();
   if (!file) return null;
   let folders = segments;
@@ -777,7 +854,7 @@ export function contextPath(relPath: string, context: ImportContext | undefined)
         (folders[1] !== undefined && isFiscalYearFolderName(folders[1])));
     folders = [company, ...(startsWithCompany ? folders.slice(1) : folders)];
   } else if (folders.length === 0) {
-    return sanitizeRelPath(relPath);
+    return clean;
   } else if (isFiscalYearFolderName(folders[0]!)) {
     // No company and the path starts at a fiscal year folder: the year the
     // page knows replaces it, and the path still has no company folder.

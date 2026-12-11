@@ -813,7 +813,8 @@ case_scale_send_skips_once() {
   SKIPS_DONE="$TMP/skips-sent.txt"; rm -f "$SKIPS_DONE"
   SKIPLIST="$TMP/send-skips.tsv"; : > "$SKIPLIST"
   STUB_STATUS=200
-  api_post() { cat "$2" >> "$TMP/posts.log"; printf '%s' "$STUB_STATUS"; }
+  # Banhall answers {"recorded":N}; only that answer marks skips as sent.
+  api_post() { cat "$2" >> "$TMP/posts.log"; printf '{"recorded":1}' > "$3"; printf '%s' "$STUB_STATUS"; }
   i=0; while [ "$i" -lt 400 ]; do printf 'Halden Foods/2026/scan %s.png\t-\tfile_type\textension\n' "$i" >> "$SKIPLIST"; i=$((i + 1)); done
   printf 'Société "A"/2026/x.png\t-\tjunk\ttemp\n' >> "$SKIPLIST"
   printf 'Halden Foods/2026/PD.pdf\t9\trefused\tin_use\n' >> "$SKIPLIST"
@@ -927,6 +928,886 @@ case_root_prefix_wiring() {
    expect "probe goes through guess_applications_root" 1 "$(echo "$below" | grep -c 'guess_applications_root "$od"' | tr -d ' ')") | head -1
 }
 check "root-prefix every root gets root_prefix, the no-anchor check, and labels/WARN/refusal print before the question" case_root_prefix_wiring
+
+# ============================================================================
+# Adversarial edge-case suite (import-scale test swarm)
+# ============================================================================
+# Everything below tests edge cases for banhall-uploader.sh under stock bash 3.2.
+if [ "$INJECT" -ne 1 ]; then
+
+# --- edge-names: special characters in file and folder names -----------------
+case_edge_special_names() {
+  local dir="$TMP/edge-names/Applications" sub="$TMP/edge-names/Applications/Halden Foods/2026 - Jul 31/Submitted"
+  local subB="$TMP/edge-names/Applications/Client [2026]/2026 - Jul 31/Submitted"
+  local subU="$TMP/edge-names/Applications/Société Éclair/2026 - Jul 31/Submitted"
+  mkdir -p "$sub" "$subB" "$subU"
+  printf 'a' > "$sub/PD final v2.pdf"
+  printf 'b' > "$sub/PD \"final\".docx"
+  printf 'c' > "$sub/O'Brien's notes.txt"
+  printf 'd' > "$sub/R&D & Tax.pdf"
+  printf 'e' > "$subB/PD [1].docx"
+  printf 'f' > "$sub/100% claim %20.pdf"
+  printf 'g' > "$subU/résumé naïve.docx"
+  printf 'h' > "$sub/launch 🚀 notes.pdf"
+  printf 'i' > "$sub/-summary.pdf"
+  printf 'j' > "$sub/--draft.docx"
+
+  : > "$FILELIST"; SKIPLIST="$TMP/edge-names-skips.tsv"; : > "$SKIPLIST"
+  collect_candidates "$dir" ""
+  local count donef keys enc_amp enc_pct enc_uni enc_emo
+  count="$(wc -l < "$FILELIST" | tr -d ' ')"
+  donef="$TMP/edge-names-done.txt"; : > "$donef"
+  while IFS=$'\t' read -r rel _full; do
+    resume_line "$rel" 1 1767225600000 added "https://halden.convex.site" >> "$donef"
+  done < "$FILELIST"
+  keys="$(resume_keys "$donef" "https://halden.convex.site" | wc -l | tr -d ' ')"
+  enc_amp="$(urlencode "R&D & Tax.pdf")"
+  enc_pct="$(urlencode "100% claim %20.pdf")"
+  enc_uni="$(urlencode "café")"
+  enc_emo="$(urlencode "🚀")"
+  SKIPLIST=""
+  (expect "walked all 10" 10 "$SCAN_WALKED"
+   expect "all 10 candidates" 10 "$count"
+   expect "all 10 resume keys round-trip" 10 "$keys"
+   expect "urlencode ampersand" "R%26D%20%26%20Tax.pdf" "$enc_amp"
+   expect "urlencode percent" "100%25%20claim%20%2520.pdf" "$enc_pct"
+   expect "urlencode unicode" "caf%C3%A9" "$enc_uni"
+   expect "urlencode emoji" "%F0%9F%9A%80" "$enc_emo") | head -1
+}
+check "edge-names: collect_candidates, urlencode and resume_line handle spaces, quotes, apostrophes, ampersands, brackets, percent, unicode, emoji and leading dashes" case_edge_special_names
+
+# A tab or line break in a name cannot ride in the tab-separated lists, so the
+# fix lists such a file as a skip with a plain detail instead of dropping it.
+case_tab_in_filename_listed() {
+  local dir="$TMP/edge-tab/Applications" sub="$TMP/edge-tab/Applications/Halden Foods/2026 - Jul 31/Submitted"
+  local tab=$'\t' nl=$'\n'
+  mkdir -p "$sub"
+  printf 'tab bytes' > "$sub/report${tab}v1.pdf"
+  printf 'nl bytes' > "$sub/memo${nl}v2.pdf"
+  printf 'ok bytes' > "$sub/plain.pdf"
+  : > "$FILELIST"; SKIPLIST="$TMP/edge-tab-skips.tsv"; : > "$SKIPLIST"
+  collect_candidates "$dir" ""
+  local skips
+  skips="$(cat "$SKIPLIST")"; SKIPLIST=""
+  (expect "only the plain file is a candidate" "Halden Foods/2026 - Jul 31/Submitted/plain.pdf" "$(cut -f1 "$FILELIST")"
+   expect "walked all three" 3 "$SCAN_WALKED"
+   expect "two skips, one line each" 2 "$(printf '%s\n' "$skips" | wc -l | tr -d ' ')"
+   expect "tab name listed with a space" 1 "$(printf '%s\n' "$skips" | grep -c '^Halden Foods/2026 - Jul 31/Submitted/report v1\.pdf	-	unreadable	the name has a tab or a line break in it; rename it to send it$' | tr -d ' ')"
+   expect "line-break name listed with a space" 1 "$(printf '%s\n' "$skips" | grep -c '^Halden Foods/2026 - Jul 31/Submitted/memo v2\.pdf	-	unreadable	' | tr -d ' ')") | head -1
+}
+check "edge-names: a file name with a tab or a line break is listed as an unreadable skip, never silently dropped" case_tab_in_filename_listed
+
+case_bug_backslash_sha256() {
+  local dir="$TMP/edge-bs" f h
+  mkdir -p "$dir"
+  f="$dir/a\\b.pdf"
+  printf 'backslash bytes' > "$f"
+  h="$(sha256_of "$f")"
+  expect "64-hex sha256 for backslash filename" 64 "${#h}"
+}
+check "edge-names: sha256_of hashes a file whose name contains a backslash" case_bug_backslash_sha256
+
+case_bug_leading_dash_helpers() {
+  local dir="$TMP/edge-dash" h sz
+  mkdir -p "$dir"
+  printf 'dash bytes' > "$dir/-report.pdf"
+  h="$(cd "$dir" && sha256_of "-report.pdf")"
+  sz="$(cd "$dir" && file_size "-report.pdf" 2>/dev/null || true)"
+  (expect "sha256_of relative leading-dash path" 64 "${#h}"
+   expect "file_size relative leading-dash path" 10 "$sz") | head -1
+}
+check "edge-names: sha256_of and file_size handle relative paths starting with a leading dash" case_bug_leading_dash_helpers
+
+case_bug_excluded_folder_glob() {
+  local cwd="$TMP/edge-glob-cwd" hit
+  mkdir -p "$cwd"
+  : > "$cwd/archive"
+  hit="$(cd "$cwd" && excluded_folder_match "[a]rchive/2026 - Jul 31/PD.pdf" "archive")"
+  expect "bracketed folder not glob-expanded to archive" "" "$hit"
+}
+check "edge-names: find_excluded_folder does not glob-expand bracketed folder names against cwd" case_bug_excluded_folder_glob
+
+# --- edge-longpath: paths over 260 characters --------------------------------
+case_edge_long_path() {
+  local base="$TMP/edge-long/Applications"
+  local segA="Halden Foods Manufacturing International Group Corporation"
+  local segB="2026 - Jul 31 Fiscal Year Submission Package"
+  local segC="Submitted Technical Documentation And Supporting Workpapers"
+  local segD="Project 01 Automated Fermentation Control Subsystem Revisions"
+  local segE="Final Reviewed Deliverables Approved By Dana Whitlock"
+  local rel="$segA/$segB/$segC/$segD/$segE/01 HaldenFoods 2026-07-31 T0.DW.SO FermentationControl.pdf"
+  local full="$base/$rel"
+  mkdir -p "$(dirname "$full")"
+  printf 'long path bytes' > "$full"
+  : > "$FILELIST"
+  collect_candidates "$base" ""
+  local got_rel pref donef keys
+  got_rel="$(cut -f1 "$FILELIST")"
+  pref="$(root_prefix "$(dirname "$full")")"
+  donef="$TMP/edge-long-done.txt"
+  resume_line "$rel" 15 1767225600000 added "https://halden.convex.site" > "$donef"
+  keys="$(resume_keys "$donef" "https://halden.convex.site" | cut -f1)"
+  (expect "rel length > 260" 1 "$([ "${#rel}" -gt 260 ] && echo 1 || echo 0)"
+   expect "walked exact rel" "$rel" "$got_rel"
+   expect "root_prefix exact" "$segA/$segB/$segC/$segD/$segE/" "$pref"
+   expect "resume_keys exact" "$rel" "$keys") | head -1
+}
+check "edge-longpath: collect_candidates, root_prefix and resume_keys handle paths over 260 chars" case_edge_long_path
+
+# --- edge-midrun: 0-byte files and files disappearing or changing size mid-run
+case_edge_midrun_disappear_and_resize() {
+  local dir="$TMP/edge-midrun" out1="$TMP/edge-midrun-1.out" out2="$TMP/edge-midrun-2.out"
+  mkdir -p "$dir"
+  local f2="$dir/grow.txt"
+  printf 'short' > "$f2"
+  # Grow file before upload_bytes reads it
+  printf 'grown content after walk time' > "$f2"
+  local expected_hash expected_size
+  expected_hash="$(sha256_of "$f2")"
+  expected_size="$(file_size "$f2")"
+
+  # Custom stub curl returning a storageId
+  local tbin="$TMP/edge-midrun-bin" clog="$TMP/edge-midrun-curl.log"
+  mkdir -p "$tbin"; : > "$clog"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'hit\n' >> "$EDGE_MIDRUN_CLOG"
+[ -n "$out" ] && printf '{"storageId":"sid-mid-1"}' > "$out"
+echo 200
+STUB
+  chmod +x "$tbin/curl"
+
+  # Disappeared file -> unreadable, never calls curl
+  EDGE_MIDRUN_CLOG="$clog" PATH="$tbin:$PATH" upload_bytes "$dir/missing.pdf" "https://example.invalid/u/1" "application/pdf" "$out1"
+  local calls_missing
+  calls_missing="$(wc -l < "$clog" | tr -d ' ')"
+  # Resized file -> uploads and reports new size and matching hash
+  EDGE_MIDRUN_CLOG="$clog" PATH="$tbin:$PATH" upload_bytes "$f2" "https://example.invalid/u/2" "text/plain" "$out2"
+  local k1 k2 h2 s2 sid2
+  IFS=$'\t' read -r k1 _ _ _ < "$out1"
+  IFS=$'\t' read -r k2 h2 s2 sid2 < "$out2"
+  (expect "missing is unreadable" "unreadable" "$k1"
+   expect "missing never called curl" 0 "$calls_missing"
+   expect "resized ok" "ok" "$k2"
+   expect "resized hash matches new bytes" "$expected_hash" "$h2"
+   expect "resized size matches new bytes" "$expected_size" "$s2"
+   expect "storageId captured" "sid-mid-1" "$sid2") | head -1
+}
+check "edge-midrun: disappearing file reports unreadable without curl; resized file uploads new size and matching hash" case_edge_midrun_disappear_and_resize
+
+case_bug_midrun_truncated_to_zero() {
+  local dir="$TMP/edge-midzero" f="$TMP/edge-midzero/trunc.pdf" out="$TMP/edge-midzero/out.tsv"
+  local tbin="$TMP/edge-midzero/bin" clog="$TMP/edge-midzero/curl.log"
+  mkdir -p "$dir" "$tbin"; : > "$clog"
+  : > "$f"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'posted\n' >> "$EDGE_ZERO_CLOG"
+[ -n "$out" ] && printf '{"storageId":"sid-empty"}' > "$out"
+echo 200
+STUB
+  chmod +x "$tbin/curl"
+  EDGE_ZERO_CLOG="$clog" PATH="$tbin:$PATH" upload_bytes "$f" "https://example.invalid/u/z" "application/pdf" "$out"
+  local kind calls
+  IFS=$'\t' read -r kind _ _ _ < "$out"
+  calls="$(wc -l < "$clog" | tr -d ' ')"
+  (expect "0-byte file never posted to curl" 0 "$calls"
+   expect "kind is not ok" "empty" "$kind") | head -1
+}
+check "edge-midrun: upload_bytes skips a file truncated to 0 bytes mid-run instead of uploading 0 bytes" case_bug_midrun_truncated_to_zero
+
+case_bug_midrun_grew_past_limit() {
+  local dir="$TMP/edge-midbig" f="$TMP/edge-midbig/big.txt" out="$TMP/edge-midbig/out.tsv"
+  local tbin="$TMP/edge-midbig/bin" clog="$TMP/edge-midbig/curl.log"
+  mkdir -p "$dir" "$tbin"; : > "$clog"
+  # Create a sparse file larger than 15 MB (16 MB) quickly with dd
+  dd if=/dev/zero of="$f" bs=1048576 count=16 2>/dev/null
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'posted\n' >> "$EDGE_BIG_CLOG"
+[ -n "$out" ] && printf '{"storageId":"sid-big"}' > "$out"
+echo 200
+STUB
+  chmod +x "$tbin/curl"
+  EDGE_BIG_CLOG="$clog" PATH="$tbin:$PATH" upload_bytes "$f" "https://example.invalid/u/b" "text/plain" "$out"
+  local kind calls
+  IFS=$'\t' read -r kind _ _ _ < "$out"
+  calls="$(wc -l < "$clog" | tr -d ' ')"
+  rm -f "$f"
+  (expect "oversized file never posted to curl" 0 "$calls"
+   expect "kind is too_large" "too_large" "$kind") | head -1
+}
+check "edge-midrun: upload_bytes skips a file that grew past the size cap mid-run instead of uploading it" case_bug_midrun_grew_past_limit
+
+# --- edge-resume: corruption, different folder, CRLF, merged lines -----------
+case_edge_resume_corrupted_and_different_folder() {
+  local rf="$TMP/edge-res-done.txt" sf="$TMP/edge-res-skips.txt" srv="https://halden.convex.site"
+  {
+    resume_line "Halden Foods/2026/before.pdf" 10 100 added "$srv"
+    echo ""
+    echo "not json at all"
+    printf '%s\n' '{"path":"Halden Foods/2026/half.pdf","size":10'
+    printf '%s\n' '{"path":"Halden Foods/2026/badsize.pdf","size":"ten","mtime":100,"outcome":"added","server":"https://halden.convex.site"}'
+    printf '%s\n' '{"path":"Halden Foods/2026/pending.pdf","size":10,"mtime":100,"outcome":"pending","server":"https://halden.convex.site"}'
+    resume_line "Cedarline Systems/2025/other-folder.pdf" 55 550 here "$srv"
+    printf '%s' '{"path":"Halden Foods/2026/torn-eof.pdf","size":9'
+  } > "$rf"
+  {
+    printf '%s\n' '{"path":"Halden Foods/2026/a.png","reason":"file_type","server":"https://halden.convex.site"}'
+    echo ""
+    echo "corrupted line"
+    printf '%s\n' '{"path":"Halden Foods/2026/half.png","reason":"fi'
+    printf '%s\n' '{"path":"Cedarline Systems/2025/b.png","reason":"empty","server":"https://halden.convex.site"}'
+  } > "$sf"
+  local rkeys skeys
+  rkeys="$(resume_keys "$rf" "$srv")"
+  skeys="$(sent_skip_keys "$sf" "$srv")"
+  (expect "2 valid resume keys" 2 "$(printf '%s\n' "$rkeys" | wc -l | tr -d ' ')"
+   expect "before kept" 1 "$(printf '%s\n' "$rkeys" | grep -c '^Halden Foods/2026/before\.pdf	10	100$' | tr -d ' ')"
+   expect "other folder kept" 1 "$(printf '%s\n' "$rkeys" | grep -c '^Cedarline Systems/2025/other-folder\.pdf	55	550$' | tr -d ' ')"
+   expect "2 valid skip keys" 2 "$(printf '%s\n' "$skeys" | wc -l | tr -d ' ')"
+   expect "skip a kept" 1 "$(printf '%s\n' "$skeys" | grep -c '^Halden Foods/2026/a\.png	file_type$' | tr -d ' ')"
+   expect "skip b kept" 1 "$(printf '%s\n' "$skeys" | grep -c '^Cedarline Systems/2025/b\.png	empty$' | tr -d ' ')") | head -1
+}
+check "edge-resume: corrupted, truncated, empty and wrong-outcome lines in upload-done and skips-sent are ignored while keeping valid neighbors" case_edge_resume_corrupted_and_different_folder
+
+case_edge_resume_different_folder_skips() {
+  local work="$TMP/edge-diff-work" posts="$TMP/edge-diff-posts.log"
+  mkdir -p "$work"; : > "$posts"
+  WORK="$work"; APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-diff"
+  SKIPS_DONE="$work/skips-sent.txt"; : > "$SKIPS_DONE"
+  # Banhall answers {"recorded":N}; only that answer marks skips as sent.
+  api_post() { cat "$2" >> "$EDGE_DIFF_POSTS"; printf '{"recorded":1}' > "$3"; printf '200'; }
+  # Folder A skip
+  SKIPLIST="$work/skipsA.tsv"
+  printf 'Halden Foods/2026/a.png\t-\tfile_type\textension\n' > "$SKIPLIST"
+  SKIPS_SENT=0; EDGE_DIFF_POSTS="$posts" send_skips
+  # Folder B skip using same SKIPS_DONE
+  : > "$posts"
+  SKIPLIST="$work/skipsB.tsv"
+  printf 'Cedarline Systems/2025/b.png\t-\tfile_type\textension\n' > "$SKIPLIST"
+  SKIPS_SENT=0; EDGE_DIFF_POSTS="$posts" send_skips
+  local sentB
+  sentB="$(grep -c 'Cedarline Systems/2025/b.png' "$posts" | tr -d ' ')"
+  # Re-run Folder A: still remembered!
+  : > "$posts"
+  SKIPLIST="$work/skipsA.tsv"
+  SKIPS_SENT=0; EDGE_DIFF_POSTS="$posts" send_skips
+  local resentA
+  resentA="$(wc -l < "$posts" | tr -d ' ')"
+  SKIPLIST=""
+  (expect "Folder B skip sent" 1 "$sentB"
+   expect "Folder A skip still remembered (0 resent)" 0 "$resentA"
+   expect "both folders preserved in skips-sent" 2 "$(wc -l < "$SKIPS_DONE" | tr -d ' ')") | head -1
+}
+check "edge-resume: skips-sent from Folder A does not skip Folder B and preserves Folder A entries" case_edge_resume_different_folder_skips
+
+case_bug_resume_crlf() {
+  local rf="$TMP/edge-crlf-done.txt" sf="$TMP/edge-crlf-skips.txt" srv="https://halden.convex.site"
+  printf '{"path":"Halden Foods/2026/win.pdf","size":42,"mtime":1000,"outcome":"added","server":"%s"}\r\n' "$srv" > "$rf"
+  printf '{"path":"Halden Foods/2026/win.png","reason":"file_type","server":"%s"}\r\n' "$srv" > "$sf"
+  (expect "resume_keys reads CRLF" "Halden Foods/2026/win.pdf	42	1000" "$(resume_keys "$rf" "$srv")"
+   expect "sent_skip_keys reads CRLF" "Halden Foods/2026/win.png	file_type" "$(sent_skip_keys "$sf" "$srv")") | head -1
+}
+check "edge-resume: resume_keys and sent_skip_keys read CRLF lines written on Windows in a shared kit" case_bug_resume_crlf
+
+case_bug_resume_merged_line() {
+  local rf="$TMP/edge-merged-done.txt" sf="$TMP/edge-merged-skips.txt" srv="https://halden.convex.site"
+  printf '{"path":"Halden Foods/2026/unfinished.pdf","size":10,"mtime":20,"outcome":"added"{"path":"Halden Foods/2026/next.pdf","size":30,"mtime":40,"outcome":"added","server":"%s"}\n' "$srv" > "$rf"
+  printf '{"path":"Halden Foods/2026/unfinished.png","reason":"file_type"{"path":"Halden Foods/2026/next.png","reason":"empty","server":"%s"}\n' "$srv" > "$sf"
+  (expect "merged resume line rejected" "" "$(resume_keys "$rf" "$srv")"
+   expect "merged skips-sent line rejected" "" "$(sent_skip_keys "$sf" "$srv")") | head -1
+}
+check "edge-resume: resume_keys and sent_skip_keys reject a corrupted merged line where a crash omitted the newline" case_bug_resume_merged_line
+
+# --- edge-checkfirst: skipping files that are here without reading them ------
+case_edge_checkfirst_no_read() {
+  if [ "$(id -u)" = "0" ]; then
+    return 0
+  fi
+  local dir="$TMP/edge-cf" kit="$TMP/edge-cf/kit" apps="$TMP/edge-cf/Applications"
+  local sub="$TMP/edge-cf/Applications/Halden Foods/2026 - Jul 31/Submitted"
+  local cbin="$TMP/edge-cf/bin" clog="$TMP/edge-cf/curl.log"
+  mkdir -p "$kit" "$sub" "$cbin"; : > "$clog"
+  printf 'here bytes' > "$sub/already.pdf"
+  printf 'del bytes' > "$sub/deleted.pdf"
+  printf 'new bytes' > "$sub/brandnew.pdf"
+  chmod 000 "$sub/already.pdf" "$sub/deleted.pdf" "$sub/brandnew.pdf"
+  if [ -r "$sub/already.pdf" ]; then
+    chmod 644 "$sub/already.pdf" "$sub/deleted.pdf" "$sub/brandnew.pdf"
+    return 0
+  fi
+
+  cp "$UPLOADER" "$kit/banhall-uploader.sh"
+  printf '{\n  "url": "https://example.invalid",\n  "key": "%s",\n  "root": ""\n}\n' \
+    "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)" > "$kit/uploader-config.json"
+
+  cat > "$cbin/curl" <<'STUB'
+#!/bin/bash
+out=""; url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$EDGE_CF_LOG"
+case "$url" in
+  */ingestion/check)
+    printf '{"results":[{"path":"Halden Foods/2026 - Jul 31/Submitted/already.pdf","state":"here"},{"path":"Halden Foods/2026 - Jul 31/Submitted/deleted.pdf","state":"in_deleted"},{"path":"Halden Foods/2026 - Jul 31/Submitted/brandnew.pdf","state":"new"}]}' > "$out"
+    echo 200 ;;
+  */ingestion/upload-url)
+    printf '{"urls":["https://example.invalid/upload/1"]}' > "$out"
+    echo 200 ;;
+  */ingestion/skips)
+    printf '{"recorded":2}' > "$out"
+    echo 200 ;;
+  *)
+    printf '{}' > "$out"
+    echo 200 ;;
+esac
+STUB
+  chmod +x "$cbin/curl"
+
+  local run_out run_rc
+  run_out="$(printf 'y\n\n' | EDGE_CF_LOG="$clog" RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
+  run_rc=$?
+  chmod 644 "$sub/already.pdf" "$sub/deleted.pdf" "$sub/brandnew.pdf"
+  (expect "exit 0" 0 "$run_rc"
+   expect "already there 1" 1 "$(printf '%s' "$run_out" | grep -c 'Already there: 1' | tr -d ' ')"
+   expect "upload never called" 0 "$(grep -c '/upload/' "$clog" | tr -d ' ')"
+   expect "brandnew logged unreadable" 1 "$(grep -c 'brandnew\.pdf	unreadable' "$kit/upload-log.txt" | tr -d ' ')"
+   expect "already.pdf never logged unreadable" 0 "$(grep -c 'already\.pdf	unreadable' "$kit/upload-log.txt" | tr -d ' ')") | head -1
+}
+check "edge-checkfirst: chmod 000 files marked here or in_deleted are skipped without reading in full banhall-uploader.sh, while new reports unreadable" case_edge_checkfirst_no_read
+
+# --- edge-refusals: all 11 server refusal codes ------------------------------
+case_edge_all_11_refusals() {
+  local r bad=""
+  for r in type size junk empty path path_taken; do
+    is_lasting_refusal "$r" || bad="$bad +$r"
+  done
+  for r in missing not_this_batch in_use bytes_missing hash "" unknown_code; do
+    if is_lasting_refusal "$r"; then bad="$bad -$r"; fi
+  done
+  expect "all 11 codes classified" "" "$bad"
+}
+check "edge-refusals: all 6 lasting refusal codes pass is_lasting_refusal and all 5 transient codes plus unknown fail it" case_edge_all_11_refusals
+
+# --- edge-http: 401, 413, 429, 500, 503, 524, timeouts, non-JSON, JSON escapes
+case_edge_http_no_retry_codes() {
+  local tbin="$TMP/edge-http-nr-bin" clog="$TMP/edge-http-nr.log" req="$TMP/edge-http-nr.req" resp="$TMP/edge-http-nr.resp"
+  mkdir -p "$tbin"; printf '{}' > "$req"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+printf 'try\n' >> "$EDGE_HTTP_LOG"
+printf '%s' "$EDGE_HTTP_CODE"
+STUB
+  chmod +x "$tbin/curl"
+  APP_URL="https://example.invalid"; KEY="harness"
+  local code st tries bad=""
+  for code in 401 403 413 503; do
+    : > "$clog"
+    st="$(EDGE_HTTP_LOG="$clog" EDGE_HTTP_CODE="$code" RETRY_UNIT=0 PATH="$tbin:$PATH" api_post /ingestion/check "$req" "$resp")"
+    tries="$(wc -l < "$clog" | tr -d ' ')"
+    [ "$st" = "$code" ] && [ "$tries" = "1" ] || bad="$bad $code($st/$tries)"
+  done
+  expect "no retries on 401/403/413/503" "" "$bad"
+}
+check "edge-http: api_post does not retry 401, 403, 413 or 503 (1 attempt each)" case_edge_http_no_retry_codes
+
+case_edge_http_retry_and_recover() {
+  local tbin="$TMP/edge-http-r-bin" clog="$TMP/edge-http-r.log" req="$TMP/edge-http-r.req" resp="$TMP/edge-http-r.resp"
+  mkdir -p "$tbin"; printf '{}' > "$req"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+printf 'try\n' >> "$EDGE_HTTP_LOG"
+n="$(wc -l < "$EDGE_HTTP_LOG" | tr -d ' ')"
+if [ "$EDGE_HTTP_RECOVER" = "1" ] && [ "$n" -ge 3 ]; then
+  echo 200
+else
+  printf '%s' "$EDGE_HTTP_CODE"
+fi
+STUB
+  chmod +x "$tbin/curl"
+  APP_URL="https://example.invalid"; KEY="harness"
+  local code st tries bad=""
+  for code in 429 500 502 504 000; do
+    : > "$clog"
+    st="$(EDGE_HTTP_LOG="$clog" EDGE_HTTP_CODE="$code" EDGE_HTTP_RECOVER=1 RETRY_UNIT=0 PATH="$tbin:$PATH" api_post /ingestion/check "$req" "$resp")"
+    tries="$(wc -l < "$clog" | tr -d ' ')"
+    [ "$st" = "200" ] && [ "$tries" = "3" ] || bad="$bad rec:$code($st/$tries)"
+    : > "$clog"
+    st="$(EDGE_HTTP_LOG="$clog" EDGE_HTTP_CODE="$code" EDGE_HTTP_RECOVER=0 RETRY_UNIT=0 PATH="$tbin:$PATH" api_post /ingestion/check "$req" "$resp")"
+    tries="$(wc -l < "$clog" | tr -d ' ')"
+    [ "$st" = "$code" ] && [ "$tries" = "4" ] || bad="$bad perm:$code($st/$tries)"
+  done
+  expect "retry/recover on 429/500/502/504/000" "" "$bad"
+}
+check "edge-http: api_post retries 429, 500, 502, 504 and 000 (timeout) up to 4 attempts and recovers on attempt 3" case_edge_http_retry_and_recover
+
+case_edge_abort_kind() {
+  (expect "401" "key" "$(abort_kind 401)"
+   expect "403" "key" "$(abort_kind 403)"
+   expect "503" "unavailable" "$(abort_kind 503)"
+   expect "000" "network" "$(abort_kind 000)"
+   expect "413" "server" "$(abort_kind 413)"
+   expect "500" "server" "$(abort_kind 500)") | head -1
+}
+check "edge-http: abort_kind maps 401/403 to key, 503 to unavailable, 000 to network, and 413/500 to server" case_edge_abort_kind
+
+case_edge_non_json_replies() {
+  local html="$TMP/edge-html.txt" trunc="$TMP/edge-trunc.json" f="$TMP/edge-nonjson.pdf" out="$TMP/edge-nonjson.out"
+  local tbin="$TMP/edge-nonjson-bin"
+  mkdir -p "$tbin"
+  printf '<html><body>Sign in</body></html>' > "$html"
+  printf '{"results":[{"path":"Halden/2026/a.pdf","state":"here' > "$trunc"
+  printf 'bytes' > "$f"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] && printf '<html><body>Not JSON</body></html>' > "$out"
+echo 200
+STUB
+  chmod +x "$tbin/curl"
+  PATH="$tbin:$PATH" upload_bytes "$f" "https://example.invalid/upload/1" "application/pdf" "$out"
+  local kind
+  IFS=$'\t' read -r kind _ _ _ < "$out"
+  (expect "json_results on HTML is empty" "" "$(json_results state "$html")"
+   expect "json_urls on HTML is empty" "" "$(json_urls "$html")"
+   expect "json_results on truncated JSON is empty" "" "$(json_results state "$trunc")"
+   expect "upload_bytes on HTML 200 fails" "fail" "$kind") | head -1
+}
+check "edge-http: json_results, json_urls and upload_bytes handle non-JSON HTML 200 and truncated JSON safely" case_edge_non_json_replies
+
+case_bug_api_post_52x_retry() {
+  local tbin="$TMP/edge-52x-bin" clog="$TMP/edge-52x.log" req="$TMP/edge-52x.req" resp="$TMP/edge-52x.resp"
+  mkdir -p "$tbin"; printf '{}' > "$req"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+printf 'try\n' >> "$EDGE_52X_LOG"
+echo 524
+STUB
+  chmod +x "$tbin/curl"
+  APP_URL="https://example.invalid"; KEY="harness"
+  : > "$clog"
+  EDGE_52X_LOG="$clog" RETRY_UNIT=0 PATH="$tbin:$PATH" api_post /ingestion/check "$req" "$resp" >/dev/null
+  expect "524 retried 4 times like other non-503 5xx" 4 "$(wc -l < "$clog" | tr -d ' ')"
+}
+check "edge-http: api_post retries other 5xx errors like 524 (matching its comment 'a server error other than 503')" case_bug_api_post_52x_retry
+
+case_bug_curl_missing_timeout() {
+  local tbin="$TMP/edge-to-bin" clog="$TMP/edge-to.log" req="$TMP/edge-to.req" resp="$TMP/edge-to.resp" f="$TMP/edge-to.pdf" out="$TMP/edge-to.out"
+  mkdir -p "$tbin"; printf '{}' > "$req"; printf 'abc' > "$f"; : > "$clog"
+  cat > "$tbin/curl" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$EDGE_TO_LOG"
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] && printf '{}' > "$out"
+echo 200
+STUB
+  chmod +x "$tbin/curl"
+  APP_URL="https://example.invalid"; KEY="harness"
+  EDGE_TO_LOG="$clog" RETRY_UNIT=0 PATH="$tbin:$PATH" api_post /ingestion/check "$req" "$resp" >/dev/null
+  EDGE_TO_LOG="$clog" PATH="$tbin:$PATH" upload_bytes "$f" "https://example.invalid/u/1" "application/pdf" "$out"
+  local api_args up_args
+  api_args="$(sed -n 1p "$clog")"
+  up_args="$(sed -n 2p "$clog")"
+  (expect "api_post passes --max-time or -m" 1 "$(printf '%s' "$api_args" | grep -c -E '(^| )(--max-time|-m|--connect-timeout)( |$)' | tr -d ' ')"
+   expect "upload_bytes passes --max-time or -m" 1 "$(printf '%s' "$up_args" | grep -c -E '(^| )(--max-time|-m|--connect-timeout)( |$)' | tr -d ' ')") | head -1
+}
+check "edge-http: api_post and upload_bytes pass a curl timeout flag so a hung server cannot block forever" case_bug_curl_missing_timeout
+
+case_bug_send_skips_html_200() {
+  local work="$TMP/edge-skips-html"
+  mkdir -p "$work"
+  WORK="$work"; APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-html"
+  SKIPS_DONE="$work/skips-sent.txt"; rm -f "$SKIPS_DONE"
+  SKIPLIST="$work/skips.tsv"
+  printf 'Halden Foods/2026/scan.png\t-\tfile_type\textension\n' > "$SKIPLIST"
+  api_post() { printf '<html><body>Captive portal login</body></html>' > "$3"; printf '200'; }
+  SKIPS_SENT=0; send_skips
+  local recorded=0
+  [ ! -f "$SKIPS_DONE" ] || recorded="$(wc -l < "$SKIPS_DONE" | tr -d ' ')"
+  SKIPLIST=""
+  expect "HTML 200 must not mark skips as sent" 0 "$recorded"
+}
+check "edge-http: send_skips does not mark skips as sent when the server replies HTTP 200 with non-JSON HTML" case_bug_send_skips_html_200
+
+case_bug_send_skips_trunc_json() {
+  local work="$TMP/edge-skips-trunc" payload="$TMP/edge-skips-trunc/sent.json"
+  mkdir -p "$work"; : > "$payload"
+  WORK="$work"; APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-trunc"
+  SKIPS_DONE="$work/skips-sent.txt"; rm -f "$SKIPS_DONE"
+  SKIPLIST="$work/skips.tsv"
+  # 299 'a' chars followed by a quote: sed escapes '"' -> '\"' at bytes 300-301, substr(1,300) ends with '\'!
+  local detail
+  detail="$(awk 'BEGIN { for (i = 0; i < 299; i++) printf "a"; printf "\"tail" }')"
+  printf 'Halden Foods/2026/a.pdf\t10\trefused\t%s\n' "$detail" > "$SKIPLIST"
+  api_post() { cp "$2" "$EDGE_TRUNC_OUT"; printf '{"recorded":1}' > "$3"; printf '200'; }
+  SKIPS_SENT=0; EDGE_TRUNC_OUT="$payload" send_skips
+  SKIPLIST=""
+  local valid=0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$payload" 2>/dev/null && valid=1
+  else
+    # Check that detail does not end with an odd number of backslashes before "
+    grep -q 'a\\"}' "$payload" || valid=1
+  fi
+  expect "send_skips emits valid JSON after 300-char detail truncation" 1 "$valid"
+}
+check "edge-http: send_skips produces valid JSON when a detail containing quotes is truncated at 300 chars" case_bug_send_skips_trunc_json
+
+case_bug_json_unicode_escape() {
+  local ujson="$TMP/edge-u-urls.json" rjson="$TMP/edge-u-res.json"
+  printf '{"urls":["https://storage.example/upload?sig=1\\u0026exp=2"]}' > "$ujson"
+  printf '{"results":[{"path":"Halden \\u0026 Co/2026/a.pdf","state":"here"}]}' > "$rjson"
+  (expect "json_urls decodes \\u0026" "https://storage.example/upload?sig=1&exp=2" "$(json_urls "$ujson")"
+   expect "json_results decodes \\u0026" "$(printf 'Halden & Co/2026/a.pdf\there')" "$(json_results state "$rjson")") | head -1
+}
+check "edge-http: json_urls and json_results decode standard JSON \\uXXXX escapes such as \\u0026" case_bug_json_unicode_escape
+
+# --- edge-limits: batch/count caps and >10,000 list splitting ----------------
+case_edge_split_a4_wiring() {
+  local total with_a4
+  total="$(grep -v '^[[:space:]]*#' "$UPLOADER" | grep -c -E '(^|[[:space:]])split[[:space:]]+-' | tr -d ' ')"
+  with_a4="$(grep -v '^[[:space:]]*#' "$UPLOADER" | grep -c -E '(^|[[:space:]])split[[:space:]]+-a[[:space:]]+4[[:space:]]' | tr -d ' ')"
+  (expect "at least 3 split calls" 1 "$([ "$total" -ge 3 ] && echo 1 || echo 0)"
+   expect "every split call uses -a 4" "$total" "$with_a4") | head -1
+}
+check "edge-limits: every split call in banhall-uploader.sh uses -a 4 so suffixes never run out past 16,900 files" case_edge_split_a4_wiring
+
+case_edge_split_20k_suffixes() {
+  local dir="$TMP/edge-split20k" src="$TMP/edge-split20k/rows.tsv"
+  mkdir -p "$dir"
+  awk 'BEGIN { for (i = 1; i <= 20000; i++) printf "Company %d/2026/f%d.pdf\t/tmp/f%d.pdf\t10\t1000\n", i % 344, i, i }' > "$src"
+  split -a 4 -l 25 "$src" "$dir/part."
+  local parts lines
+  parts="$(ls "$dir"/part.* | wc -l | tr -d ' ')"
+  lines="$(cat "$dir"/part.* | wc -l | tr -d ' ')"
+  rm -f "$dir"/part.*
+  (expect "800 chunks of 25 (past 26*26=676)" 800 "$parts"
+   expect "all 20000 lines preserved" 20000 "$lines") | head -1
+}
+check "edge-limits: split -a 4 -l 25 handles 20,000 lines (800 chunks, past 676) without exhausting suffixes" case_edge_split_20k_suffixes
+
+case_edge_send_skips_10005() {
+  local work="$TMP/edge-skips10k" counts="$TMP/edge-skips10k/counts.log"
+  mkdir -p "$work"; : > "$counts"
+  WORK="$work"; APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-10k"
+  SKIPS_DONE="$work/skips-sent.txt"; rm -f "$SKIPS_DONE"
+  SKIPLIST="$work/skips.tsv"
+  awk 'BEGIN { for (i = 1; i <= 10005; i++) printf "Company %d/2026/scan-%d.png\t-\tfile_type\textension\n", i % 200, i }' > "$SKIPLIST"
+  api_post() {
+    local c
+    c="$(grep -o '"reason":' "$2" | wc -l | tr -d ' ')"
+    printf '%s\n' "$c" >> "$EDGE_10K_COUNTS"
+    printf '{"recorded":%s}' "$c" > "$3"
+    printf '200'
+  }
+  SKIPS_SENT=0; EDGE_10K_COUNTS="$counts" send_skips
+  local posts maxc totalc
+  posts="$(wc -l < "$counts" | tr -d ' ')"
+  maxc="$(sort -n "$counts" | tail -1)"
+  totalc="$(awk '{ s += $1 } END { print s + 0 }' "$counts")"
+  SKIPLIST=""
+  (expect "51 batches (50x200 + 5)" 51 "$posts"
+   expect "max batch <= 200" 200 "$maxc"
+   expect "all 10005 sent" 10005 "$totalc"
+   expect "all 10005 remembered" 10005 "$(wc -l < "$SKIPS_DONE" | tr -d ' ')") | head -1
+}
+check "edge-limits: send_skips splits 10,005 skips into 51 posts of at most 200 rows each" case_edge_send_skips_10005
+
+# --- edge-twice: sequential idempotency --------------------------------------
+case_edge_twice_sequential_skips() {
+  local work="$TMP/edge-twice-seq" posts="$TMP/edge-twice-seq/posts.log"
+  mkdir -p "$work"; : > "$posts"
+  WORK="$work"; APP_URL="https://halden.convex.site"; BATCH_KEY="uploader-seq"
+  SKIPS_DONE="$work/skips-sent.txt"; rm -f "$SKIPS_DONE"
+  SKIPLIST="$work/skips.tsv"
+  printf 'Halden Foods/2026/a.png\t-\tfile_type\textension\nHalden Foods/2026/b.pdf\t0\tempty\t\n' > "$SKIPLIST"
+  api_post() { cat "$2" >> "$EDGE_TWICE_POSTS"; printf '{"recorded":2}' > "$3"; printf '200'; }
+  SKIPS_SENT=0; EDGE_TWICE_POSTS="$posts" send_skips
+  local p1
+  p1="$(wc -l < "$posts" | tr -d ' ')"
+  : > "$posts"
+  SKIPS_SENT=0; EDGE_TWICE_POSTS="$posts" send_skips
+  local p2
+  p2="$(wc -l < "$posts" | tr -d ' ')"
+  SKIPLIST=""
+  (expect "first run posted once" 1 "$p1"
+   expect "second run posted zero times" 0 "$p2") | head -1
+}
+check "edge-twice: running send_skips twice sends remembered walk skips only once" case_edge_twice_sequential_skips
+
+# --- edge-scale20k: 20,000-row pipeline and per-file fork check --------------
+case_edge_scale_20k_pipeline() {
+  local dir="$TMP/edge-20k-pipe"
+  mkdir -p "$dir"
+  local t0=$SECONDS
+  awk 'BEGIN { for (i = 0; i < 20000; i++) printf "Company %d/2026 - Jul 31/Submitted/doc-%d.pdf\t/tmp/f%d.pdf\t1024\t1767225600000\n", i % 344, i, i }' > "$dir/meta.tsv"
+  local labels_n
+  labels_n="$(cut -f1 "$dir/meta.tsv" | label_summary | wc -l | tr -d ' ')"
+  awk -F'\t' '{ printf "{\"path\":\"%s\",\"size\":%s,\"mtime\":%s,\"outcome\":\"added\",\"server\":\"https://halden.convex.site\"}\n", $1, $3, $4 }' "$dir/meta.tsv" > "$dir/done.txt"
+  local rkeys_n
+  rkeys_n="$(resume_keys "$dir/done.txt" "https://halden.convex.site" | wc -l | tr -d ' ')"
+  awk -F'\t' '{ printf "%s\there\n", $1 }' "$dir/meta.tsv" > "$dir/ans.tsv"
+  local joined_n
+  joined_n="$(join_answers "$dir/ans.tsv" "$dir/meta.tsv" | wc -l | tr -d ' ')"
+  local elapsed=$((SECONDS - t0))
+  (expect "labels capped at 6 lines" 6 "$labels_n"
+   expect "20000 resume keys parsed" 20000 "$rkeys_n"
+   expect "20000 answers joined" 20000 "$joined_n"
+   expect "completed under 15s (got ${elapsed}s)" 1 "$([ "$elapsed" -lt 15 ] && echo 1 || echo 0)") | head -1
+}
+check "edge-scale20k: 20,000-row label_summary, resume_keys and join_answers finish quickly without quadratic blowup" case_edge_scale_20k_pipeline
+
+case_bug_collect_candidates_forks_tr() {
+  local dir="$TMP/edge-forks/Applications" sub="$TMP/edge-forks/Applications/Halden Foods/2026 - Jul 31/Submitted"
+  local tbin="$TMP/edge-forks/bin" trlog="$TMP/edge-forks/tr.log" real_tr i
+  mkdir -p "$sub" "$tbin"; : > "$trlog"
+  real_tr="$(command -v tr)"
+  i=1
+  while [ "$i" -le 20 ]; do
+    printf 'x' > "$sub/doc-$i.pdf"
+    i=$((i + 1))
+  done
+  cat > "$tbin/tr" <<STUB
+#!/bin/bash
+printf 'tr\n' >> "$trlog"
+exec "$real_tr" "\$@"
+STUB
+  chmod +x "$tbin/tr"
+  : > "$FILELIST"
+  PATH="$tbin:$PATH" collect_candidates "$dir" ""
+  local tr_calls
+  tr_calls="$(wc -l < "$trlog" | tr -d ' ')"
+  # At most 1 tr call (for wc -l cleanup on line 410), never O(N) per-file forks!
+  expect "tr forks not O(N) per file (got $tr_calls for 20 files)" 1 "$([ "$tr_calls" -le 2 ] && echo 1 || echo 0)"
+}
+check "edge-scale20k: collect_candidates avoids spawning external tr processes per file during a walk" case_bug_collect_candidates_forks_tr
+
+# ============================================================================
+# Fix round 2: folders the walk cannot open, reads that hang, the resume log
+# and the one-run lock
+# ============================================================================
+
+# --- F4: a folder the walk cannot open is listed, never lost -----------------
+case_walk_errors_listed() {
+  local dir="$TMP/walk-err/Applications" year="$TMP/walk-err/Applications/Halden Foods/2026 - Jul 31"
+  mkdir -p "$year/Locked"
+  printf 'pd' > "$year/PD final.pdf"
+  printf 'hidden' > "$year/Locked/hidden.pdf"
+  chmod 000 "$year/Locked"
+  if [ -r "$year/Locked" ]; then chmod 755 "$year/Locked"; return 0; fi
+  : > "$FILELIST"; SKIPLIST="$TMP/walk-err-skips.tsv"; : > "$SKIPLIST"; WALK_ERRORS=0
+  collect_candidates "$dir" ""
+  chmod 755 "$year/Locked"
+  local skips="$(cat "$SKIPLIST")"; SKIPLIST=""
+  (expect "one access error" 1 "$SCAN_ERRORS"
+   expect "counted for the run" 1 "$WALK_ERRORS"
+   expect "the open file is a candidate" "Halden Foods/2026 - Jul 31/PD final.pdf" "$(cut -f1 "$FILELIST")"
+   expect "the folder is a skip" "Halden Foods/2026 - Jul 31/Locked	-	unreadable	folder could not be opened (Permission denied)" "$skips") | head -1
+}
+check "walk-errors: a folder find cannot open is listed as an unreadable skip and counted" case_walk_errors_listed
+
+case_walk_error_lines() {
+  local got
+  got="$(printf '%s\n' \
+    "find: /Users/dana/Applications/Halden Foods/Locked: Permission denied" \
+    "find: '/Users/dana/Applications/Cedarline Systems/Deep': File name too long" \
+    "find: ‘/Users/dana/Applications/Northgate Labs/Old’: Permission denied" \
+    "find: /Volumes/Other/thing: Input/output error" | walk_error_skips "/Users/dana/Applications/" "Pre/")"
+  (expect "mac line" "Pre/Halden Foods/Locked	-	unreadable	folder could not be opened (Permission denied)" "$(printf '%s\n' "$got" | sed -n 1p)"
+   expect "linux quotes" "Pre/Cedarline Systems/Deep	-	unreadable	folder could not be opened (File name too long)" "$(printf '%s\n' "$got" | sed -n 2p)"
+   expect "linux curly quotes" "Pre/Northgate Labs/Old	-	unreadable	folder could not be opened (Permission denied)" "$(printf '%s\n' "$got" | sed -n 3p)"
+   expect "outside the root keeps its path" "/Volumes/Other/thing	-	unreadable	folder could not be opened (Input/output error)" "$(printf '%s\n' "$got" | sed -n 4p)") | head -1
+}
+check "walk-errors: find's error lines (Mac and Linux shapes) become skip lines relative to the root" case_walk_error_lines
+
+case_walk_errors_full_run() {
+  [ "$(id -u)" != "0" ] || return 0
+  local base="$TMP/walk-err-run" kit="$TMP/walk-err-run/kit" apps="$TMP/walk-err-run/Applications"
+  local year="$TMP/walk-err-run/Applications/Halden Foods/2026 - Jul 31" cbin="$TMP/walk-err-run/bin"
+  mkdir -p "$kit" "$year/Locked" "$cbin"
+  printf 'pd bytes' > "$year/PD final.pdf"
+  printf 'hidden' > "$year/Locked/hidden.pdf"
+  chmod 000 "$year/Locked"
+  if [ -r "$year/Locked" ]; then chmod 755 "$year/Locked"; return 0; fi
+  cp "$UPLOADER" "$kit/banhall-uploader.sh"
+  printf '{\n  "url": "https://example.invalid",\n  "key": "%s",\n  "root": ""\n}\n' \
+    "$(printf 'k%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)" > "$kit/uploader-config.json"
+  cat > "$cbin/curl" <<'STUB'
+#!/bin/bash
+out=""; url=""; data=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --data-binary) data="$2"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  */ingestion/check) printf '{"results":[{"path":"Halden Foods/2026 - Jul 31/PD final.pdf","state":"new"}]}' > "$out" ;;
+  */ingestion/upload-url) printf '{"urls":["https://example.invalid/upload/1"]}' > "$out" ;;
+  */upload/*) printf '{"storageId":"sid-1"}' > "$out" ;;
+  */ingestion/stage) printf '{"results":[{"path":"Halden Foods/2026 - Jul 31/PD final.pdf","outcome":"staged"}]}' > "$out" ;;
+  */ingestion/skips) cat "${data#@}" >> "$WALK_RUN_SKIPS"; printf '{"recorded":1}' > "$out" ;;
+  *) printf '{}' > "$out" ;;
+esac
+echo 200
+STUB
+  chmod +x "$cbin/curl"
+  local out rc
+  out="$(printf 'y\n\n' | WALK_RUN_SKIPS="$base/skips.json" RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
+  rc=$?
+  chmod 755 "$year/Locked"
+  (expect "exit 0" 0 "$rc"
+   expect "warned before the question" 1 "$(printf '%s' "$out" | grep -c '1 folder(s) or file(s) could not be opened' | tr -d ' ')"
+   expect "count in the summary" 1 "$(printf '%s' "$out" | grep -c 'Folders or files that could not be opened: 1' | tr -d ' ')"
+   expect "csv row" 1 "$(grep -c '^"Halden Foods/2026 - Jul 31/Locked",,"Could not be read on this computer",unreadable,' "$kit/skipped-files.csv" | tr -d ' ')"
+   expect "sent to Banhall" 1 "$(grep -o '"path":"Halden Foods/2026 - Jul 31/Locked","reason":"unreadable"' "$base/skips.json" | wc -l | tr -d ' ')"
+   expect "the open file was added" 1 "$(printf '%s' "$out" | grep -c 'Added: 1' | tr -d ' ')") | head -1
+}
+check "walk-errors full run: the locked folder is in skipped-files.csv and Banhall's skips, with a one-line count" case_walk_errors_full_run
+
+# --- F11: a read that hangs is listed as read_failed and the run moves on ----
+case_with_time_limit() {
+  local t0=$SECONDS rc_slow rc_ok rc_false out
+  with_time_limit 1 sleep 30; rc_slow=$?
+  local slow_secs=$((SECONDS - t0))
+  with_time_limit 5 true; rc_ok=$?
+  with_time_limit 5 false; rc_false=$?
+  out="$(with_time_limit 5 printf 'kept')"
+  (expect "out of time is 124" 124 "$rc_slow"
+   expect "stopped within 5 s (got ${slow_secs}s)" 1 "$([ "$slow_secs" -le 5 ] && echo 1 || echo 0)"
+   expect "in time keeps 0" 0 "$rc_ok"
+   expect "in time keeps 1" 1 "$rc_false"
+   expect "output passes through" "kept" "$out") | head -1
+}
+check "read-limit: with_time_limit stops a command that runs too long and keeps the status of one that does not" case_with_time_limit
+
+case_upload_bytes_read_limit() {
+  local dir="$TMP/read-limit" f="$TMP/read-limit/stuck.pdf" out="$TMP/read-limit/out.tsv"
+  local tbin="$TMP/read-limit/bin" clog="$TMP/read-limit/curl.log"
+  mkdir -p "$dir" "$tbin"; : > "$clog"
+  printf 'bytes' > "$f"
+  printf '#!/bin/bash\nprintf "called\\n" >> "%s"\necho 200\n' "$clog" > "$tbin/curl"; chmod +x "$tbin/curl"
+  # A hash that never finishes stands in for a OneDrive read that hangs.
+  sha256_of() { sleep 30; }
+  local t0=$SECONDS kind detail
+  READ_LIMIT_SEC=1 PATH="$tbin:$PATH" upload_bytes "$f" "https://example.invalid/u/1" "application/pdf" "$out"
+  local secs=$((SECONDS - t0))
+  IFS=$'\t' read -r kind _ _ detail < "$out"
+  (expect "kind" "read_failed" "$kind"
+   expect "detail" "reading it took over 1 seconds (is OneDrive paused or offline?)" "$detail"
+   expect "never uploaded" 0 "$(wc -l < "$clog" | tr -d ' ')"
+   expect "moved on within 5 s (got ${secs}s)" 1 "$([ "$secs" -le 5 ] && echo 1 || echo 0)") | head -1
+}
+check "read-limit: upload_bytes lists a read that hangs as read_failed without uploading it" case_upload_bytes_read_limit
+
+case_stall_wiring() {
+  (expect "read_failed counts a stall" 1 "$(grep -c '\[ "\$kind" != "read_failed" \] || STALLS=\$((STALLS + 1))' "$UPLOADER" | tr -d ' ')"
+   expect "a read resets it" 1 "$(grep -c '^            STALLS=0$' "$UPLOADER" | tr -d ' ')"
+   expect "the run stops as stalled" 1 "$(grep -c 'abort_run stalled ' "$UPLOADER" | tr -d ' ')"
+   expect "abort_run explains it" 1 "$(grep -c 'OneDrive stopped giving the files' "$UPLOADER" | tr -d ' ')") | head -1
+}
+check "read-limit: reads that keep running out of time stop the run as stalled" case_stall_wiring
+
+# --- F6: the resume log skips a file only while its size and date match -----
+case_drop_resumed() {
+  local dir="$TMP/drop-resumed" srv="https://halden.convex.site"
+  mkdir -p "$dir"
+  {
+    resume_line 'Northgate Labs/2026/PD "final".pdf' 100 5000 added "$srv"
+    resume_line "Northgate Labs/2026/notes.txt" 20 6000 here "$srv"
+    resume_line "Northgate Labs/2026/memo.docx" 30 7000 added "$srv"
+  } > "$dir/done.txt"
+  printf '%s\t%s\t%s\t%s\n' \
+    'Northgate Labs/2026/PD "final".pdf' '/x/PD "final".pdf' 100 5000 \
+    "Northgate Labs/2026/notes.txt" "/x/notes.txt" 20 6999 \
+    "Northgate Labs/2026/memo.docx" "/x/memo.docx" 31 7000 \
+    "Northgate Labs/2026/new.pdf" "/x/new.pdf" 5 1 > "$dir/meta.tsv"
+  resume_keys "$dir/done.txt" "$srv" > "$dir/keys.tsv"
+  local kept
+  kept="$(drop_resumed "$dir/keys.tsv" "$dir/meta.tsv" "$dir/n.txt" | cut -f1 | tr '\n' '|')"
+  (expect "same size and date skipped; a new date, a new size and a new file asked about" \
+     "Northgate Labs/2026/notes.txt|Northgate Labs/2026/memo.docx|Northgate Labs/2026/new.pdf|" "$kept"
+   expect "one dropped" 1 "$(cat "$dir/n.txt")") | head -1
+}
+check "resume: a logged file is skipped only while its size and date match; a changed one goes to the check again" case_drop_resumed
+
+# --- G-D2: the one-run lock ----------------------------------------------------
+case_run_lock() {
+  local dir="$TMP/run-lock" lock="$TMP/run-lock/.uploader-running" fake pid r1 r2 r3 r4
+  mkdir -p "$dir"; rm -rf "$lock"
+  take_run_lock "$lock"; r1=$?
+  local mine="$(cat "$lock/pid")"
+  release_run_lock "$lock"
+  # Another uploader is running: busy.
+  fake="$dir/banhall-uploader-fake.sh"; printf 'sleep 30 & wait $!\n' > "$fake"
+  # Output to /dev/null: a child left holding this check's output would make
+  # the harness wait for it.
+  /bin/bash "$fake" >/dev/null 2>&1 & pid=$!
+  mkdir -p "$lock"; printf '%s\n' "$pid" > "$lock/pid"
+  take_run_lock "$lock"; r2=$?
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  # Left behind by a run that was killed: taken over.
+  take_run_lock "$lock"; r3=$?
+  local after="$(cat "$lock/pid")"
+  release_run_lock "$lock"
+  # The id now belongs to a process that is not an uploader: taken over.
+  sleep 30 >/dev/null 2>&1 & pid=$!
+  mkdir -p "$lock"; printf '%s\n' "$pid" > "$lock/pid"
+  take_run_lock "$lock"; r4=$?
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  release_run_lock "$lock"
+  (expect "first run takes it" 0 "$r1"
+   expect "with its own id" "$$" "$mine"
+   expect "busy while another uploader runs" 1 "$r2"
+   expect "a dead run's lock is taken over" 0 "$r3"
+   expect "and rewritten" "$$" "$after"
+   expect "a reused id is taken over" 0 "$r4"
+   expect "released" 0 "$([ -d "$lock" ] && echo 1 || echo 0)") | head -1
+}
+check "run-lock: busy while another uploader runs, taken over from a dead or unrelated process, released at the end" case_run_lock
+
+fi
 
 echo ""
 echo "$pass passed, $fail failed"

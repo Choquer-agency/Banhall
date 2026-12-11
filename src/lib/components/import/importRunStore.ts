@@ -8,6 +8,10 @@
  * line offers to carry on; files already done are known by path, size and
  * last change and are never read again. One run is kept at a time.
  *
+ * Files are kept by that same key (fileKey), not by path alone: two
+ * different files can end up with one path (a pick's paths are planned), and
+ * one finishing must never wipe out the other one's state.
+ *
  * Storage sits behind RunStore so tests use the in-memory one.
  */
 import type { ImportSkipReason } from "./importContract";
@@ -50,7 +54,7 @@ export interface RunStore {
   load(): Promise<{ run: SavedRun; files: SavedFile[] } | null>;
   /** Starts a run, replacing any kept one. */
   begin(run: SavedRun, files: readonly SavedFile[]): Promise<void>;
-  /** Saves the run's details and these files (by path). */
+  /** Saves the run's details and these files (by fileKey). */
   update(run: Partial<SavedRun>, files: readonly SavedFile[]): Promise<void>;
   clear(): Promise<void>;
 }
@@ -84,13 +88,13 @@ export class MemoryRunStore implements RunStore {
 
   async begin(run: SavedRun, files: readonly SavedFile[]) {
     this.run = { ...run };
-    this.files = new Map(files.map((file) => [file.path, { ...file }]));
+    this.files = new Map(files.map((file) => [fileKey(file), { ...file }]));
   }
 
   async update(run: Partial<SavedRun>, files: readonly SavedFile[]) {
     if (!this.run) return;
     this.run = { ...this.run, ...run };
-    for (const file of files) this.files.set(file.path, { ...file });
+    for (const file of files) this.files.set(fileKey(file), { ...file });
   }
 
   async clear() {
@@ -102,9 +106,12 @@ export class MemoryRunStore implements RunStore {
 // ─── IndexedDB ──────────────────────────────────────────────────────────────
 
 const DB_NAME = "banhall-import-runs";
-const DB_VERSION = 1;
+/** 2: files kept by fileKey in their own store (1 kept them by path in "files"). */
+const DB_VERSION = 2;
 const RUNS = "runs";
-const FILES = "files";
+const FILES = "runFiles";
+/** Version 1's files, kept by path: dropped on upgrade, with the run they belonged to. */
+const LEGACY_FILES = "files";
 const CURRENT = "current";
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
@@ -126,18 +133,36 @@ function done(tx: IDBTransaction): Promise<void> {
 export class IndexedDbRunStore implements RunStore {
   #db: Promise<IDBDatabase> | null = null;
 
+  /** The open database. A failed open is not kept: the next call tries again (a passing lock, a busy disk). */
   #open(): Promise<IDBDatabase> {
-    this.#db ??= new Promise((resolve, reject) => {
+    if (this.#db) return this.#db;
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       const open = indexedDB.open(DB_NAME, DB_VERSION);
       open.onupgradeneeded = () => {
         const db = open.result;
+        if (db.objectStoreNames.contains(LEGACY_FILES)) {
+          db.deleteObjectStore(LEGACY_FILES);
+          open.transaction?.objectStore(RUNS).clear();
+        }
         if (!db.objectStoreNames.contains(RUNS)) db.createObjectStore(RUNS);
-        if (!db.objectStoreNames.contains(FILES)) db.createObjectStore(FILES, { keyPath: "path" });
+        if (!db.objectStoreNames.contains(FILES)) db.createObjectStore(FILES);
       };
-      open.onsuccess = () => resolve(open.result);
+      open.onsuccess = () => {
+        const db = open.result;
+        // A newer page in another tab upgrades the store: let it, and open again next time.
+        db.onversionchange = () => {
+          db.close();
+          if (this.#db === opening) this.#db = null;
+        };
+        resolve(db);
+      };
       open.onerror = () => reject(open.error);
     });
-    return this.#db;
+    this.#db = opening;
+    opening.catch(() => {
+      if (this.#db === opening) this.#db = null;
+    });
+    return opening;
   }
 
   async load() {
@@ -160,7 +185,7 @@ export class IndexedDbRunStore implements RunStore {
       tx.objectStore(FILES).clear();
       tx.objectStore(RUNS).put(run, CURRENT);
       const store = tx.objectStore(FILES);
-      for (const file of files) store.put(file);
+      for (const file of files) store.put(file, fileKey(file));
       await done(tx);
     } catch {
       // Kept nowhere: the run still goes ahead, it just cannot carry on later.
@@ -179,7 +204,7 @@ export class IndexedDbRunStore implements RunStore {
       }
       runs.put({ ...before, ...run }, CURRENT);
       const store = tx.objectStore(FILES);
-      for (const file of files) store.put(file);
+      for (const file of files) store.put(file, fileKey(file));
       await done(tx);
     } catch {
       // As begin.

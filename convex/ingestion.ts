@@ -6441,18 +6441,35 @@ async function upsertDiscovered(
   return existing._id;
 }
 
+/** Named uploader runs looked past for an open unnamed batch. */
+const UPLOADER_OPEN_BATCHES_READ = 50;
+
 /**
  * The open batch of the client uploader, or a new one: the uploader sends
  * no person and no batch (scripts/client-uploader is unchanged), so files
  * that arrive within UPLOADER_BATCH_GAP_MS of the last one are one batch.
  */
 async function uploaderBatch(ctx: MutationCtx, now: number): Promise<Id<"importBatches">> {
-  const last = await ctx.db
+  // Only a batch with no run id is an open quiet-gap batch: a run that names
+  // itself (batchKey) never takes in an unnamed upload, and never cuts off
+  // an unnamed run that is still sending. Looked at newest first, within
+  // the gap only.
+  const recent = ctx.db
     .query("importBatches")
-    .withIndex("by_source_and_lastFileAt", (q) => q.eq("source", "uploader"))
-    .order("desc")
-    .first();
-  if (last && now - last.lastFileAt <= UPLOADER_BATCH_GAP_MS) return last._id;
+    .withIndex("by_source_and_lastFileAt", (q) =>
+      q.eq("source", "uploader").gte("lastFileAt", now - UPLOADER_BATCH_GAP_MS)
+    )
+    .order("desc");
+  let last: Doc<"importBatches"> | null = null;
+  let looked = 0;
+  for await (const batch of recent) {
+    if (batch.batchKey === undefined) {
+      last = batch;
+      break;
+    }
+    if (++looked >= UPLOADER_OPEN_BATCHES_READ) break;
+  }
+  if (last) return last._id;
   return await ctx.db.insert("importBatches", {
     source: "uploader",
     startedAt: now,
@@ -6757,8 +6774,18 @@ export const markItemFailed = internalMutation({
   },
 });
 
-/** Marks an in-flight file as not readable, with why; its batch counts it as done. */
-async function failRead(ctx: MutationCtx, item: Doc<"ingestionItems">, error: string) {
+/**
+ * Marks an in-flight file as not readable, with why; its batch counts it as
+ * done. `pairing` "now" recomputes its pair group in this mutation; "later"
+ * leaves it to the shared delayed recheck (schedulePairRecheck), for a
+ * caller that fails many files in one mutation.
+ */
+async function failRead(
+  ctx: MutationCtx,
+  item: Doc<"ingestionItems">,
+  error: string,
+  pairing: "now" | "later" = "now"
+) {
   const { after } = await patchItem(ctx, item, {
     ...(await finishBatchRead(ctx, item, true)),
     status: "failed",
@@ -6770,7 +6797,8 @@ async function failRead(ctx: MutationCtx, item: Doc<"ingestionItems">, error: st
   });
   // Failure changes the group's live membership: a failed lone PD must
   // surface the transcript's missing_pd gap, and vice versa.
-  await recomputeGroups(ctx, [after.pairGroupKey, item.pairGroupKey], ONE_ROW);
+  if (pairing === "later") await schedulePairRecheck(ctx, [after.pairGroupKey, item.pairGroupKey]);
+  else await recomputeGroups(ctx, [after.pairGroupKey, item.pairGroupKey], ONE_ROW);
 }
 
 // ─── Reads that stopped (2026-12-10, Import at real scale) ─────────────────
@@ -6803,6 +6831,13 @@ async function readStopped(ctx: MutationCtx, item: Doc<"ingestionItems">, now: n
  * The stuck-read sweep (crons.ts, every 15 minutes): a "fetched" file whose
  * read ended without a result is sent back to be read once, and failed
  * with READING_STOPPED the next time.
+ *
+ * Read limits: one run reads at most READ_SWEEP_ROWS "fetched" rows (they
+ * hold no text yet) and their read jobs, and fails at most READ_SWEEP_FIXES
+ * files. A failed file's pair group is rechecked later
+ * (schedulePairRecheck, two groups a run), never here: a group read takes
+ * up to 300 rows of about 10 KB, so 25 groups in one run could read about
+ * 75 MB, far past a mutation's 16 MiB read limit.
  */
 export const reapStuckReads = internalMutation({
   args: {},
@@ -6822,7 +6857,7 @@ export const reapStuckReads = internalMutation({
         await ctx.db.patch(item._id, { readRetriedAt: now, updatedAt: now });
         await scheduleRead(ctx, item._id, fixed * STAGED_PDF_SPACING_MS);
       } else {
-        await failRead(ctx, item, READING_STOPPED);
+        await failRead(ctx, item, READING_STOPPED, "later");
       }
     }
     if (fixed >= READ_SWEEP_FIXES) await ctx.scheduler.runAfter(0, internal.ingestion.reapStuckReads, {});
@@ -7001,7 +7036,9 @@ async function pageItemKey(ctx: MutationCtx, relPath: string, hash: string): Pro
       .query("ingestionItems")
       .withIndex("by_driveItemId", (q) => q.eq("driveItemId", key))
       .unique();
-    if (!row || row.contentHash === hash) return key;
+    // An approved row whose bytes changed to these ones is theirs too, as
+    // pageRowFor (and so importFilesHere) says: no second row for them.
+    if (!row || row.contentHash === hash || changedAfterApprovalTo(row, { hash, size: row.size })) return key;
   }
   return null;
 }
@@ -7170,7 +7207,14 @@ async function stageOne(ctx: MutationCtx, source: StageSource, file: StageFile, 
     if (source.via === "page" && meta._creationTime < source.batch.startedAt) return refused("not_this_batch");
     const claim = await uploadClaimFor(ctx, file.storageId);
     const claimedByOther = claim && (source.via === "uploader" || claim.userId !== source.admin);
-    if (claimedByOther || (await isStorageReferenced(ctx, file.storageId))) return refused("in_use");
+    if (claimedByOther || (await isStorageReferenced(ctx, file.storageId))) {
+      // A call sent again after its reply was lost: the row this path and
+      // these bytes map to already holds this upload, so the file is here.
+      // Not counted again: the first call counted it.
+      const held = await rowHoldingUpload(ctx, source, file.path, hash, file.storageId);
+      if (held) return { path: file.path, outcome: onDeletedTab(held) ? "in_deleted" : "already_here", itemId: held._id };
+      return refused("in_use");
+    }
     stored = meta;
     storageId = file.storageId;
     ownUpload = true;
@@ -7211,8 +7255,13 @@ async function stageOne(ctx: MutationCtx, source: StageSource, file: StageFile, 
     if (ownUpload) await ctx.storage.delete(storageId);
     return { path: file.path, outcome: "in_deleted", itemId: existing._id };
   }
+  // The page sending the same bytes again with no context (a second drop
+  // of a loose file) keeps the path the row was staged under, so the
+  // company and year an earlier drop gave are not lost.
+  const storedPath =
+    source.via === "page" && !file.context && existing && existing.contentHash === hash ? existing.path : effectivePath;
   const fields = {
-    ...uploadUpsertFields(effectivePath, stored.size, file.lastModifiedAt, hash),
+    ...uploadUpsertFields(storedPath, stored.size, file.lastModifiedAt, hash),
     driveItemId: key,
   };
   const readDelayMs = extensionOf(name) === "pdf" ? tally.pdfs * STAGED_PDF_SPACING_MS : 0;
@@ -7235,6 +7284,30 @@ async function stageOne(ctx: MutationCtx, source: StageSource, file: StageFile, 
   if (extensionOf(name) === "pdf") tally.pdfs += 1;
   tally.added += 1;
   return { path: file.path, outcome: "staged", itemId: id };
+}
+
+/**
+ * The row that a file with this path and these bytes is staged as, when it
+ * already holds this upload (a staging call sent again after its reply was
+ * lost), or null.
+ */
+async function rowHoldingUpload(
+  ctx: MutationCtx,
+  source: StageSource,
+  path: string,
+  hash: string,
+  storageId: Id<"_storage">
+): Promise<Doc<"ingestionItems"> | null> {
+  const relPath = sanitizeRelPath(path);
+  if (!relPath || !SHA256_HEX.test(hash)) return null;
+  const row =
+    source.via === "page"
+      ? await pageRowFor(ctx, relPath, hash)
+      : await ctx.db
+          .query("ingestionItems")
+          .withIndex("by_driveItemId", (q) => q.eq("driveItemId", `local:${relPath}`))
+          .unique();
+  return row && row.storageId === storageId && row.contentHash === hash ? row : null;
 }
 
 /**
@@ -7382,6 +7455,8 @@ export const stageUploaderFiles = internalMutation({
   },
   returns: v.array(stageOutcomeValidator),
   handler: async (ctx, args) => {
+    // Nothing to stage: no batch is made (like recordUploaderSkips).
+    if (args.files.length === 0) return [];
     const now = Date.now();
     const batchId = await uploaderRunBatch(ctx, args.batchKey, now);
     const tally: StageTally = { added: 0, alreadyHere: 0, pdfs: 0, groups: new Set() };
@@ -7494,7 +7569,10 @@ async function recordSkips(
       .withIndex("by_source_and_path", (q) => q.eq("source", batch.source).eq("path", path))
       .first();
     if (existing) {
-      await ctx.db.replace(existing._id, row);
+      // A new row, not a replace: lists run newest first by creation time,
+      // so a file left out again comes first again.
+      await ctx.db.delete(existing._id);
+      await ctx.db.insert("importSkips", row);
       if (existing.batchId !== batchId) {
         left.set(existing.batchId, (left.get(existing.batchId) ?? 0) + 1);
         joined += 1;

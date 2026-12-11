@@ -355,6 +355,48 @@ function Get-UploadCandidates([string]$root, [string[]]$allowedExt) {
     }
 }
 
+# The folders (and files) the walk could not open, as skip records {Path;
+# Size; Reason; Detail} with reason "unreadable", so none of them vanishes
+# from the run: a folder the account may not read, one OneDrive could not
+# list, or a path over 260 characters on Windows PowerShell 5.1. $errors are
+# Get-UploadCandidates' Errors; the path is made relative to $root and
+# prefixed like every other rel, or kept whole when it is not under $root.
+function Get-WalkErrorSkips($errors, [string]$root, [string]$prefix) {
+    $out = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $rootNorm = ("$root" -replace "\\", "/").TrimEnd("/")
+    foreach ($err in @($errors)) {
+        if ($null -eq $err) { continue }
+        $target = $null
+        try { $target = $err.TargetObject } catch { }
+        $path = ""
+        if ($target -is [IO.FileSystemInfo]) { $path = $target.FullName }
+        elseif ($target) { $path = "$target" }
+        $ex = $null
+        try { $ex = $err.Exception } catch { }
+        $msg = ""
+        if ($ex) { $msg = "$($ex.Message)" } else { $msg = "$err" }
+        if (-not $path -and $msg -match "'([^']+)'") { $path = $Matches[1] }
+        $why = "could not be opened"
+        if ($ex -is [IO.PathTooLongException] -or $msg -match '(?i)too long') {
+            $why = "the path is over 260 characters; shorten the folder names to send it"
+        } elseif ($ex -is [UnauthorizedAccessException] -or $msg -match '(?i)denied') {
+            $why = "access denied"
+        } elseif ($msg) {
+            $why = $msg
+        }
+        $rel = ($path -replace "\\", "/")
+        if ($rel -and $rel.StartsWith($rootNorm + "/", [StringComparison]::OrdinalIgnoreCase)) {
+            $rel = $prefix + $rel.Substring($rootNorm.Length + 1)
+        } elseif (-not $rel) {
+            $rel = $prefix + "(a folder under $root)"
+        }
+        if (-not $seen.Add($rel)) { continue }
+        $out.Add([pscustomobject]@{ Path = $rel; Size = $null; Reason = "unreadable"; Detail = "folder or file could not be opened: $why" })
+    }
+    return ,$out
+}
+
 # --- Import at scale: file rules ---------------------------------------------
 # One list for the whole kit. The server's list is INGEST_EXTENSIONS in
 # convex/lib/ingestionClassify.ts; the harness fails when the two drift.
@@ -650,6 +692,30 @@ function Select-SkipsForCompanies($skips, $keep) {
     return ,$out
 }
 
+# The one-run-at-a-time lock: $path opened for this process alone and kept
+# open. {Stream; Busy}: Busy when another copy holds it. The system lets the
+# lock go when the process ends, however it ends, so there is never a stale
+# one. A kit folder this account cannot write to gets no lock (Stream $null,
+# Busy $false) rather than no run. Keep the returned Stream referenced for
+# the whole run: a collected stream would let the lock go.
+function Open-RunLock([string]$path) {
+    try {
+        $stream = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            $stream.SetLength(0)
+            $bytes = [Text.Encoding]::ASCII.GetBytes("$PID")
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+        } catch { }
+        return [pscustomobject]@{ Stream = $stream; Busy = $false }
+    } catch {
+        $base = $_.Exception
+        if ($base) { $base = $base.GetBaseException() }
+        $busy = ($base -is [IO.IOException]) -and -not ($base -is [IO.FileNotFoundException]) -and -not ($base -is [IO.DirectoryNotFoundException])
+        return [pscustomobject]@{ Stream = $null; Busy = $busy }
+    }
+}
+
 # One run id for every call of this run, so the server lists the run as one
 # batch and its files not taken in under it.
 function New-BatchKey {
@@ -877,7 +943,9 @@ function Get-Sha256Hex([byte[]]$bytes) {
 # and the bytes sent always match the hash. Runs inside a runspace, so it
 # uses nothing but its arguments. {Ok; Code; Detail; Hash; Size; StorageId}:
 # Code is "" on success, else unreadable | empty | too_large | upload_failed.
-function Send-UploadBytes([string]$fullName, [string]$url, [string]$contentType, [long]$maxBytes) {
+# $mark, when given (a synchronized hashtable), gets ReadDone once the bytes
+# are in, so the queue can tell a read that hangs from a slow upload.
+function Send-UploadBytes([string]$fullName, [string]$url, [string]$contentType, [long]$maxBytes, $mark) {
     # A worker runspace starts with progress bars on; on 5.1 they slow every
     # upload about tenfold.
     $ProgressPreference = "SilentlyContinue"
@@ -886,6 +954,7 @@ function Send-UploadBytes([string]$fullName, [string]$url, [string]$contentType,
     try { $bytes = [IO.File]::ReadAllBytes($fullName) } catch {
         $result.Code = "unreadable"; $result.Detail = "$($_.Exception.Message)"; return $result
     }
+    if ($null -ne $mark) { $mark["ReadDone"] = [DateTime]::UtcNow }
     $result.Size = [long]$bytes.Length
     if ($bytes.Length -eq 0) { $result.Code = "empty"; return $result }
     if ($bytes.Length -gt $maxBytes) { $result.Code = "too_large"; return $result }
@@ -921,6 +990,34 @@ function New-UploadPool([int]$workers) {
     return $pool
 }
 
+# How long reading one file may take before it is listed as read_failed and
+# the run moves on (10 minutes: a 50 MB PDF OneDrive has to fetch over a slow
+# line still fits), and how long its upload may take once read (the web call
+# has its own 15 minute limit; this is the backstop). The harness shortens
+# them through these variables.
+function Get-ReadLimitSec {
+    if ($null -ne $script:BanhallReadLimitSec) { return [double]$script:BanhallReadLimitSec }
+    return 600
+}
+function Get-UploadLimitSec {
+    if ($null -ne $script:BanhallUploadLimitSec) { return [double]$script:BanhallUploadLimitSec }
+    return 1200
+}
+
+# The worker that ran out of time, if any: "read" when the file was not read
+# within the read limit, "upload" when its upload outlived the upload limit,
+# "" otherwise. $job: {Started; Mark}.
+function Get-WorkerTimeout($job, [DateTime]$now) {
+    $readDone = $null
+    if ($null -ne $job.Mark -and $job.Mark.ContainsKey("ReadDone")) { $readDone = $job.Mark["ReadDone"] }
+    if ($null -eq $readDone) {
+        if (($now - $job.Started).TotalSeconds -ge (Get-ReadLimitSec)) { return "read" }
+        return ""
+    }
+    if (($now - $readDone).TotalSeconds -ge (Get-UploadLimitSec)) { return "upload" }
+    return ""
+}
+
 # Workers asked for in uploader-config.json ("parallel"), kept to 1..6.
 function Get-WorkerCount($value) {
     $n = 5
@@ -947,9 +1044,16 @@ function Test-SettingOn($value) {
 # outcome is added | here | in_deleted | refused | skipped, and code is the
 # skip reason for skipped (and the server's reason for refused). $onTick runs
 # after every pass so the caller can redraw the progress line.
+# A file whose read takes longer than Get-ReadLimitSec (OneDrive paused or
+# offline) is listed as read_failed and the run moves on: its worker is
+# abandoned and the pool grows by one so the others keep going. When as many
+# reads in a row as there are workers (at least 3) run out of time with no
+# file read in between, OneDrive is not giving files at all and the run stops
+# as "stalled". An upload that outlives Get-UploadLimitSec is tried again like
+# any failed upload.
 # Returns {Aborted; Detail}: Aborted is "" or key | unavailable | network |
-# server; files not finished when it stops are simply not finished, and a
-# re-run picks them up.
+# server | stalled; files not finished when it stops are simply not
+# finished, and a re-run picks them up.
 function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $items, [int]$workers,
     [scriptblock]$onDone, [scriptblock]$onTick) {
     $queue = New-Object System.Collections.Generic.Queue[object]
@@ -961,6 +1065,9 @@ function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $ite
     $bufferSince = [DateTime]::MaxValue
     $aborted = ""
     $detail = ""
+    $abandoned = 0
+    $stalls = 0
+    $stallLimit = [Math]::Max(3, $workers)
     $pool = New-UploadPool $workers
     try {
         while ($true) {
@@ -988,17 +1095,45 @@ function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $ite
                     if ($urls.Count -eq 0) { $aborted = "server"; $detail = "upload-url: no URLs"; break }
                 }
                 $it = $job.Item
+                $mark = [hashtable]::Synchronized(@{})
                 $ps = [PowerShell]::Create()
                 $ps.RunspacePool = $pool
                 [void]$ps.AddCommand("Send-UploadBytes").AddArgument("$($it.FullName)").AddArgument($urls.Dequeue()).
-                    AddArgument((Get-UploadContentType $it.Ext)).AddArgument([long](Get-MaxUploadBytes $it.Ext $true))
-                $running.Add([pscustomobject]@{ Job = $job; PS = $ps; Handle = $ps.BeginInvoke() })
+                    AddArgument((Get-UploadContentType $it.Ext)).AddArgument([long](Get-MaxUploadBytes $it.Ext $true)).AddArgument($mark)
+                $running.Add([pscustomobject]@{ Job = $job; PS = $ps; Handle = $ps.BeginInvoke(); Started = [DateTime]::UtcNow; Mark = $mark })
                 $progressed = $true
             }
             # 2. Collect finished workers.
             for ($i = $running.Count - 1; $i -ge 0; $i--) {
                 $r = $running[$i]
-                if (-not $r.Handle.IsCompleted) { continue }
+                if (-not $r.Handle.IsCompleted) {
+                    $late = Get-WorkerTimeout $r ([DateTime]::UtcNow)
+                    if (-not $late) { continue }
+                    # Out of time. A read stuck inside OneDrive cannot be
+                    # cancelled: ask it to stop without waiting, leave its
+                    # runspace behind and give the pool a fresh one.
+                    $running.RemoveAt($i)
+                    $progressed = $true
+                    try { [void]$r.PS.BeginStop($null, $null) } catch { }
+                    $abandoned++
+                    try { $pool.SetMaxRunspaces($pool.GetMaxRunspaces() + 1) | Out-Null } catch { }
+                    if ($late -eq "read") {
+                        $stalls++
+                        $mins = [Math]::Round((Get-ReadLimitSec) / 60, 1)
+                        & $onDone $r.Job.Item "skipped" "read_failed" "reading it took over $mins minutes (is OneDrive paused or offline?)" ([long]0)
+                        if ($stalls -ge $stallLimit -and -not $aborted) {
+                            $aborted = "stalled"
+                            $detail = "$stalls files in a row could not be read within $mins minutes"
+                        }
+                    } elseif ($r.Job.Attempt -lt 3) {
+                        $r.Job.Attempt++
+                        $r.Job.NotBefore = [DateTime]::UtcNow.AddMilliseconds((Get-RetryDelayMs ($r.Job.Attempt - 1)))
+                        $retry.Add($r.Job)
+                    } else {
+                        & $onDone $r.Job.Item "skipped" "upload_failed" "the upload took too long" ([long]0)
+                    }
+                    continue
+                }
                 $running.RemoveAt($i)
                 $progressed = $true
                 $out = $null
@@ -1007,6 +1142,8 @@ function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $ite
                 }
                 $r.PS.Dispose()
                 if ($null -eq $out) { $out = [pscustomobject]@{ Ok = $false; Code = "upload_failed"; Detail = "no result"; Hash = ""; Size = [long]0; StorageId = "" } }
+                # A file that was read means OneDrive is giving files.
+                if ($out.Ok -or $out.Size -gt 0) { $stalls = 0 }
                 if ($out.Ok) {
                     if ($buffer.Count -eq 0) { $bufferSince = [DateTime]::UtcNow }
                     $buffer.Add([pscustomobject]@{ Item = $r.Job.Item; Upload = $out })
@@ -1033,8 +1170,14 @@ function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $ite
             if (-not $progressed) { Start-Sleep -Milliseconds 100 }
         }
     } finally {
-        foreach ($r in $running) { try { $r.PS.Stop(); $r.PS.Dispose() } catch { } }
-        try { $pool.Close(); $pool.Dispose() } catch { }
+        # BeginStop, not Stop: a worker stuck in a read would block Stop for
+        # ever, and so would closing a pool that holds one.
+        foreach ($r in $running) { try { [void]$r.PS.BeginStop($null, $null) } catch { } }
+        if ($abandoned -gt 0 -or $running.Count -gt 0) {
+            try { [void]$pool.BeginClose($null, $null) } catch { }
+        } else {
+            try { $pool.Close(); $pool.Dispose() } catch { }
+        }
     }
     return [pscustomobject]@{ Aborted = $aborted; Detail = $detail }
 }
