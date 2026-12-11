@@ -554,9 +554,11 @@ $resumed = $split.Resumed
 # Asked again: a file the resume log has only as "added" was filed in an
 # earlier run, but Banhall may have failed to read it since. Banhall is asked
 # about those by path, size and date (no bytes read): "changed" or "new" go
-# back into the files to send, "here" and "in_deleted" are written to the
-# resume log so later runs skip them without asking. When Banhall cannot be
-# asked (no connection, or an older server), they stay skipped as before.
+# back into the files to send, and "in_deleted" is written to the resume log.
+# "here" is not written: Banhall also says "here" for a file still waiting to
+# be read, and that read can still fail, so the file is asked about again on
+# every run (one call per 500 files). When Banhall cannot be asked (no
+# connection, or an older server), they stay skipped as before.
 if ($resumed -gt 0) {
     $recheck = $split.Recheck
     if ($recheck.Count -gt 0) {
@@ -566,7 +568,7 @@ if ($resumed -gt 0) {
             foreach ($e in $recheck) {
                 $state = "$($asked.States[$e.Rel])"
                 if ($state -eq "changed" -or $state -eq "new") { $back.Add($e) }
-                elseif ($state -eq "here" -or $state -eq "in_deleted") { Add-Resume $e $state }
+                elseif ($state -eq "in_deleted") { Add-Resume $e $state }
             }
             Save-Resume
             if ($back.Count -gt 0) {

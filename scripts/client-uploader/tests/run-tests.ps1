@@ -1894,15 +1894,20 @@ try {
             Where-Object { $_ } | Select-Object -First 1
     }
 
-    # Banhall answered "here" for those 3, so the resume log now has them as
-    # "here" and a later run skips them without asking.
+    # Banhall answered "here" for those 3, but "here" can mean still waiting
+    # to be read, and that read can still fail: the resume log keeps them as
+    # "added" and every later run asks about them again (no bytes read).
     $checkedBefore = @($fullState.Checked).Count
+    $stagedBefore = @($fullState.Staged).Count
     $secondB = Invoke-KitRun $kit $apps "a`ny`n`n"
-    Check "scale full run a file Banhall said is here is skipped later without asking" {
+    Check "scale full run a file Banhall said is here is asked about again on later runs, never sent again" {
         $newChecks = @(@($fullState.Checked) | Select-Object -Skip $checkedBefore | ForEach-Object { "$($_.path)" })
+        $newStaged = @(@($fullState.Staged) | Select-Object -Skip $stagedBefore | ForEach-Object { "$($_.path)" })
         (Expect "exit" 0 $secondB.Exit),
         (Expect "resumed" $true $secondB.Text.Contains("5 file(s) were finished in an earlier run")),
-        (Expect "only the passing refusal is asked about" "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")) |
+        (Expect "the added files are asked again, then the passing refusal" "Cedarline Systems/2025 - Mar 31/Drafts/PD draft.docx|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")),
+        (Expect "only the passing refusal is sent again" "Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newStaged -join "|")),
+        (Expect "no here line written for them" 0 @(@($doneLog | ForEach-Object { Get-Content -LiteralPath $_.FullName }) | Where-Object { "$_".Contains("PD final.pdf") -and "$_".Contains('"outcome":"here"') }).Count) |
             Where-Object { $_ } | Select-Object -First 1
     }
 
@@ -2047,15 +2052,15 @@ if (-not $bashForKit) {
             (Expect "only their outcomes are sent" "refused,upload_failed" ($newSkips -join ",")) |
                 Where-Object { $_ } | Select-Object -First 1
         }
-        # Banhall answered "here" for those 3, so a later run skips them
-        # without asking.
+        # Banhall answered "here" for those 3, but "here" can mean still
+        # waiting to be read: they stay "added" and a later run asks again.
         $checkedBefore = @($shState.Checked).Count
         $out2b = "y`n`n" | & $bashForKit.Source (Join-Path $kit "banhall-uploader.sh") $apps 2>&1
         $shExit2b = $LASTEXITCODE
-        Check "scale full run (macOS shell) a file Banhall said is here is skipped later without asking" {
+        Check "scale full run (macOS shell) a file Banhall said is here is asked about again on later runs" {
             $newChecks = @(@($shState.Checked) | Select-Object -Skip $checkedBefore | ForEach-Object { "$($_.path)" } | Sort-Object)
             (Expect "exit" 0 $shExit2b),
-            (Expect "only unfinished files are asked about" "Cedarline Systems/2025 - Mar 31/Submitted/no answer.txt|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt" ($newChecks -join "|")) |
+            (Expect "unfinished and added files are asked about again" "Cedarline Systems/2025 - Mar 31/Submitted/no answer.txt|Cedarline Systems/2025 - Mar 31/Submitted/retry me.txt|Halden Foods/2026 - Jul 31/Submitted/PD final.pdf|Halden Foods/2026 - Jul 31/Supporting documents/hours.xlsx|Société Northgate/2025 - Dec 31/Drafts/PD ""draft"".docx" ($newChecks -join "|")) |
                 Where-Object { $_ } | Select-Object -First 1
         }
         Get-ChildItem -LiteralPath $kit -Filter "upload-done-*.txt" | Remove-Item
@@ -2837,9 +2842,10 @@ try {
         (Expect "Folder B sent scan-b.png skip" 1 $skipsB.Count),
         (Expect "Folder A re-run exit" 0 $runA2.Exit),
         (Expect "Folder A still all resumed" $true $runA2.Text.Contains("28 file(s) were finished in an earlier run")),
-        # FR-3: the 25 the recover run asked about are "here" now; only the 3
-        # it filed are still logged as "added" and are asked about again.
-        (Expect "Folder A asked again only about the 3 last added" 3 ($resState.Checked.Count - $checkedBeforeA2)),
+        # FR-3: all 28 are logged only as "added" ("here" is never written by
+        # the recheck, since it can mean still waiting to be read), so all 28
+        # are asked about again, without bytes.
+        (Expect "Folder A asked again about the 28 added" 28 ($resState.Checked.Count - $checkedBeforeA2)),
         (Expect "Folder A sent no walk skip again" 0 ($resState.Skips.Count - $skipsBeforeA2)) |
             Where-Object { $_ } | Select-Object -First 1
     }
@@ -2936,8 +2942,9 @@ try {
     $r2 = Invoke-KitRun $kit $apps "y`n`n"
 
     # On run 3, nothing left to upload. FR-3: the 5 files run 2 filed are
-    # logged only as "added", so they are asked about once more (no bytes);
-    # Banhall says "here", and run 4 asks about nothing.
+    # logged only as "added", so they are asked about again (no bytes). A
+    # "here" answer is not written (it can mean still waiting to be read), so
+    # run 4 asks about the same 5 again and sends nothing.
     $checkedBefore3 = $refState.Checked.Count
     $r3 = Invoke-KitRun $kit $apps "`n"
     $checkedBefore4 = $refState.Checked.Count
@@ -2957,7 +2964,7 @@ try {
         (Expect "run3 asked again only about the 5 run 2 filed" ($expectedRetried -join "|") ($recheckedPaths -join "|")),
         (Expect "run4 exit" 0 $r4.Exit),
         (Expect "run4 resumed all 11" $true $r4.Text.Contains("11 file(s) were finished in an earlier run")),
-        (Expect "run4 checked nothing" 0 ($refState.Checked.Count - $checkedBefore4)) |
+        (Expect "run4 asked again about the same 5, sending nothing" 5 ($refState.Checked.Count - $checkedBefore4)) |
             Where-Object { $_ } | Select-Object -First 1
     }
 } finally {
@@ -4127,7 +4134,7 @@ try {
         $doneText = ""
         $donePath = Join-Path $kit (Get-ResumeLogName $r3State.Base)
         if (Test-Path -LiteralPath $donePath) { $doneText = [IO.File]::ReadAllText($donePath) }
-        Check "fixes-r3 FR-3 ($fl): a file logged as added that Banhall could not read is asked about again and sent again; here and in_deleted become final" {
+        Check "fixes-r3 FR-3 ($fl): a file logged as added that Banhall could not read is asked about again and sent again; in_deleted becomes final, here does not" {
             $abc = ((@($relA, $relB, $relC) | Sort-Object) -join "|")
             (Expect "run 1 exit" 0 $r1.Exit),
             (Expect "run 1 sent 3" 3 ($s1 - $s0)),
@@ -4136,14 +4143,15 @@ try {
             (Expect "run 2 resumed the other 2" $true $r2.Text.Contains("2 file(s) were finished in an earlier run")),
             (Expect "run 2 asked about all 3 again, then A in the usual check" ((@($relA, $relB, $relC, $relA) | Sort-Object) -join "|") (Get-R3Paths $r3State.Checked $c1 $c2)),
             (Expect "run 2 sent only A" $relA (Get-R3Paths $r3State.Staged $s1 $s2)),
-            (Expect "C is logged here" $true ($doneText -match ('"path":"' + [regex]::Escape($relC) + '","size":\d+,"mtime":-?\d+,"outcome":"here"'))),
+            # "here" can mean still waiting to be read: C stays "added" and is asked about again.
+            (Expect "C is not logged here" $false ($doneText -match ('"path":"' + [regex]::Escape($relC) + '","size":\d+,"mtime":-?\d+,"outcome":"here"'))),
             (Expect "B is logged in_deleted" $true ($doneText -match ('"path":"' + [regex]::Escape($relB) + '","size":\d+,"mtime":-?\d+,"outcome":"in_deleted"'))),
             (Expect "run 3 exit" 0 $r3.Exit),
-            (Expect "run 3 asked only about A, which run 2 filed" $relA (Get-R3Paths $r3State.Checked $c2 $c3)),
+            (Expect "run 3 asked again about A and C, still only added" ((@($relA, $relC) | Sort-Object) -join "|") (Get-R3Paths $r3State.Checked $c2 $c3)),
             (Expect "run 3 sent nothing" 0 ($s3 - $s2)),
             (Expect "run 4 exit" 0 $r4.Exit),
             (Expect "run 4 resumed all 3" $true $r4.Text.Contains("3 file(s) were finished in an earlier run")),
-            (Expect "run 4 asked about nothing" 0 ($c4 - $c3)),
+            (Expect "run 4 asked again about the same 2" 2 ($c4 - $c3)),
             (Expect "server errors" "" ($r3State.ServerErrors -join ";")) |
                 Where-Object { $_ } | Select-Object -First 1
         }

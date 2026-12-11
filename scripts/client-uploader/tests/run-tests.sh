@@ -2312,8 +2312,9 @@ case_r3_resume_added_keys() {
 check "fixes-r3 FR-3: resume_keys lists only the files logged as added and nothing final" case_r3_resume_added_keys
 
 # FR-3: recheck_added asks Banhall about the added files: changed and new go
-# back to be sent, here and in_deleted are written to the resume log, and a
-# server that cannot be asked leaves them skipped.
+# back to be sent, in_deleted is written to the resume log, here is not (it can
+# mean still waiting to be read), and a server that cannot be asked leaves them
+# skipped.
 case_r3_recheck_added() {
   local dir="$TMP/r3-recheck" srv="https://halden.convex.site" back back404 lines404
   mkdir -p "$dir"
@@ -2341,7 +2342,7 @@ case_r3_recheck_added() {
   back404="$(recheck_added "$dir/rows.tsv" | wc -l | tr -d ' ')"
   lines404="$(wc -l < "$RESUME" | tr -d ' ')"
   (expect "changed and new go back" 'Halden Foods/2026/A.pdf|Halden Foods/2026/D "q".pdf|' "$back"
-   expect "here logged" 1 "$here_n"
+   expect "here not logged" 0 "$here_n"
    expect "in_deleted logged" 1 "$del_n"
    expect "only path, size and date asked" 0 "$asked_bytes"
    expect "404: none back" 0 "$back404"
@@ -2399,7 +2400,7 @@ STUB
   rc=$?
   local first_check_paths
   first_check_paths="$(sed -n 1p "$checks" | grep -o '"path":"[^"]*"' | tr '\n' '|')"
-  # Run 2: only PD.pdf (filed again) is logged as added; Banhall cannot be asked (404).
+  # Run 2: PD.pdf (filed again) and hours.csv ("here" is not final) are logged as added; Banhall cannot be asked (404).
   local out2 rc2 before2
   : > "$checks"; before2="$(wc -l < "$staged" | tr -d ' ')"
   out2="$(printf '\n' | R3_MODE=404 R3_CHECKS="$checks" R3_STAGED="$staged" RETRY_UNIT=0 PATH="$cbin:$PATH" /bin/bash "$kit/banhall-uploader.sh" "$apps" 2>&1)"
@@ -2409,11 +2410,12 @@ STUB
    expect "the other two stay skipped" 1 "$(printf '%s' "$out" | grep -c '^2 file(s) were finished in an earlier run' | tr -d ' ')"
    expect "all three asked again first, by path" '"path":"Halden Foods/2026 - Jul 31/Submitted/PD.pdf"|"path":"Halden Foods/2026 - Jul 31/Submitted/hours.csv"|"path":"Halden Foods/2026 - Jul 31/Submitted/notes.txt"|' "$(printf '%s' "$first_check_paths" | tr '|' '\n' | LC_ALL=C sort | tr '\n' '|')"
    expect "PD sent again" 1 "$(grep -c 'Submitted/PD.pdf' "$staged" | tr -d ' ')"
-   expect "hours logged here" 1 "$(grep -c 'hours.csv","size":[0-9]*,"mtime":[0-9]*,"outcome":"here"' "$rf" | tr -d ' ')"
+   expect "hours not logged here" 0 "$(grep -c 'hours.csv","size":[0-9]*,"mtime":[0-9]*,"outcome":"here"' "$rf" | tr -d ' ')"
    expect "notes logged in_deleted" 1 "$(grep -c 'notes.txt","size":[0-9]*,"mtime":[0-9]*,"outcome":"in_deleted"' "$rf" | tr -d ' ')"
-   expect "only PD still added-only" "Halden Foods/2026 - Jul 31/Submitted/PD.pdf" "$(resume_keys "$rf" "$srv" added | cut -f1)"
+   expect "PD and hours still added-only" "Halden Foods/2026 - Jul 31/Submitted/PD.pdf|Halden Foods/2026 - Jul 31/Submitted/hours.csv|" "$(resume_keys "$rf" "$srv" added | cut -f1 | LC_ALL=C sort | tr '\n' '|')"
    expect "404 run exit" 0 "$rc2"
-   expect "404 run asked about PD only" 1 "$(grep -c 'PD.pdf' "$checks" | tr -d ' ')"
+   expect "404 run asked about PD" 1 "$(grep -c 'PD.pdf' "$checks" | tr -d ' ')"
+   expect "404 run asked about hours" 1 "$(grep -c 'hours.csv' "$checks" | tr -d ' ')"
    expect "404 run kept all 3 skipped" 1 "$(printf '%s' "$out2" | grep -c '^3 file(s) were finished in an earlier run' | tr -d ' ')"
    expect "404 run sent nothing" "$before2" "$(wc -l < "$staged" | tr -d ' ')"
    expect "404 run no alarm" 0 "$(printf '%s' "$out2" | grep -c -E 'Lost the connection|not accepting|answered with an error|could not use' | tr -d ' ')") | head -1

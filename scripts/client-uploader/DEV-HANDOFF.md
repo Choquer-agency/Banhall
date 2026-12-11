@@ -216,8 +216,10 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
    (`Split-ResumedEntries` / `recheck_added`, `/ingestion/check`, 500 a
    call, no bytes) before the count and the "all or test" question: a
    server that failed to read one answers "changed" or "new", and it goes
-   back into the files to send. "here" and "in_deleted" are appended to the
-   resume log, so later runs skip them without asking. When the check
+   back into the files to send. "in_deleted" is appended to the resume log.
+   "here" is not: the server also says "here" for a file still waiting to be
+   read, and that read can still fail, so such a file is asked about again
+   on every run (one call per 500 files). When the check
    fails (no connection, 404 from an older server, 503), they stay skipped
    and only the log notes it (`RECHECK`).
 3. `POST /ingestion/check`, 500 files a call, path + size + mtime, no hash.

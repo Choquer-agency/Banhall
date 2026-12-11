@@ -330,6 +330,11 @@ describe("ImportPage: per-name company lookups, unknown folder dialog, resume an
       "Halden Foods/2025 - Mar 31/Locked.pdf",
       "unreadable",
     ]);
+    // The file that could not be opened is still to send: the run stays kept and
+    // Resume is offered again (review round 3, P2-1), so the folder need not be read again.
+    const kept = await store.load();
+    expect(kept?.files.find((f) => f.path === "Halden Foods/2025 - Mar 31/Locked.pdf")?.state).toBe("pending");
+    await vi.waitFor(() => expect(one("[data-import-status-resume-run]")).not.toBeNull());
   });
 
   it("reports walk skips when every file in the kept folder fails to open on Resume", async () => {
@@ -393,6 +398,9 @@ describe("ImportPage: per-name company lookups, unknown folder dialog, resume an
       "Halden Foods/Only.pdf",
       "unreadable",
     ]);
+    // Nothing could be opened (OneDrive paused): the run stays kept, Resume comes back (review round 3, P2-1).
+    await vi.waitFor(async () => expect((await store.load())?.files.map((f) => f.state)).toEqual(["pending"]));
+    await vi.waitFor(() => expect(one("[data-import-status-resume-run]")).not.toBeNull());
   });
 });
 

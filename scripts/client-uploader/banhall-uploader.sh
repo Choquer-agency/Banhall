@@ -1269,8 +1269,10 @@ resumed_rows() {
 # earlier run, but Banhall may have failed to read it since. $1 holds those
 # files as META lines; Banhall is asked about them by path, size and date
 # (500 at a time, no bytes read). The ones it answers "changed" or "new" are
-# printed, to be sent again; "here" and "in_deleted" are written to the
-# resume log, so later runs skip them without asking. When Banhall cannot be
+# printed, to be sent again; "in_deleted" is written to the resume log.
+# "here" is not written: Banhall also says "here" for a file still waiting to
+# be read, and that read can still fail, so the file is asked about again on
+# every run (one call per 500 files). When Banhall cannot be
 # asked (no connection, or an older server without /ingestion/check), the
 # rest stay skipped as before: nothing printed, nothing lost.
 recheck_added() {
@@ -1293,7 +1295,7 @@ recheck_added() {
     join_answers "$WORK/recheck-answers.tsv" "$part" > "$WORK/recheck-states.tsv"
     while IFS=$'\t' read -r REL FILE SIZE MTIME STATE; do
       case "$STATE" in
-        here|in_deleted) resume_line "$REL" "$SIZE" "$MTIME" "$STATE" "$APP_URL" >> "$RESUME" 2>/dev/null ;;
+        in_deleted) resume_line "$REL" "$SIZE" "$MTIME" "$STATE" "$APP_URL" >> "$RESUME" 2>/dev/null ;;
         changed|new) printf '%s\t%s\t%s\t%s\n' "$REL" "$FILE" "$SIZE" "$MTIME" ;;
       esac
     done < "$WORK/recheck-states.tsv"

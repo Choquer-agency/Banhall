@@ -334,6 +334,15 @@ export class ImportUploads {
   async #clearIfDone(batchId: Id<"importBatches">) {
     if (this.#storeBatch !== batchId) return;
     if (this.failedBatches.some((entry) => entry.batchId === batchId)) return;
+    // Files of the kept run never sent (a Resume that could not open them, OneDrive
+    // paused): the run stays kept and Resume is offered again, so they are not lost
+    // and the whole folder need not be read again.
+    const kept = await this.#store?.load();
+    if (kept?.files.some((file) => file.state === "pending")) {
+      this.#storeBatch = null;
+      await this.#loadSaved();
+      return;
+    }
     // A look-up of the kept run started before must not bring its offer back.
     this.#loadGeneration += 1;
     this.#storeBatch = null;

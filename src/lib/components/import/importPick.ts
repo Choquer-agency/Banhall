@@ -16,7 +16,7 @@
  *   be a folder inside a company, so the page asks which company it is from,
  *   with its own name ready as a new company.
  */
-import { fiscalYearOfLabel, isFiscalYearFolderName, isJunkPath } from "../../../../convex/lib/ingestionClassify";
+import { fiscalYearOfLabel, isFiscalYearFolderName, isJunkPath, isStageFolderName } from "../../../../convex/lib/ingestionClassify";
 import { dashboardCompanyKey } from "../../../../shared/dashboardProjection";
 import { parsePdFilename } from "../../../../shared/pdFilename";
 import type { ImportCategory, ImportContext } from "./importContract";
@@ -72,9 +72,18 @@ const STAGE_NAMES = new Set([
   "supporting",
 ]);
 
-/** A stage folder: Submitted, To be submitted, Drafts, In Review, WIP, Audio, Supporting documents. */
+/** Marks of a company's own name a stage folder never has: another script, an emoji, a number of 3 or more digits. */
+const COMPANY_NAME_MARKS = /[^\x00-\x7F\p{P}\p{Z}]|[0-9]{3,}/u;
+
+/**
+ * A stage folder: Submitted, Resubmitted, To be submitted, Drafts, In Review,
+ * WIP, Audio, Supporting documents. The server's own test first, so the page
+ * and the server agree ("Resubmitted" is one; "1020195 Review" and "株式会社
+ * Submitted" are companies), then the page's extra names on the same terms.
+ */
 export function isStageFolder(name: string): boolean {
-  return STAGE_NAMES.has(folderWords(name));
+  if (isStageFolderName(name)) return true;
+  return !COMPANY_NAME_MARKS.test(name) && STAGE_NAMES.has(folderWords(name));
 }
 
 /**

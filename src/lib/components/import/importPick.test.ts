@@ -318,3 +318,15 @@ describe("a file taken fresh from a picked folder", () => {
     expect(files.map((entry) => [entry.path, entry.from])).toContainEqual(["Halden Foods/2025 - Mar 31/PD.docx", "Applications/Halden Foods/2025 - Mar 31/PD.docx"]);
   });
 });
+
+describe("isStageFolder agrees with the server (review round 3, P3-2)", () => {
+  it("reads Resubmitted as a stage folder, and a company's name next to a stage word as a company", () => {
+    expect(isStageFolder("Resubmitted")).toBe(true);
+    expect(isStageFolder("2. To be submitted")).toBe(true);
+    expect(isStageFolder("Supporting documents")).toBe(true);
+    expect(isStageFolder("1020195 Review")).toBe(false);
+    expect(isStageFolder("株式会社 Submitted")).toBe(false);
+    expect(isStageFolder("🚀 Drafts")).toBe(false);
+    expect(isStageFolder("Draftline Foods")).toBe(false);
+  });
+});
