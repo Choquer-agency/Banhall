@@ -15,13 +15,14 @@
     later" sends them without a company, to be sorted on To review.
   - A folder Banhall cannot place (no fiscal year folders in it and not a
     company it knows, such as "Financial Info" or "Project 01"): the same
-    question, with the folder's own name ready as a new company, so a new
-    company's folder is still one click and any other folder is never made
-    a company without asking.
+    question, with the folder's own name on the list as a new company but
+    not picked: a new company's folder is two clicks, and no other folder is
+    made a company without someone choosing it.
 
   Cancel sends nothing.
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import { useQuery } from "convex-svelte";
   import { useAuth } from "@mmailaender/convex-better-auth-svelte/svelte";
   import { api } from "../../../../convex/_generated/api";
@@ -92,25 +93,25 @@
     company = "";
   });
   // The guess, matched to a company that exists once the list has loaded.
-  // With no guess from the file names, a folder Banhall could not place
-  // offers its own name as a new company, as it is (never matched to a
-  // company with a similar name: "Technical" is not "Technical Solutions").
+  // A folder Banhall could not place offers its own name as a new company,
+  // as it is (never matched to a company with a similar name: "Technical" is
+  // not "Technical Solutions"), but never picks it: "Financial Info" must
+  // not become a company with one click. Several folders asked about at once
+  // may be different companies, so nothing is picked for them either.
   $effect(() => {
     const guess = question?.guess;
     const folderName = question?.folderName;
     if (!open || company || clientsQ.data === undefined) return;
+    const offer = (name: string) => {
+      if (!companyNames.includes(name) && !untrack(() => created).includes(name)) created = [...untrack(() => created), name];
+    };
     // The folder's own name is always on the list, so it is one pick away.
-    if (folderName && !companyNames.includes(folderName)) created = [...created, folderName];
-    if (guess) {
-      const match = closestCompany(guess, companyNames);
-      if (match) company = match;
-      else {
-        created = [...created, guess];
-        company = guess;
-      }
-      return;
-    }
-    if (folderName) company = folderName;
+    if (folderName) offer(folderName);
+    if (!guess) return;
+    const match = closestCompany(guess, companyNames);
+    if (!match) offer(guess);
+    const several = question?.what === "folder" && !folderName;
+    if (!several) company = match ?? guess;
   });
 
   const fileCount = $derived(roots.reduce((sum, root) => sum + root.files.length, 0));

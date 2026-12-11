@@ -22,6 +22,7 @@ import { renderPdfPages } from "$lib/components/companies/files/previewRenderers
 import { textPdf } from "../../../../convex/ai/testFiles.fixture";
 import {
   __activeQueryCount,
+  __clientQueryCalls,
   __loadMoreCalls,
   __mutationCalls,
   __resetConvexStub,
@@ -1409,7 +1410,10 @@ describe("fix round 2: a folder Banhall cannot place, and a folder it cannot ope
     await expect.element(page.getByRole("heading", { name: "Which company is this folder from?" })).toBeVisible();
     expect(text(one('[data-testid="import-pick-dialog"] header'))).toContain('Banhall cannot tell which company "Financial Info" belongs to.');
     const input = one('[data-testid="import-pick-dialog"] input[aria-label="Company"]') as HTMLInputElement;
-    await expect.poll(() => input.value).toBe("Financial Info");
+    // Its own name is offered, never picked: one click must not make "Financial Info" a company.
+    await expect.poll(() => input.value).toBe("");
+    await userEvent.click(one("[data-import-pick-done]")!);
+    expect(__mutationCalls("ingestion:startImportBatch")).toHaveLength(0);
     await userEvent.click(input);
     await userEvent.type(input, "Halden");
     await userEvent.click(page.getByRole("option", { name: "Halden Foods" }));
@@ -1421,7 +1425,7 @@ describe("fix round 2: a folder Banhall cannot place, and a folder it cannot ope
     ]);
   });
 
-  it("sends a new company's own folder with one click, its name offered as the company (F1)", async () => {
+  it("sends a new company's own folder once its offered name is picked (F1)", async () => {
     answerSends();
     vi.stubGlobal("showDirectoryPicker", undefined);
     vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => {});
@@ -1433,6 +1437,9 @@ describe("fix round 2: a folder Banhall cannot place, and a folder it cannot ope
 
     await expect.element(page.getByRole("heading", { name: "Which company is this folder from?" })).toBeVisible();
     const input = one('[data-testid="import-pick-dialog"] input[aria-label="Company"]') as HTMLInputElement;
+    await expect.poll(() => input.value).toBe("");
+    await userEvent.click(input);
+    await userEvent.click(page.getByRole("option", { name: "Northgate Labs" }));
     await expect.poll(() => input.value).toBe("Northgate Labs");
     await userEvent.click(one("[data-import-pick-done]")!);
 
@@ -1453,6 +1460,32 @@ describe("fix round 2: a folder Banhall cannot place, and a folder it cannot ope
     await expect.poll(() => __mutationCalls("ingestion:finishImportBatch")).toHaveLength(1);
     expect(one('[data-testid="import-pick-dialog"]')).toBeNull();
     expect(stagedFiles().map((f) => [f.path, f.context ?? null])).toEqual([["Cedarline Systems/Submitted/PD.pdf", null]]);
+  });
+
+  it("looks each picked folder up by its own name and picks nothing when several unplaced folders are asked about (review P2-3)", async () => {
+    answerSends();
+    vi.stubGlobal("showDirectoryPicker", undefined);
+    vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => {});
+    __setQueryData("ingestion:searchCanonicalClients", CLIENTS);
+
+    await render(ImportPage);
+    await expect.poll(() => one("[data-import-page]")).not.toBeNull();
+    pickFolderViaInput([
+      "Financial Info/02 HaldenFoods 2026-07-31 T1.SO Proofing.pdf",
+      "Project 01/Notes.pdf",
+    ]);
+
+    await expect.element(page.getByRole("heading", { name: "Which company are these folders from?" })).toBeVisible();
+    // Each top folder is looked up by name (the company list itself stops at 20 names).
+    const lookups = __clientQueryCalls("ingestion:searchCanonicalClients").map((args) => (args as { text: string }).text);
+    expect(lookups).toEqual(expect.arrayContaining(["Financial Info", "Project 01"]));
+    // The PD name gives a guess, but two folders may be two companies: nothing is picked for them.
+    const input = one('[data-testid="import-pick-dialog"] input[aria-label="Company"]') as HTMLInputElement;
+    await userEvent.click(input);
+    await expect.element(page.getByRole("option", { name: "Halden Foods" })).toBeVisible();
+    expect(input.value).toBe("");
+    await userEvent.click(one("[data-import-pick-done]")!);
+    expect(__mutationCalls("ingestion:startImportBatch")).toHaveLength(0);
   });
 
   it("lists a folder the walk cannot open under Not taken in and records it with the run's skips (F5)", async () => {

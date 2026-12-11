@@ -246,9 +246,12 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
    run loses nothing: re-running carries on.
 
 8. Fix round 2 (2026-12-11), both platforms:
-   - One run per kit folder. Windows holds `.uploader-running` open with
+   - One run per kit folder. Windows holds a lock file open with
      `FileShare.None` (`Open-RunLock`; the OS lets it go when the process
-     ends, so there is no stale lock). The Mac makes the folder
+     ends, so there is no stale lock). The file lives in the temp folder,
+     named by a hash of the kit folder (`Get-RunLockPath`), so OneDrive
+     never holds it when the kit sits on a synced Desktop; with no temp
+     folder it falls back to `.uploader-running` in the kit. The Mac makes the folder
      `.uploader-running` with the pid inside; a lock whose pid is gone, or
      is not a `banhall-uploader` process, is taken over. A read-only kit
      folder runs without a lock.
@@ -258,7 +261,9 @@ folders, 474 GB, 10,000 to 20,000 files, OneDrive online-only files on a
      plus a warning before the question and a count in the summary.
    - A read that hangs (OneDrive paused) is listed as `read_failed` after
      `Get-ReadLimitSec` / `READ_LIMIT_SEC` (600 s). Windows abandons that
-     runspace (BeginStop, the pool grows by one); the Mac stops the hash
+     runspace (BeginStop, the pool grows by one; after `Get-AbandonLimit`
+     abandoned in all, at least 12, the run stops as stalled so threads do
+     not pile up); the Mac stops the hash
      with `with_time_limit`. As many timeouts in a row as workers (at least
      3) stop the run as `stalled`. curl has connect, stall and total limits.
    - The resume log skips a file without a check only while path, size and

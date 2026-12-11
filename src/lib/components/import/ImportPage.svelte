@@ -110,6 +110,8 @@
     type SheetTab,
   } from "./importFormat";
 
+  /** At most this many picked top folders are looked up by name; the rest are asked about. */
+  const KNOWN_LOOKUPS = 50;
   const auth = useAuth();
 
   /**
@@ -280,18 +282,35 @@
   let resumeNext = false;
 
   /**
-   * The companies Banhall knows, so a picked folder with one of their names
-   * is that company and any other folder without fiscal year folders is
-   * asked about (importPick.ts readPick). None known when the list cannot be
-   * read: then every such folder is asked about.
+   * The companies Banhall knows by the picked top folders' own names, so a
+   * picked folder with a company's name is that company and any other folder
+   * without fiscal year folders is asked about (importPick.ts readPick). Each
+   * name is looked up on its own: the company list itself stops at 20 names.
+   * None known when a look-up fails: then such a folder is asked about.
    */
-  async function knownCompanies(): Promise<string[]> {
-    try {
-      const clients = await client.query(api.ingestion.searchCanonicalClients, { text: "" });
-      return (clients ?? []).map((entry) => entry.displayName);
-    } catch {
-      return [];
+  async function knownCompanies(folderNames: readonly string[]): Promise<string[]> {
+    const names = [...new Set(folderNames.map((name) => name.trim()).filter(Boolean))].slice(0, KNOWN_LOOKUPS);
+    const found = await Promise.all(
+      names.map(async (text) => {
+        try {
+          const clients = await client.query(api.ingestion.searchCanonicalClients, { text });
+          return (clients ?? []).map((entry) => entry.displayName);
+        } catch {
+          return [];
+        }
+      })
+    );
+    return [...new Set(found.flat())];
+  }
+
+  /** The top folder of each picked path ("" for a loose file, never looked up). */
+  function topFolders(files: readonly IntakeFile[]): string[] {
+    const tops = new Set<string>();
+    for (const { path } of files) {
+      const slash = path.indexOf("/");
+      if (slash > 0) tops.add(path.slice(0, slash));
     }
+    return [...tops];
   }
 
   /** Dropped or picked files: read the pick, ask what the folders cannot say, then send. */
@@ -302,7 +321,7 @@
       if (source.walkSkips?.length && !source.resume) send([], null, null, source);
       return;
     }
-    const read = readPick(clean, await (source.known ?? knownCompanies()));
+    const read = readPick(clean, await (source.known ?? knownCompanies(topFolders(clean))));
     const plan = source.resume ? importUploads.saved?.plan : undefined;
     const roots = plan ? withSavedKinds(read, plan.roots) : read;
     const folderName = source.folderName ?? (roots.length === 1 && roots[0]!.name ? roots[0]!.name : null);
@@ -360,7 +379,7 @@
     let files: IntakeFile[] = [];
     const walkSkips: SkipEntry[] = [];
     // Asked for while the folder is walked, so the pick is read as soon as the walk ends.
-    const known = knownCompanies();
+    const known = knownCompanies([handle.name]);
     try {
       files = await walkFolderHandle(
         handle,

@@ -157,6 +157,9 @@ export class IndexedDbRunStore implements RunStore {
         resolve(db);
       };
       open.onerror = () => reject(open.error);
+      // An older Import tab holds the store open and will not let it upgrade:
+      // the run goes ahead unsaved instead of waiting for that tab to close.
+      open.onblocked = () => reject(new Error("The saved run is held by another Import tab."));
     });
     this.#db = opening;
     opening.catch(() => {

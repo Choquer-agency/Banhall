@@ -692,6 +692,19 @@ function Select-SkipsForCompanies($skips, $keep) {
     return ,$out
 }
 
+# Where the run lock for a kit folder lives: the user's temp folder, named by
+# the kit folder, so OneDrive never holds it open (a kit on a synced Desktop)
+# and two kit folders never share one. The kit folder itself when there is no
+# temp folder.
+function Get-RunLockPath([string]$kitDir) {
+    $temp = ""
+    try { $temp = [IO.Path]::GetTempPath() } catch { }
+    if ([string]::IsNullOrEmpty($temp) -or -not (Test-Path -LiteralPath $temp)) { return (Join-Path $kitDir ".uploader-running") }
+    $full = "$kitDir"
+    try { $full = [IO.Path]::GetFullPath($kitDir) } catch { }
+    return (Join-Path $temp ("banhall-uploader-" + (Get-ServerTag $full.TrimEnd("\", "/")) + ".lock"))
+}
+
 # The one-run-at-a-time lock: $path opened for this process alone and kept
 # open. {Stream; Busy}: Busy when another copy holds it. The system lets the
 # lock go when the process ends, however it ends, so there is never a stale
@@ -1034,6 +1047,13 @@ function Test-SettingOn($value) {
     return ("$value".Trim() -notmatch '^(?i:false|no|off|0)$')
 }
 
+# Abandoned workers a run allows in all before it stops as stalled: each one
+# holds a thread until OneDrive answers.
+function Get-AbandonLimit([int]$workers) {
+    if ($null -ne $script:BanhallAbandonLimit) { return [int]$script:BanhallAbandonLimit }
+    return [Math]::Max(12, 4 * $workers)
+}
+
 # Send the files that are new or changed. $items: {Rel; FullName; Size;
 # MtimeMs; Ext; File}. Up to $workers files are read and sent at once
 # through upload URLs (fetched 25 at a time, just before use); finished
@@ -1050,7 +1070,10 @@ function Test-SettingOn($value) {
 # reads in a row as there are workers (at least 3) run out of time with no
 # file read in between, OneDrive is not giving files at all and the run stops
 # as "stalled". An upload that outlives Get-UploadLimitSec is tried again like
-# any failed upload.
+# any failed upload. Each abandoned worker keeps its thread until OneDrive lets
+# it go, so a run that abandons Get-AbandonLimit workers in all (even with
+# files read in between) also stops as "stalled" rather than keep adding
+# threads; a re-run carries on.
 # Returns {Aborted; Detail}: Aborted is "" or key | unavailable | network |
 # server | stalled; files not finished when it stops are simply not
 # finished, and a re-run picks them up.
@@ -1068,6 +1091,7 @@ function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $ite
     $abandoned = 0
     $stalls = 0
     $stallLimit = [Math]::Max(3, $workers)
+    $abandonLimit = Get-AbandonLimit $workers
     $pool = New-UploadPool $workers
     try {
         while ($true) {
@@ -1117,6 +1141,10 @@ function Invoke-UploadQueue([string]$base, [string]$key, [string]$batchKey, $ite
                     try { [void]$r.PS.BeginStop($null, $null) } catch { }
                     $abandoned++
                     try { $pool.SetMaxRunspaces($pool.GetMaxRunspaces() + 1) | Out-Null } catch { }
+                    if ($abandoned -ge $abandonLimit -and -not $aborted) {
+                        $aborted = "stalled"
+                        $detail = "$abandoned files could not be read or sent in time this run"
+                    }
                     if ($late -eq "read") {
                         $stalls++
                         $mins = [Math]::Round((Get-ReadLimitSec) / 60, 1)

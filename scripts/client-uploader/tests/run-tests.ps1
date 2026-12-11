@@ -3437,12 +3437,35 @@ if (-not $mkfifo) {
             $script:rlOut2.Add(("{0}|{1}" -f $it.Rel, $c))
         } $null
 
+        # Hung reads mixed with good ones never stall three in a row, but each
+        # one leaves a thread behind: past the abandon limit the run stops.
+        $mixed = @((& $mkItem "m1.pdf" $true), (& $mkItem "ok-1.pdf" $false), (& $mkItem "m2.pdf" $true), (& $mkItem "ok-2.pdf" $false),
+            (& $mkItem "m3.pdf" $true), (& $mkItem "ok-3.pdf" $false), (& $mkItem "m4.pdf" $true), (& $mkItem "ok-4.pdf" $false))
+        $script:BanhallAbandonLimit = 2
+        $script:rlOut3 = New-Object System.Collections.Generic.List[string]
+        try {
+            $q3 = Invoke-UploadQueue $rlState.Base $rlState.Key "uploader-readlimit-3" $mixed 1 {
+                param($it, $o, $c, $d, $b)
+                $script:rlOut3.Add(("{0}|{1}" -f $it.Rel, $c))
+            } $null
+        } finally {
+            $script:BanhallAbandonLimit = $null
+        }
+
         Check "read-limit queue: a hung read is listed as read_failed after the limit while the other files go through" {
             (Expect "queue not stopped" "" $q1.Aborted),
             (Expect "two files added" 2 $added),
             (Expect "stuck file reported once" 1 $stuckLine.Count),
             (Expect "stuck file is read_failed" $true ("$($stuckLine[0])".Contains("|skipped|read_failed|reading it took over"))),
             (Expect "finished within 20 s (got $($sw.ElapsedMilliseconds) ms)" $true ($sw.ElapsedMilliseconds -lt 20000)) |
+                Where-Object { $_ } | Select-Object -First 1
+        }
+        Check "read-limit queue: a run that abandons too many hung reads stops as stalled even with good files in between (review P3-3)" {
+            $failedReads = @($script:rlOut3 | Where-Object { $_.EndsWith("|read_failed") }).Count
+            (Expect "stopped as stalled" "stalled" $q3.Aborted),
+            (Expect "detail names the abandoned files" $true ("$($q3.Detail)" -like "*could not be read or sent in time*")),
+            (Expect "two reads abandoned" 2 $failedReads),
+            (Expect "the rest left for the next run" $true ($script:rlOut3.Count -lt $mixed.Count)) |
                 Where-Object { $_ } | Select-Object -First 1
         }
         Check "read-limit queue: reads that all hang stop the run as stalled and leave the rest for the next run" {
@@ -3504,6 +3527,20 @@ try {
 }
 
 # --- G-D2: the one-run lock -------------------------------------------------
+Check "run-lock: the lock lives in the temp folder, one per kit folder, the same whatever the case (review P3-4)" {
+    $kitA = Join-Path ([IO.Path]::GetTempPath()) "Banhall Kit [2026]"
+    $kitB = Join-Path ([IO.Path]::GetTempPath()) "Banhall Kit B"
+    $a1 = Get-RunLockPath $kitA
+    $a2 = Get-RunLockPath ($kitA.ToUpperInvariant() + [IO.Path]::DirectorySeparatorChar)
+    $b = Get-RunLockPath $kitB
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd("\", "/")
+    (Expect "in the temp folder" $true ([IO.Path]::GetFullPath((Split-Path -Parent $a1)).TrimEnd("\", "/") -eq $tempRoot)),
+    (Expect "not in the kit folder" $false ($a1.StartsWith($kitA))),
+    (Expect "same kit, same lock" $a1 $a2),
+    (Expect "other kit, other lock" $true ($a1 -ne $b)) |
+        Where-Object { $_ } | Select-Object -First 1
+}
+
 Check "run-lock: a second open is busy while the first holds it, and free once it is let go" {
     $lockDir = Join-Path ([IO.Path]::GetTempPath()) ("banhall-lock-" + [Guid]::NewGuid().ToString("N"))
     [void][IO.Directory]::CreateDirectory($lockDir)

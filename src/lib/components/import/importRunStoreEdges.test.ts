@@ -54,6 +54,8 @@ type FakeIdbBehavior = {
   txError?: unknown;
   txAbortError?: unknown;
   readError?: unknown;
+  /** An older tab holds the store open: the open is blocked and never succeeds. */
+  blocked?: boolean;
 };
 
 /**
@@ -178,6 +180,10 @@ function createFakeIndexedDb(behavior: FakeIdbBehavior = {}) {
         if (behavior.openAsyncError !== undefined) {
           req.error = behavior.openAsyncError;
           (req.onerror as (() => void) | undefined)?.();
+          return;
+        }
+        if (behavior.blocked) {
+          (req.onblocked as (() => void) | undefined)?.();
           return;
         }
         const db = makeDb();
@@ -338,6 +344,16 @@ describe("IndexedDbRunStore normal and private-window failure paths", () => {
     await expect(store.begin(makeRun(), [makeSaved("Halden Foods/a.pdf", "pending")])).resolves.toBeUndefined();
     await expect(store.load()).resolves.toBeNull();
     await expect(store.update({ updatedAt: 2 }, [makeSaved("Halden Foods/a.pdf", "done")])).resolves.toBeUndefined();
+    await expect(store.clear()).resolves.toBeUndefined();
+  });
+
+  it("goes ahead unsaved instead of waiting when an older Import tab blocks the upgrade (review P2-1)", async () => {
+    const { factory } = createFakeIndexedDb({ blocked: true });
+    vi.stubGlobal("indexedDB", factory);
+    const store = new IndexedDbRunStore();
+
+    await expect(store.begin(makeRun(), [makeSaved("Halden Foods/a.pdf", "pending")])).resolves.toBeUndefined();
+    await expect(store.load()).resolves.toBeNull();
     await expect(store.clear()).resolves.toBeUndefined();
   });
 

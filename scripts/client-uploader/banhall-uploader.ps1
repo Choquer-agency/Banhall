@@ -102,8 +102,9 @@ if ($key.Length -lt 32) {
 # One run at a time from this kit folder: a second copy started while one
 # runs would send every file again in a batch of its own. The lock is held
 # open for the whole run and Windows lets it go when this window closes, so
-# a run that was killed never leaves a stale lock behind.
-$script:runLock = Open-RunLock (Join-Path $scriptDir ".uploader-running")
+# a run that was killed never leaves a stale lock behind. It lives in the temp
+# folder, where OneDrive cannot hold it (Get-RunLockPath).
+$script:runLock = Open-RunLock (Get-RunLockPath $scriptDir)
 if ($script:runLock.Busy) {
     Write-Host "The uploader is already running from this folder." -ForegroundColor Red
     Write-Host "Let that run finish (or close its window), then run this again."
